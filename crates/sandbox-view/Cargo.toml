@@ -1,0 +1,14 @@
+[package]
+name = "sandbox-view"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sandbox-types = { path = "../sandbox-types" }
+sandbox-pal = { path = "../sandbox-pal" }
+sandbox-jail = { path = "../sandbox-jail" }
+sandbox-perm = { path = "../sandbox-perm" }
+
+[dev-dependencies]
+sandbox-fake-pal = { path = "../sandbox-fake-pal" }
+sandbox-pal-unix = { path = "../sandbox-pal-unix" }

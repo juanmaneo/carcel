@@ -1,0 +1,23 @@
+[package]
+name = "carcel"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+members = [
+    ".",
+    "crates/sandbox-types",
+    "crates/sandbox-pal",
+    "crates/sandbox-pal-unix",
+    "crates/sandbox-pal-windows",
+    "crates/sandbox-fake-pal",
+    "crates/sandbox-jail",
+    "crates/sandbox-perm",
+    "crates/sandbox-view",
+    "crates/minivm",
+    "crates/minivm-libos",
+    "xtask",
+]
+resolver = "3"
+
+[dependencies]

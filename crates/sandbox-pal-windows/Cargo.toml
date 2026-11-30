@@ -1,0 +1,8 @@
+[package]
+name = "sandbox-pal-windows"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sandbox-types = { path = "../sandbox-types" }
+sandbox-pal = { path = "../sandbox-pal" }
