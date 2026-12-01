@@ -20,6 +20,15 @@ pub struct TranslatorNode {
     pub kind: NodeKind,
 }
 
+/// Kind of object requested through a child-creation operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CreateKind {
+    /// Create a regular file.
+    File,
+    /// Create a directory.
+    Directory,
+}
+
 /// One entry returned by a filesystem translator's directory enumeration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DirectoryEntry<'a> {
@@ -67,6 +76,23 @@ pub trait FilesystemTranslator {
     ///
     /// Returns the translator's filesystem error when the child cannot be resolved.
     fn lookup_at(&self, _directory_id: u64, _name: &str) -> Result<TranslatorNode, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Create a child object relative to a translator-owned directory object.
+    ///
+    /// Translators that do not support child creation reject requests with
+    /// [`FsError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the object cannot be created.
+    fn create_at(
+        &self,
+        _directory_id: u64,
+        _name: &str,
+        _kind: CreateKind,
+    ) -> Result<TranslatorNode, FsError> {
         Err(FsError::Unsupported)
     }
 
@@ -264,6 +290,46 @@ impl<'a, const N: usize> MountTable<'a, N> {
         let node = translator
             .translator
             .lookup_at(directory.object_id, name)
+            .map_err(NamespaceError::Translator)?;
+        Ok(FsHandle {
+            translator: translator.translator,
+            translator_id: translator.translator_id,
+            object_id: node.object_id,
+            kind: node.kind,
+        })
+    }
+
+    /// Create a child object relative to a directory handle.
+    ///
+    /// The name must be one canonical component. Handles not owned by this table,
+    /// non-directory parents, and unsupported translator operations are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::InvalidPath`] for an invalid child name,
+    /// [`NamespaceError::Translator`] for a non-directory handle or translator error,
+    /// and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    pub fn create_at(
+        &self,
+        directory: FsHandle<'_>,
+        name: &str,
+        kind: CreateKind,
+    ) -> Result<FsHandle<'a>, NamespaceError> {
+        if directory.kind != NodeKind::Directory {
+            return Err(NamespaceError::Translator(FsError::NotDirectory));
+        }
+        if !is_canonical_component(name) {
+            return Err(NamespaceError::InvalidPath);
+        }
+        let translator = self.mounts[..self.length]
+            .iter()
+            .flatten()
+            .find(|mount| core::ptr::eq(mount.translator, directory.translator))
+            .copied()
+            .ok_or(NamespaceError::InvalidHandle)?;
+        let node = translator
+            .translator
+            .create_at(directory.object_id, name, kind)
             .map_err(NamespaceError::Translator)?;
         Ok(FsHandle {
             translator: translator.translator,

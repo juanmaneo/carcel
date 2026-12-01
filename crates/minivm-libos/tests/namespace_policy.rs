@@ -1,8 +1,8 @@
 use core::cell::Cell;
 
 use minivm_libos::{
-    DirectoryEntry, FilesystemTranslator, FsError, FsHandle, MountTable, NamespaceError, NodeKind,
-    TranslatorId, TranslatorNode,
+    CreateKind, DirectoryEntry, FilesystemTranslator, FsError, FsHandle, MountTable,
+    NamespaceError, NodeKind, TranslatorId, TranslatorNode,
 };
 
 struct TestTranslator {
@@ -42,6 +42,61 @@ impl FilesystemTranslator for TestTranslator {
         if let Some(error) = self.read_error {
             return Err(error);
         }
+        Ok(0)
+    }
+}
+
+struct CreateTranslator {
+    id: TranslatorId,
+    create_at_calls: Cell<usize>,
+}
+
+impl FilesystemTranslator for CreateTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        match relative_path {
+            "" | "parent" => Ok(TranslatorNode {
+                object_id: 0,
+                kind: NodeKind::Directory,
+            }),
+            "file" => Ok(TranslatorNode {
+                object_id: 99,
+                kind: NodeKind::File,
+            }),
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    fn create_at(
+        &self,
+        directory_id: u64,
+        name: &str,
+        kind: CreateKind,
+    ) -> Result<TranslatorNode, FsError> {
+        self.create_at_calls.set(self.create_at_calls.get() + 1);
+        if directory_id != 0 {
+            return Err(FsError::NotDirectory);
+        }
+        if name == "error" {
+            return Err(FsError::Io);
+        }
+        let node = match kind {
+            CreateKind::File => TranslatorNode {
+                object_id: 7,
+                kind: NodeKind::File,
+            },
+            CreateKind::Directory => TranslatorNode {
+                object_id: 8,
+                kind: NodeKind::Directory,
+            },
+        };
+        Ok(node)
+    }
+
+    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, FsError> {
         Ok(0)
     }
 }
@@ -394,6 +449,154 @@ fn translators_without_handle_relative_lookup_reject_it_as_unsupported() {
         table.lookup_at(directory, "file"),
         Err(NamespaceError::Translator(FsError::Unsupported)),
         "translators without handle-relative lookup should fail closed"
+    );
+}
+
+#[test]
+fn create_at_returns_handles_for_requested_file_and_directory_kinds() {
+    let translator = CreateTranslator {
+        id: TranslatorId(26),
+        create_at_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    let created_file = table
+        .create_at(directory, "new-file", CreateKind::File)
+        .expect("the translator should create a file");
+    let created_directory = table
+        .create_at(directory, "new-directory", CreateKind::Directory)
+        .expect("the translator should create a directory");
+    assert_eq!(
+        created_file.object_id(),
+        7,
+        "the created file handle should retain the translator object identity"
+    );
+    assert_eq!(
+        created_file.kind(),
+        NodeKind::File,
+        "the created file handle should retain its node kind"
+    );
+    assert_eq!(
+        created_directory.object_id(),
+        8,
+        "the created directory handle should retain the translator object identity"
+    );
+    assert_eq!(
+        created_directory.kind(),
+        NodeKind::Directory,
+        "the created directory handle should retain its node kind"
+    );
+    assert_eq!(
+        translator.create_at_calls.get(),
+        2,
+        "each valid create request should reach the translator once"
+    );
+}
+
+#[test]
+fn create_at_rejects_invalid_names_before_the_translator() {
+    let translator = CreateTranslator {
+        id: TranslatorId(27),
+        create_at_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    for name in ["", ".", "..", "child/grandchild", "/child", "nul\0child"] {
+        assert_eq!(
+            table.create_at(directory, name, CreateKind::File),
+            Err(NamespaceError::InvalidPath),
+            "child creation should reject invalid path components"
+        );
+    }
+    assert_eq!(
+        translator.create_at_calls.get(),
+        0,
+        "invalid child names must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn create_at_rejects_file_parents_before_the_translator() {
+    let translator = CreateTranslator {
+        id: TranslatorId(28),
+        create_at_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let file = table
+        .lookup("/file")
+        .expect("the translator should resolve the file");
+
+    assert_eq!(
+        table.create_at(file, "child", CreateKind::File),
+        Err(NamespaceError::Translator(FsError::NotDirectory)),
+        "file handles must not be used as creation parents"
+    );
+    assert_eq!(
+        translator.create_at_calls.get(),
+        0,
+        "a file parent must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn create_at_propagates_translator_errors() {
+    let translator = CreateTranslator {
+        id: TranslatorId(29),
+        create_at_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    assert_eq!(
+        table.create_at(directory, "error", CreateKind::File),
+        Err(NamespaceError::Translator(FsError::Io)),
+        "the translator's create failure should reach the caller"
+    );
+    assert_eq!(
+        translator.create_at_calls.get(),
+        1,
+        "a valid create request should reach the translator before propagating its error"
+    );
+}
+
+#[test]
+fn translators_without_creation_support_reject_create_requests() {
+    let translator = TestTranslator {
+        id: TranslatorId(30),
+        read_error: None,
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/directory")
+        .expect("the translator should resolve its directory");
+
+    assert_eq!(
+        table.create_at(directory, "new-file", CreateKind::File),
+        Err(NamespaceError::Translator(FsError::Unsupported)),
+        "translators without creation support should fail closed"
     );
 }
 
