@@ -3,9 +3,9 @@
 
 //! Policy layer built over minivm's exokernel-style resource grants.
 //!
-//! This first libOS component applies a page quota and turns raw frame grants
-//! into generation-checked page IDs. Mapping, virtual memory, storage, and
-//! process abstractions are intentionally not claimed yet.
+//! The LibOS applies a page quota, wraps raw frame grants in generation-checked
+//! page IDs, and records virtual-page mapping metadata. Those records do not
+//! program hardware page tables; storage and process abstractions remain future work.
 
 pub mod memory;
 pub mod namespace;

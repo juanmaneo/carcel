@@ -198,6 +198,47 @@ fn mapping_rejects_duplicate_virtual_pages_and_capacity_overflow() {
 }
 
 #[test]
+fn unmapping_keeps_a_page_grant_live_until_the_allocator_releases_it() {
+    let pool = FramePool::<1>::new(ResourceDomainId::new(42), &MEMORY)
+        .expect("test memory should provide a frame");
+    let mut allocator = PageAllocator::<_, 1>::new(42, 1, pool);
+    let page_id = allocator
+        .allocate()
+        .expect("the page allocator should grant one frame");
+    let frame_start = allocator
+        .frame_start(page_id)
+        .expect("the allocated page should identify its frame");
+    let virtual_page = VirtualPage::new(0x4000).expect("the virtual page should be aligned");
+    let mut address_space = AddressSpace::<1>::new();
+    address_space
+        .map(virtual_page, page_id, MappingPermissions::ReadWrite)
+        .expect("the address space should accept the allocated page");
+
+    address_space
+        .unmap(virtual_page)
+        .expect("the mapped page should be removable from the address space");
+    assert_eq!(
+        allocator.frame_start(page_id),
+        Ok(frame_start),
+        "removing mapping metadata must not revoke the exokernel grant"
+    );
+    assert_eq!(
+        allocator.live_pages(),
+        1,
+        "unmapping must not consume or release page quota"
+    );
+
+    allocator
+        .release(page_id)
+        .expect("the page allocator should revoke the grant explicitly");
+    assert_eq!(
+        allocator.live_pages(),
+        0,
+        "only explicit grant release should free the page quota"
+    );
+}
+
+#[test]
 fn zero_capacity_address_space_rejects_mapping_without_allocating_a_slot() {
     let (page_id, _, _) = allocated_pages();
     let virtual_page = VirtualPage::new(0x4000).expect("the virtual page should be aligned");
