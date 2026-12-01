@@ -51,6 +51,17 @@ pub trait FilesystemTranslator {
     ///
     /// Returns the translator's filesystem error when the object cannot be read.
     fn read(&self, object_id: u64, offset: u64, output: &mut [u8]) -> Result<usize, FsError>;
+
+    /// Write bytes to a translator-local object at the given offset.
+    ///
+    /// Translators that do not support writes reject them with [`FsError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the object cannot be written.
+    fn write(&self, _object_id: u64, _offset: u64, _input: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Unsupported)
+    }
 }
 
 /// A stable reference to an object owned by a specific filesystem translator instance.
@@ -198,6 +209,35 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .ok_or(NamespaceError::InvalidHandle)?;
         translator
             .read(handle.object_id, offset, output)
+            .map_err(NamespaceError::Translator)
+    }
+
+    /// Write bytes to an object previously resolved through this mount table.
+    ///
+    /// Directories and handles owned by translators outside this table are rejected
+    /// before the translator is called.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::Translator`] for directory or translator errors, and
+    /// [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    pub fn write(
+        &self,
+        handle: FsHandle<'_>,
+        offset: u64,
+        input: &[u8],
+    ) -> Result<usize, NamespaceError> {
+        if handle.kind == NodeKind::Directory {
+            return Err(NamespaceError::Translator(FsError::IsDirectory));
+        }
+        let translator = self.mounts[..self.length]
+            .iter()
+            .flatten()
+            .find(|mount| core::ptr::eq(mount.translator, handle.translator))
+            .map(|mount| mount.translator)
+            .ok_or(NamespaceError::InvalidHandle)?;
+        translator
+            .write(handle.object_id, offset, input)
             .map_err(NamespaceError::Translator)
     }
 

@@ -9,6 +9,7 @@ struct TestTranslator {
     id: TranslatorId,
     contents: &'static [u8],
     read_calls: Cell<usize>,
+    write_calls: Cell<usize>,
 }
 
 impl FilesystemTranslator for TestTranslator {
@@ -39,6 +40,11 @@ impl FilesystemTranslator for TestTranslator {
         output[..count].copy_from_slice(&remaining[..count]);
         Ok(count)
     }
+
+    fn write(&self, _object_id: u64, _offset: u64, input: &[u8]) -> Result<usize, FsError> {
+        self.write_calls.set(self.write_calls.get() + 1);
+        Ok(input.len())
+    }
 }
 
 #[test]
@@ -47,11 +53,13 @@ fn handle_cannot_be_replayed_through_another_table_with_same_translator_id() {
         id: TranslatorId(7),
         contents: b"first",
         read_calls: Cell::new(0),
+        write_calls: Cell::new(0),
     };
     let second_translator = TestTranslator {
         id: TranslatorId(7),
         contents: b"second",
         read_calls: Cell::new(0),
+        write_calls: Cell::new(0),
     };
     let mut first_table = MountTable::<1>::new();
     first_table
@@ -76,5 +84,15 @@ fn handle_cannot_be_replayed_through_another_table_with_same_translator_id() {
         second_translator.read_calls.get(),
         0,
         "a foreign handle must be rejected before reaching the translator"
+    );
+    assert_eq!(
+        second_table.write(handle, 0, b"blocked"),
+        Err(NamespaceError::InvalidHandle),
+        "a foreign handle must not be written through another translator instance"
+    );
+    assert_eq!(
+        second_translator.write_calls.get(),
+        0,
+        "a foreign write must be rejected before reaching the translator"
     );
 }

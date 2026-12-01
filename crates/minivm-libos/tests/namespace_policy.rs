@@ -1,3 +1,5 @@
+use core::cell::Cell;
+
 use minivm_libos::{
     FilesystemTranslator, FsError, FsHandle, MountTable, NamespaceError, NodeKind, TranslatorId,
     TranslatorNode,
@@ -368,6 +370,146 @@ fn mounts_one_translator_at_multiple_paths_for_bind_like_aliases() {
         table.read(file, 0, &mut output),
         Ok(0),
         "the alias should return handles that the mount table can read"
+    );
+}
+
+struct WriteTranslator {
+    id: TranslatorId,
+    write_error: Option<FsError>,
+    write_calls: Cell<usize>,
+}
+
+impl FilesystemTranslator for WriteTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        match relative_path {
+            "" | "directory" => Ok(TranslatorNode {
+                object_id: 1,
+                kind: NodeKind::Directory,
+            }),
+            "file" => Ok(TranslatorNode {
+                object_id: 2,
+                kind: NodeKind::File,
+            }),
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    fn read(&self, _object_id: u64, _offset: u64, _output: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+
+    fn write(&self, _object_id: u64, _offset: u64, input: &[u8]) -> Result<usize, FsError> {
+        self.write_calls.set(self.write_calls.get() + 1);
+        if let Some(error) = self.write_error {
+            return Err(error);
+        }
+        Ok(input.len())
+    }
+}
+
+#[test]
+fn writes_forward_to_the_translator() {
+    let translator = WriteTranslator {
+        id: TranslatorId(13),
+        write_error: None,
+        write_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let file = table
+        .lookup("/file")
+        .expect("the translator should resolve the file");
+
+    assert_eq!(
+        table.write(file, 0, b"data"),
+        Ok(4),
+        "a writable translator should report its written byte count"
+    );
+    assert_eq!(
+        translator.write_calls.get(),
+        1,
+        "a valid file write should reach the translator once"
+    );
+}
+
+#[test]
+fn writes_reject_directories_before_the_translator() {
+    let translator = WriteTranslator {
+        id: TranslatorId(14),
+        write_error: None,
+        write_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/directory")
+        .expect("the translator should resolve the directory");
+
+    assert_eq!(
+        table.write(directory, 0, b"data"),
+        Err(NamespaceError::Translator(FsError::IsDirectory)),
+        "directory handles must not be passed to the translator's file writer"
+    );
+    assert_eq!(
+        translator.write_calls.get(),
+        0,
+        "directory writes must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn writes_propagate_translator_errors() {
+    let translator = WriteTranslator {
+        id: TranslatorId(15),
+        write_error: Some(FsError::PermissionDenied),
+        write_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let file = table
+        .lookup("/file")
+        .expect("the translator should resolve the file");
+
+    assert_eq!(
+        table.write(file, 0, b"data"),
+        Err(NamespaceError::Translator(FsError::PermissionDenied)),
+        "the caller should receive the translator's write error"
+    );
+    assert_eq!(
+        translator.write_calls.get(),
+        1,
+        "a valid write request should reach the translator before its error is returned"
+    );
+}
+
+#[test]
+fn translators_without_write_support_reject_writes_as_unsupported() {
+    let translator = TestTranslator {
+        id: TranslatorId(16),
+        read_error: None,
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let file = table
+        .lookup("/file")
+        .expect("the translator should resolve the file");
+
+    assert_eq!(
+        table.write(file, 0, b"data"),
+        Err(NamespaceError::Translator(FsError::Unsupported)),
+        "translators without write support should fail closed"
     );
 }
 
