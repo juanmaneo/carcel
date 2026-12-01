@@ -561,14 +561,29 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .map_err(NamespaceError::Translator)
     }
 
+    /// Read bytes from a regular-file handle.
+    ///
+    /// Symlink targets use [`Self::read_link`]. Device nodes and other non-file kinds
+    /// are rejected until they have explicit operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::Translator`] for non-file kinds or translator errors,
+    /// and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
     pub fn read(
         &self,
         handle: FsHandle<'_>,
         offset: u64,
         output: &mut [u8],
     ) -> Result<usize, NamespaceError> {
-        if handle.kind == NodeKind::Directory {
-            return Err(NamespaceError::Translator(FsError::IsDirectory));
+        match handle.kind {
+            NodeKind::File => {}
+            NodeKind::Directory => {
+                return Err(NamespaceError::Translator(FsError::IsDirectory));
+            }
+            NodeKind::Symlink | NodeKind::Device => {
+                return Err(NamespaceError::Translator(FsError::Unsupported));
+            }
         }
         let translator = self.mounts[..self.length]
             .iter()
@@ -581,23 +596,30 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .map_err(NamespaceError::Translator)
     }
 
-    /// Write bytes to an object previously resolved through this mount table.
+    /// Write bytes to a regular-file handle previously resolved through this mount table.
     ///
-    /// Directories and handles owned by translators outside this table are rejected
-    /// before the translator is called.
+    /// Symlink targets use [`Self::read_link`]. Device nodes and other non-file kinds
+    /// are rejected until they have explicit operations. Handles owned by translators
+    /// outside this table are also rejected before the translator is called.
     ///
     /// # Errors
     ///
-    /// Returns [`NamespaceError::Translator`] for directory or translator errors, and
-    /// [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    /// Returns [`NamespaceError::Translator`] for non-file kinds or translator errors,
+    /// and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
     pub fn write(
         &self,
         handle: FsHandle<'_>,
         offset: u64,
         input: &[u8],
     ) -> Result<usize, NamespaceError> {
-        if handle.kind == NodeKind::Directory {
-            return Err(NamespaceError::Translator(FsError::IsDirectory));
+        match handle.kind {
+            NodeKind::File => {}
+            NodeKind::Directory => {
+                return Err(NamespaceError::Translator(FsError::IsDirectory));
+            }
+            NodeKind::Symlink | NodeKind::Device => {
+                return Err(NamespaceError::Translator(FsError::Unsupported));
+            }
         }
         let translator = self.mounts[..self.length]
             .iter()

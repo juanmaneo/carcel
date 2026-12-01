@@ -1583,6 +1583,47 @@ fn mounts_one_translator_at_multiple_paths_for_bind_like_aliases() {
     );
 }
 
+struct NonFileIoTranslator {
+    id: TranslatorId,
+    read_write_calls: Cell<(usize, usize)>,
+}
+
+impl FilesystemTranslator for NonFileIoTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        match relative_path {
+            "" => Ok(TranslatorNode {
+                object_id: 0,
+                kind: NodeKind::Directory,
+            }),
+            "symlink" => Ok(TranslatorNode {
+                object_id: 1,
+                kind: NodeKind::Symlink,
+            }),
+            "device" => Ok(TranslatorNode {
+                object_id: 2,
+                kind: NodeKind::Device,
+            }),
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, FsError> {
+        let (reads, writes) = self.read_write_calls.get();
+        self.read_write_calls.set((reads + 1, writes));
+        Ok(0)
+    }
+
+    fn write(&self, _: u64, _: u64, input: &[u8]) -> Result<usize, FsError> {
+        let (reads, writes) = self.read_write_calls.get();
+        self.read_write_calls.set((reads, writes + 1));
+        Ok(input.len())
+    }
+}
+
 struct SymlinkTranslator {
     id: TranslatorId,
     target: &'static str,
@@ -1907,6 +1948,40 @@ fn directory_enumeration_returns_entries_and_end_of_directory() {
         translator.read_dir_calls.get(),
         2,
         "each directory cursor request should reach the translator"
+    );
+}
+
+#[test]
+fn generic_read_and_write_reject_symlink_and_device_handles() {
+    let translator = NonFileIoTranslator {
+        id: TranslatorId(60),
+        read_write_calls: Cell::new((0, 0)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let mut output = [0; 1];
+
+    for path in ["/symlink", "/device"] {
+        let handle = table
+            .lookup(path)
+            .expect("the translator should resolve the non-file object");
+        assert_eq!(
+            table.read(handle, 0, &mut output),
+            Err(NamespaceError::Translator(FsError::Unsupported)),
+            "generic reads must reject non-file object handles"
+        );
+        assert_eq!(
+            table.write(handle, 0, b"data"),
+            Err(NamespaceError::Translator(FsError::Unsupported)),
+            "generic writes must reject non-file object handles"
+        );
+    }
+    assert_eq!(
+        translator.read_write_calls.get(),
+        (0, 0),
+        "non-file data operations must be denied before reaching the translator"
     );
 }
 
