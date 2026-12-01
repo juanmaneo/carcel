@@ -20,6 +20,19 @@ pub struct TranslatorNode {
     pub kind: NodeKind,
 }
 
+/// One entry returned by a filesystem translator's directory enumeration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DirectoryEntry<'a> {
+    /// Name of the entry, borrowed from the owning translator.
+    pub name: &'a str,
+    /// Translator-local identity of the entry's object.
+    pub object_id: u64,
+    /// Kind of the referenced object.
+    pub kind: NodeKind,
+    /// Cursor to pass when requesting the next entry.
+    pub next_cursor: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FsError {
     NotFound,
@@ -60,6 +73,23 @@ pub trait FilesystemTranslator {
     ///
     /// Returns the translator's filesystem error when the object cannot be written.
     fn write(&self, _object_id: u64, _offset: u64, _input: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Return the directory entry at `cursor`, with zero identifying the first entry.
+    ///
+    /// The caller passes the returned entry's `next_cursor` to request the next one.
+    /// Translators that do not support enumeration reject requests with
+    /// [`FsError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the object cannot be enumerated.
+    fn read_dir(
+        &self,
+        _object_id: u64,
+        _cursor: u64,
+    ) -> Result<Option<DirectoryEntry<'_>>, FsError> {
         Err(FsError::Unsupported)
     }
 }
@@ -238,6 +268,34 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .ok_or(NamespaceError::InvalidHandle)?;
         translator
             .write(handle.object_id, offset, input)
+            .map_err(NamespaceError::Translator)
+    }
+
+    /// Return a translator-owned directory entry using an object handle.
+    ///
+    /// A directory handle is required. Start with cursor `0`, then pass each returned
+    /// entry's `next_cursor` to continue. `Ok(None)` means enumeration is complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::Translator`] for non-directory handles or translator
+    /// errors, and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    pub fn read_dir(
+        &self,
+        handle: FsHandle<'_>,
+        cursor: u64,
+    ) -> Result<Option<DirectoryEntry<'_>>, NamespaceError> {
+        if handle.kind != NodeKind::Directory {
+            return Err(NamespaceError::Translator(FsError::NotDirectory));
+        }
+        let translator = self.mounts[..self.length]
+            .iter()
+            .flatten()
+            .find(|mount| core::ptr::eq(mount.translator, handle.translator))
+            .map(|mount| mount.translator)
+            .ok_or(NamespaceError::InvalidHandle)?;
+        translator
+            .read_dir(handle.object_id, cursor)
             .map_err(NamespaceError::Translator)
     }
 

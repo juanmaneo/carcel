@@ -14,8 +14,8 @@ pub use memory::{
     AddressSpace, AddressSpaceError, MappingPermissions, MemoryAccess, PageMapping, VirtualPage,
 };
 pub use namespace::{
-    FilesystemTranslator, FsError, FsHandle, MountTable, NamespaceError, NodeKind, TranslatorId,
-    TranslatorNode,
+    DirectoryEntry, FilesystemTranslator, FsError, FsHandle, MountTable, NamespaceError, NodeKind,
+    TranslatorId, TranslatorNode,
 };
 
 use minivm::{FrameGrant, FramePool, FramePoolError};

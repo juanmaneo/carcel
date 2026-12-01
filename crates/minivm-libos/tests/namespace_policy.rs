@@ -1,8 +1,8 @@
 use core::cell::Cell;
 
 use minivm_libos::{
-    FilesystemTranslator, FsError, FsHandle, MountTable, NamespaceError, NodeKind, TranslatorId,
-    TranslatorNode,
+    DirectoryEntry, FilesystemTranslator, FsError, FsHandle, MountTable, NamespaceError, NodeKind,
+    TranslatorId, TranslatorNode,
 };
 
 struct TestTranslator {
@@ -377,6 +377,8 @@ struct WriteTranslator {
     id: TranslatorId,
     write_error: Option<FsError>,
     write_calls: Cell<usize>,
+    read_dir_error: Option<FsError>,
+    read_dir_calls: Cell<usize>,
 }
 
 impl FilesystemTranslator for WriteTranslator {
@@ -409,6 +411,26 @@ impl FilesystemTranslator for WriteTranslator {
         }
         Ok(input.len())
     }
+
+    fn read_dir(
+        &self,
+        _object_id: u64,
+        cursor: u64,
+    ) -> Result<Option<DirectoryEntry<'_>>, FsError> {
+        self.read_dir_calls.set(self.read_dir_calls.get() + 1);
+        if let Some(error) = self.read_dir_error {
+            return Err(error);
+        }
+        if cursor == 0 {
+            return Ok(Some(DirectoryEntry {
+                name: "alpha",
+                object_id: 2,
+                kind: NodeKind::File,
+                next_cursor: 1,
+            }));
+        }
+        Ok(None)
+    }
 }
 
 #[test]
@@ -417,6 +439,8 @@ fn writes_forward_to_the_translator() {
         id: TranslatorId(13),
         write_error: None,
         write_calls: Cell::new(0),
+        read_dir_error: None,
+        read_dir_calls: Cell::new(0),
     };
     let mut table = MountTable::<1>::new();
     table
@@ -444,6 +468,8 @@ fn writes_reject_directories_before_the_translator() {
         id: TranslatorId(14),
         write_error: None,
         write_calls: Cell::new(0),
+        read_dir_error: None,
+        read_dir_calls: Cell::new(0),
     };
     let mut table = MountTable::<1>::new();
     table
@@ -471,6 +497,8 @@ fn writes_propagate_translator_errors() {
         id: TranslatorId(15),
         write_error: Some(FsError::PermissionDenied),
         write_calls: Cell::new(0),
+        read_dir_error: None,
+        read_dir_calls: Cell::new(0),
     };
     let mut table = MountTable::<1>::new();
     table
@@ -510,6 +538,164 @@ fn translators_without_write_support_reject_writes_as_unsupported() {
         table.write(file, 0, b"data"),
         Err(NamespaceError::Translator(FsError::Unsupported)),
         "translators without write support should fail closed"
+    );
+}
+
+#[test]
+fn directory_enumeration_returns_entries_and_end_of_directory() {
+    let translator = WriteTranslator {
+        id: TranslatorId(17),
+        write_error: None,
+        write_calls: Cell::new(0),
+        read_dir_error: None,
+        read_dir_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    let entry = table
+        .read_dir(directory, 0)
+        .expect("the translator should enumerate the first entry")
+        .expect("the first directory entry should exist");
+    assert_eq!(
+        entry,
+        DirectoryEntry {
+            name: "alpha",
+            object_id: 2,
+            kind: NodeKind::File,
+            next_cursor: 1,
+        },
+        "enumeration should preserve translator-owned entry metadata"
+    );
+    assert_ne!(
+        entry,
+        DirectoryEntry {
+            name: "beta",
+            ..entry
+        },
+        "directory entries with different names should not compare equal"
+    );
+    assert_ne!(
+        entry,
+        DirectoryEntry {
+            object_id: 3,
+            ..entry
+        },
+        "directory entries with different object IDs should not compare equal"
+    );
+    assert_ne!(
+        entry,
+        DirectoryEntry {
+            kind: NodeKind::Directory,
+            ..entry
+        },
+        "directory entries with different node kinds should not compare equal"
+    );
+    assert_ne!(
+        entry,
+        DirectoryEntry {
+            next_cursor: 2,
+            ..entry
+        },
+        "directory entries with different cursors should not compare equal"
+    );
+    assert!(
+        format!("{entry:?}").contains("next_cursor"),
+        "directory entry debug output should include its continuation cursor"
+    );
+    assert_eq!(
+        table.read_dir(directory, entry.next_cursor),
+        Ok(None),
+        "a completed directory should report end-of-directory"
+    );
+    assert_eq!(
+        translator.read_dir_calls.get(),
+        2,
+        "each directory cursor request should reach the translator"
+    );
+}
+
+#[test]
+fn directory_enumeration_rejects_files_before_the_translator() {
+    let translator = WriteTranslator {
+        id: TranslatorId(18),
+        write_error: None,
+        write_calls: Cell::new(0),
+        read_dir_error: None,
+        read_dir_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let file = table
+        .lookup("/file")
+        .expect("the translator should resolve the file");
+
+    assert_eq!(
+        table.read_dir(file, 0),
+        Err(NamespaceError::Translator(FsError::NotDirectory)),
+        "directory enumeration must reject non-directory handles"
+    );
+    assert_eq!(
+        translator.read_dir_calls.get(),
+        0,
+        "a non-directory handle must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn directory_enumeration_propagates_translator_errors() {
+    let translator = WriteTranslator {
+        id: TranslatorId(19),
+        write_error: None,
+        write_calls: Cell::new(0),
+        read_dir_error: Some(FsError::Io),
+        read_dir_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    assert_eq!(
+        table.read_dir(directory, 0),
+        Err(NamespaceError::Translator(FsError::Io)),
+        "the caller should receive directory enumeration errors"
+    );
+    assert_eq!(
+        translator.read_dir_calls.get(),
+        1,
+        "a valid directory request should reach the translator once"
+    );
+}
+
+#[test]
+fn translators_without_directory_enumeration_reject_it_as_unsupported() {
+    let translator = TestTranslator {
+        id: TranslatorId(20),
+        read_error: None,
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    assert_eq!(
+        table.read_dir(directory, 0),
+        Err(NamespaceError::Translator(FsError::Unsupported)),
+        "translators without enumeration support should fail closed"
     );
 }
 

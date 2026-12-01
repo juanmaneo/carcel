@@ -1,8 +1,8 @@
 use core::cell::Cell;
 
 use minivm_libos::{
-    FilesystemTranslator, FsError, MountTable, NamespaceError, NodeKind, TranslatorId,
-    TranslatorNode,
+    DirectoryEntry, FilesystemTranslator, FsError, MountTable, NamespaceError, NodeKind,
+    TranslatorId, TranslatorNode,
 };
 
 struct TestTranslator {
@@ -10,6 +10,7 @@ struct TestTranslator {
     contents: &'static [u8],
     read_calls: Cell<usize>,
     write_calls: Cell<usize>,
+    read_dir_calls: Cell<usize>,
 }
 
 impl FilesystemTranslator for TestTranslator {
@@ -18,13 +19,17 @@ impl FilesystemTranslator for TestTranslator {
     }
 
     fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
-        if relative_path != "file" {
-            return Err(FsError::NotFound);
+        match relative_path {
+            "" | "directory" => Ok(TranslatorNode {
+                object_id: 0,
+                kind: NodeKind::Directory,
+            }),
+            "file" => Ok(TranslatorNode {
+                object_id: 1,
+                kind: NodeKind::File,
+            }),
+            _ => Err(FsError::NotFound),
         }
-        Ok(TranslatorNode {
-            object_id: 1,
-            kind: NodeKind::File,
-        })
     }
 
     fn read(&self, object_id: u64, offset: u64, output: &mut [u8]) -> Result<usize, FsError> {
@@ -45,6 +50,15 @@ impl FilesystemTranslator for TestTranslator {
         self.write_calls.set(self.write_calls.get() + 1);
         Ok(input.len())
     }
+
+    fn read_dir(
+        &self,
+        _object_id: u64,
+        _cursor: u64,
+    ) -> Result<Option<DirectoryEntry<'_>>, FsError> {
+        self.read_dir_calls.set(self.read_dir_calls.get() + 1);
+        Err(FsError::Io)
+    }
 }
 
 #[test]
@@ -54,12 +68,14 @@ fn handle_cannot_be_replayed_through_another_table_with_same_translator_id() {
         contents: b"first",
         read_calls: Cell::new(0),
         write_calls: Cell::new(0),
+        read_dir_calls: Cell::new(0),
     };
     let second_translator = TestTranslator {
         id: TranslatorId(7),
         contents: b"second",
         read_calls: Cell::new(0),
         write_calls: Cell::new(0),
+        read_dir_calls: Cell::new(0),
     };
     let mut first_table = MountTable::<1>::new();
     first_table
@@ -94,5 +110,19 @@ fn handle_cannot_be_replayed_through_another_table_with_same_translator_id() {
         second_translator.write_calls.get(),
         0,
         "a foreign write must be rejected before reaching the translator"
+    );
+
+    let directory = first_table
+        .lookup("/directory")
+        .expect("the first table should resolve its directory");
+    assert_eq!(
+        second_table.read_dir(directory, 0),
+        Err(NamespaceError::InvalidHandle),
+        "a foreign directory handle must not be enumerated through another translator"
+    );
+    assert_eq!(
+        second_translator.read_dir_calls.get(),
+        0,
+        "a foreign enumeration request must be rejected before reaching the translator"
     );
 }
