@@ -580,7 +580,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
     /// # Errors
     ///
     /// Returns [`NamespaceError::Translator`] for non-directory handles or translator
-    /// errors, and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    /// errors, [`NamespaceError::InvalidHandle`] for a handle not owned by this table,
+    /// and [`NamespaceError::InvalidDirectoryEntry`] when the translator returns a name
+    /// that is not one canonical path component.
     pub fn read_dir(
         &self,
         handle: FsHandle<'_>,
@@ -595,9 +597,13 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .find(|mount| core::ptr::eq(mount.translator, handle.translator))
             .map(|mount| mount.translator)
             .ok_or(NamespaceError::InvalidHandle)?;
-        translator
+        let entry = translator
             .read_dir(handle.object_id, cursor)
-            .map_err(NamespaceError::Translator)
+            .map_err(NamespaceError::Translator)?;
+        if entry.is_some_and(|entry| !is_canonical_component(entry.name)) {
+            return Err(NamespaceError::InvalidDirectoryEntry);
+        }
+        Ok(entry)
     }
 
     fn route<'b>(&self, path: &'b str) -> Result<(Mount<'a>, &'b str), NamespaceError> {
@@ -639,6 +645,8 @@ pub enum NamespaceError {
     CrossTranslator,
     /// A translator returned an object kind different from the requested kind.
     UnexpectedNodeKind,
+    /// A translator returned a directory entry name that is not one safe component.
+    InvalidDirectoryEntry,
     Translator(FsError),
 }
 

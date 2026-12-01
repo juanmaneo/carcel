@@ -1560,6 +1560,43 @@ fn mounts_one_translator_at_multiple_paths_for_bind_like_aliases() {
     );
 }
 
+struct DirectoryEntryTranslator {
+    id: TranslatorId,
+    entry_name: &'static str,
+    read_dir_calls: Cell<usize>,
+}
+
+impl FilesystemTranslator for DirectoryEntryTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        if relative_path.is_empty() {
+            Ok(TranslatorNode {
+                object_id: 1,
+                kind: NodeKind::Directory,
+            })
+        } else {
+            Err(FsError::NotFound)
+        }
+    }
+
+    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+
+    fn read_dir(&self, _: u64, _: u64) -> Result<Option<DirectoryEntry<'_>>, FsError> {
+        self.read_dir_calls.set(self.read_dir_calls.get() + 1);
+        Ok(Some(DirectoryEntry {
+            name: self.entry_name,
+            object_id: 2,
+            kind: NodeKind::File,
+            next_cursor: 1,
+        }))
+    }
+}
+
 struct WriteTranslator {
     id: TranslatorId,
     write_error: Option<FsError>,
@@ -1805,6 +1842,35 @@ fn directory_enumeration_returns_entries_and_end_of_directory() {
         2,
         "each directory cursor request should reach the translator"
     );
+}
+
+#[test]
+fn directory_enumeration_rejects_malformed_translator_names() {
+    for entry_name in ["", ".", "..", "nested/name", "/absolute", "bad\0name"] {
+        let translator = DirectoryEntryTranslator {
+            id: TranslatorId(21),
+            entry_name,
+            read_dir_calls: Cell::new(0),
+        };
+        let mut table = MountTable::<1>::new();
+        table
+            .mount("/", &translator)
+            .expect("the root translator should mount");
+        let directory = table
+            .lookup("/")
+            .expect("the translator should resolve its root directory");
+
+        assert_eq!(
+            table.read_dir(directory, 0),
+            Err(NamespaceError::InvalidDirectoryEntry),
+            "malformed translator names must not be returned as directory entries"
+        );
+        assert_eq!(
+            translator.read_dir_calls.get(),
+            1,
+            "a malformed entry is detected after exactly one translator response"
+        );
+    }
 }
 
 #[test]
