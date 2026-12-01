@@ -510,7 +510,15 @@ fn handle_relative_lookup_rejects_invalid_names_before_the_translator() {
         .lookup("/parent")
         .expect("the translator should resolve the parent directory");
 
-    for name in ["", ".", "..", "child/grandchild", "/child", "nul\0child"] {
+    for name in [
+        "",
+        ".",
+        "..",
+        "child/grandchild",
+        "child\\grandchild",
+        "/child",
+        "nul\0child",
+    ] {
         assert_eq!(
             table.lookup_at(directory, name),
             Err(NamespaceError::InvalidPath),
@@ -1412,8 +1420,19 @@ fn mount_table_rejects_noncanonical_component_paths() {
         Err(NamespaceError::InvalidPath),
         "mount paths with trailing separators should be rejected"
     );
+    assert_eq!(
+        table.mount("/invalid\\path", &translator),
+        Err(NamespaceError::InvalidPath),
+        "mount paths must reject host-specific backslash separators"
+    );
 
-    for path in ["/data/./file", "/data//file", "/data/../secret"] {
+    for path in [
+        "/data/./file",
+        "/data//file",
+        "/data/../secret",
+        "/data\\..\\secret",
+        "/data/bad\0name",
+    ] {
         assert_eq!(
             table.lookup(path),
             Err(NamespaceError::InvalidPath),

@@ -651,7 +651,12 @@ pub enum NamespaceError {
 }
 
 fn is_canonical_component(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
 }
 
 fn is_canonical_path(path: &str) -> bool {
@@ -664,9 +669,7 @@ fn is_canonical_path(path: &str) -> bool {
     if path.ends_with('/') {
         return false;
     }
-    path[1..]
-        .split('/')
-        .all(|component| !component.is_empty() && component != "." && component != "..")
+    path[1..].split('/').all(is_canonical_component)
 }
 
 fn path_is_under(path: &str, mount: &str) -> bool {
