@@ -18,6 +18,10 @@ The goal is a familiar Unix-like environment for a guest—not Linux kernel comp
 
 `GuestAbi` is a Rust source-level API with an explicit version constant. It is not a stable Rust binary ABI, a C ABI, or a wire protocol. A future cross-language or independently compiled guest boundary will need a separately specified representation and compatibility contract.
 
+### Namespace-scoped handle identity
+
+Each [`MountTable`] is bound to a [`NamespaceId`] at construction time. When a translator is mounted, the table records its own `NamespaceId` alongside the translator reference. Every [`FsHandle`] issued by the table carries both the translator's [`TranslatorId`] and the table's `NamespaceId`. A handle is accepted only if both identifiers match the receiving table, so a handle issued by one `MountTable` cannot be replayed through another—even when both tables mount the exact same translator instance. Callers that share a translator across multiple mount tables must construct each table with `MountTable::with_id(NamespaceId(n))` using distinct `n` values; the default `MountTable::new()` uses `NamespaceId(0)`.
+
 ## Not a bootable image yet
 
 This milestone does not provide architecture entry assembly, a linker script, page tables, an allocator, interrupt handling, a bootloader adapter, a Firecracker virtio-mmio driver, or Xen PV drivers. Frame grants account for guest-physical ranges but do not themselves map memory or guarantee hardware isolation. It is therefore not yet a deployable Firecracker or Xen guest. The `BootInfo` struct is a Rust-level validated representation, not either hypervisor's wire ABI. Those pieces should live in separate platform crates and translate external boot data into this API.

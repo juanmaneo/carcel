@@ -15,7 +15,7 @@ pub use memory::{
 };
 pub use namespace::{
     CreateKind, DirectoryEntry, FilesystemTranslator, FsError, FsHandle, MountTable,
-    NamespaceError, NodeKind, TranslatorId, TranslatorNode, UnlinkKind,
+    NamespaceError, NamespaceId, NodeKind, TranslatorId, TranslatorNode, UnlinkKind,
 };
 
 use minivm::{FrameGrant, FramePool, FramePoolError};

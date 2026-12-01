@@ -6,6 +6,14 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TranslatorId(pub u64);
 
+/// Identifier distinguishing one mount namespace from another.
+///
+/// Callers that share a translator across multiple [`MountTable`] instances
+/// must assign distinct `NamespaceId` values so handles cannot be replayed
+/// across tables.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NamespaceId(pub u64);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NodeKind {
     File,
@@ -198,14 +206,18 @@ pub trait FilesystemTranslator {
     }
 }
 
-/// A stable reference to an object owned by a specific filesystem translator instance.
+/// A stable reference to an object owned by a specific filesystem translator instance
+/// and mount namespace.
 ///
-/// The lifetime ties the handle to the translator instance that created it, so a
-/// different translator with a colliding [`TranslatorId`] cannot consume it.
+/// The lifetime and namespace identifier tie the handle to both the translator
+/// instance and the [`MountTable`] that created it, so neither a different
+/// translator with a colliding [`TranslatorId`] nor another table mounting the
+/// same translator under a different [`NamespaceId`] can consume it.
 #[derive(Clone, Copy)]
 pub struct FsHandle<'a> {
     translator: &'a dyn FilesystemTranslator,
     translator_id: TranslatorId,
+    namespace_id: NamespaceId,
     object_id: u64,
     kind: NodeKind,
 }
@@ -215,6 +227,7 @@ impl core::fmt::Debug for FsHandle<'_> {
         formatter
             .debug_struct("FsHandle")
             .field("translator_id", &self.translator_id)
+            .field("namespace_id", &self.namespace_id)
             .field("object_id", &self.object_id)
             .field("kind", &self.kind)
             .finish()
@@ -225,6 +238,7 @@ impl PartialEq for FsHandle<'_> {
     fn eq(&self, other: &Self) -> bool {
         core::ptr::eq(self.translator, other.translator)
             && self.translator_id == other.translator_id
+            && self.namespace_id == other.namespace_id
             && self.object_id == other.object_id
             && self.kind == other.kind
     }
@@ -247,6 +261,12 @@ impl FsHandle<'_> {
     pub const fn translator_id(self) -> TranslatorId {
         self.translator_id
     }
+
+    /// Return the namespace identifier that issued this handle.
+    #[must_use]
+    pub const fn namespace_id(self) -> NamespaceId {
+        self.namespace_id
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -259,16 +279,36 @@ struct Mount<'a> {
 /// Fixed-capacity mount namespace. Mounts route absolute virtual paths to
 /// independent filesystem servers; the longest component-boundary prefix wins.
 pub struct MountTable<'a, const N: usize> {
+    namespace_id: NamespaceId,
     mounts: [Option<Mount<'a>>; N],
     length: usize,
 }
 
 impl<'a, const N: usize> MountTable<'a, N> {
+    /// Create a mount table with the default namespace identifier (`NamespaceId(0)`).
+    #[must_use]
     pub fn new() -> Self {
+        Self::with_id(NamespaceId(0))
+    }
+
+    /// Create a mount table bound to a specific namespace identifier.
+    ///
+    /// Callers that share a translator across multiple mount tables must assign
+    /// distinct [`NamespaceId`] values so handles cannot be replayed across
+    /// namespaces.
+    #[must_use]
+    pub fn with_id(namespace_id: NamespaceId) -> Self {
         Self {
+            namespace_id,
             mounts: [None; N],
             length: 0,
         }
+    }
+
+    /// Return the namespace identifier this mount table belongs to.
+    #[must_use]
+    pub const fn id(&self) -> NamespaceId {
+        self.namespace_id
     }
 
     pub const fn len(&self) -> usize {
@@ -321,6 +361,7 @@ impl<'a, const N: usize> MountTable<'a, N> {
         Ok(FsHandle {
             translator: mount.translator,
             translator_id: mount.translator_id,
+            namespace_id: self.namespace_id,
             object_id: node.object_id,
             kind: node.kind,
         })
@@ -350,22 +391,18 @@ impl<'a, const N: usize> MountTable<'a, N> {
         if !is_canonical_component(name) {
             return Err(NamespaceError::InvalidPath);
         }
-        let translator = self.mounts[..self.length]
-            .iter()
-            .flatten()
-            .find(|mount| core::ptr::eq(mount.translator, directory.translator))
-            .copied()
-            .ok_or(NamespaceError::InvalidHandle)?;
-        if self.has_mounted_descendant(translator.translator) {
+        let mount = self.resolve_mount(directory)?;
+        if self.has_mounted_descendant(mount.translator) {
             return Err(NamespaceError::MountBoundary);
         }
-        let node = translator
+        let node = mount
             .translator
             .lookup_at(directory.object_id, name)
             .map_err(NamespaceError::Translator)?;
         Ok(FsHandle {
-            translator: translator.translator,
-            translator_id: translator.translator_id,
+            translator: mount.translator,
+            translator_id: mount.translator_id,
+            namespace_id: self.namespace_id,
             object_id: node.object_id,
             kind: node.kind,
         })
@@ -384,13 +421,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
         if handle.kind != NodeKind::Symlink {
             return Err(NamespaceError::Translator(FsError::NotSymlink));
         }
-        let translator = self.mounts[..self.length]
-            .iter()
-            .flatten()
-            .find(|mount| core::ptr::eq(mount.translator, handle.translator))
-            .map(|mount| mount.translator)
-            .ok_or(NamespaceError::InvalidHandle)?;
-        translator
+        let mount = self.resolve_mount(handle)?;
+        mount
+            .translator
             .read_link(handle.object_id)
             .map_err(NamespaceError::Translator)
     }
@@ -419,16 +452,11 @@ impl<'a, const N: usize> MountTable<'a, N> {
         if !is_canonical_component(name) {
             return Err(NamespaceError::InvalidPath);
         }
-        let translator = self.mounts[..self.length]
-            .iter()
-            .flatten()
-            .find(|mount| core::ptr::eq(mount.translator, directory.translator))
-            .copied()
-            .ok_or(NamespaceError::InvalidHandle)?;
-        if self.has_mounted_descendant(translator.translator) {
+        let mount = self.resolve_mount(directory)?;
+        if self.has_mounted_descendant(mount.translator) {
             return Err(NamespaceError::MountBoundary);
         }
-        let node = translator
+        let node = mount
             .translator
             .create_at(directory.object_id, name, kind)
             .map_err(NamespaceError::Translator)?;
@@ -440,8 +468,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
             return Err(NamespaceError::UnexpectedNodeKind);
         }
         Ok(FsHandle {
-            translator: translator.translator,
-            translator_id: translator.translator_id,
+            translator: mount.translator,
+            translator_id: mount.translator_id,
+            namespace_id: self.namespace_id,
             object_id: node.object_id,
             kind: node.kind,
         })
@@ -471,16 +500,12 @@ impl<'a, const N: usize> MountTable<'a, N> {
         if !is_canonical_component(name) {
             return Err(NamespaceError::InvalidPath);
         }
-        let translator = self.mounts[..self.length]
-            .iter()
-            .flatten()
-            .find(|mount| core::ptr::eq(mount.translator, directory.translator))
-            .map(|mount| mount.translator)
-            .ok_or(NamespaceError::InvalidHandle)?;
-        if self.has_mounted_descendant(translator) {
+        let mount = self.resolve_mount(directory)?;
+        if self.has_mounted_descendant(mount.translator) {
             return Err(NamespaceError::MountBoundary);
         }
-        translator
+        mount
+            .translator
             .unlink_at(directory.object_id, name, kind)
             .map_err(NamespaceError::Translator)
     }
@@ -510,25 +535,16 @@ impl<'a, const N: usize> MountTable<'a, N> {
         if !is_canonical_component(name) {
             return Err(NamespaceError::InvalidPath);
         }
-        let source_translator = self.mounts[..self.length]
-            .iter()
-            .flatten()
-            .find(|mount| core::ptr::eq(mount.translator, source.translator))
-            .map(|mount| mount.translator)
-            .ok_or(NamespaceError::InvalidHandle)?;
-        let directory_translator = self.mounts[..self.length]
-            .iter()
-            .flatten()
-            .find(|mount| core::ptr::eq(mount.translator, directory.translator))
-            .map(|mount| mount.translator)
-            .ok_or(NamespaceError::InvalidHandle)?;
-        if !core::ptr::eq(source_translator, directory_translator) {
+        let source_mount = self.resolve_mount(source)?;
+        let directory_mount = self.resolve_mount(directory)?;
+        if !core::ptr::eq(source_mount.translator, directory_mount.translator) {
             return Err(NamespaceError::CrossTranslator);
         }
-        if self.has_mounted_descendant(directory_translator) {
+        if self.has_mounted_descendant(directory_mount.translator) {
             return Err(NamespaceError::MountBoundary);
         }
-        source_translator
+        source_mount
+            .translator
             .link_at(source.object_id, directory.object_id, name)
             .map_err(NamespaceError::Translator)
     }
@@ -559,25 +575,16 @@ impl<'a, const N: usize> MountTable<'a, N> {
         if !is_canonical_component(old_name) || !is_canonical_component(new_name) {
             return Err(NamespaceError::InvalidPath);
         }
-        let old_translator = self.mounts[..self.length]
-            .iter()
-            .flatten()
-            .find(|mount| core::ptr::eq(mount.translator, old_directory.translator))
-            .map(|mount| mount.translator)
-            .ok_or(NamespaceError::InvalidHandle)?;
-        let new_translator = self.mounts[..self.length]
-            .iter()
-            .flatten()
-            .find(|mount| core::ptr::eq(mount.translator, new_directory.translator))
-            .map(|mount| mount.translator)
-            .ok_or(NamespaceError::InvalidHandle)?;
-        if !core::ptr::eq(old_translator, new_translator) {
+        let old_mount = self.resolve_mount(old_directory)?;
+        let new_mount = self.resolve_mount(new_directory)?;
+        if !core::ptr::eq(old_mount.translator, new_mount.translator) {
             return Err(NamespaceError::CrossTranslator);
         }
-        if self.has_mounted_descendant(old_translator) {
+        if self.has_mounted_descendant(old_mount.translator) {
             return Err(NamespaceError::MountBoundary);
         }
-        old_translator
+        old_mount
+            .translator
             .rename_at(
                 old_directory.object_id,
                 old_name,
@@ -613,13 +620,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
                 return Err(NamespaceError::Translator(FsError::Unsupported));
             }
         }
-        let translator = self.mounts[..self.length]
-            .iter()
-            .flatten()
-            .find(|mount| core::ptr::eq(mount.translator, handle.translator))
-            .map(|mount| mount.translator)
-            .ok_or(NamespaceError::InvalidHandle)?;
-        let bytes_read = translator
+        let mount = self.resolve_mount(handle)?;
+        let bytes_read = mount
+            .translator
             .read(handle.object_id, offset, output)
             .map_err(NamespaceError::Translator)?;
         if bytes_read > output.len() {
@@ -655,13 +658,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
                 return Err(NamespaceError::Translator(FsError::Unsupported));
             }
         }
-        let translator = self.mounts[..self.length]
-            .iter()
-            .flatten()
-            .find(|mount| core::ptr::eq(mount.translator, handle.translator))
-            .map(|mount| mount.translator)
-            .ok_or(NamespaceError::InvalidHandle)?;
-        let bytes_written = translator
+        let mount = self.resolve_mount(handle)?;
+        let bytes_written = mount
+            .translator
             .write(handle.object_id, offset, input)
             .map_err(NamespaceError::Translator)?;
         if bytes_written > input.len() {
@@ -691,22 +690,30 @@ impl<'a, const N: usize> MountTable<'a, N> {
         if handle.kind != NodeKind::Directory {
             return Err(NamespaceError::Translator(FsError::NotDirectory));
         }
-        let translator = self.mounts[..self.length]
-            .iter()
-            .flatten()
-            .find(|mount| core::ptr::eq(mount.translator, handle.translator))
-            .map(|mount| mount.translator)
-            .ok_or(NamespaceError::InvalidHandle)?;
-        if self.has_mounted_descendant(translator) {
+        let mount = self.resolve_mount(handle)?;
+        if self.has_mounted_descendant(mount.translator) {
             return Err(NamespaceError::MountBoundary);
         }
-        let entry = translator
+        let entry = mount
+            .translator
             .read_dir(handle.object_id, cursor)
             .map_err(NamespaceError::Translator)?;
         if entry.is_some_and(|entry| !is_canonical_component(entry.name)) {
             return Err(NamespaceError::InvalidDirectoryEntry);
         }
         Ok(entry)
+    }
+
+    fn resolve_mount(&self, handle: FsHandle<'_>) -> Result<Mount<'a>, NamespaceError> {
+        if handle.namespace_id != self.namespace_id {
+            return Err(NamespaceError::InvalidHandle);
+        }
+        self.mounts[..self.length]
+            .iter()
+            .flatten()
+            .copied()
+            .find(|mount| core::ptr::eq(mount.translator, handle.translator))
+            .ok_or(NamespaceError::InvalidHandle)
     }
 
     fn has_mounted_descendant(&self, translator: &dyn FilesystemTranslator) -> bool {
