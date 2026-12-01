@@ -83,6 +83,12 @@ impl FilesystemTranslator for CreateTranslator {
         if name == "error" {
             return Err(FsError::Io);
         }
+        if name == "wrong-kind" {
+            return Ok(TranslatorNode {
+                object_id: 9,
+                kind: NodeKind::Directory,
+            });
+        }
         let node = match kind {
             CreateKind::File => TranslatorNode {
                 object_id: 7,
@@ -576,6 +582,32 @@ fn create_at_propagates_translator_errors() {
         translator.create_at_calls.get(),
         1,
         "a valid create request should reach the translator before propagating its error"
+    );
+}
+
+#[test]
+fn create_at_rejects_a_translator_returning_the_wrong_node_kind() {
+    let translator = CreateTranslator {
+        id: TranslatorId(31),
+        create_at_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    assert_eq!(
+        table.create_at(directory, "wrong-kind", CreateKind::File),
+        Err(NamespaceError::UnexpectedNodeKind),
+        "creation should reject metadata inconsistent with the requested object kind"
+    );
+    assert_eq!(
+        translator.create_at_calls.get(),
+        1,
+        "the malformed translator response should only follow one creation request"
     );
 }
 

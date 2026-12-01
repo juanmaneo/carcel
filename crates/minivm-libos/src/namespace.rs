@@ -331,6 +331,13 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .translator
             .create_at(directory.object_id, name, kind)
             .map_err(NamespaceError::Translator)?;
+        let expected_kind = match kind {
+            CreateKind::File => NodeKind::File,
+            CreateKind::Directory => NodeKind::Directory,
+        };
+        if node.kind != expected_kind {
+            return Err(NamespaceError::UnexpectedNodeKind);
+        }
         Ok(FsHandle {
             translator: translator.translator,
             translator_id: translator.translator_id,
@@ -451,6 +458,8 @@ pub enum NamespaceError {
     MountTableFull,
     NoTranslator,
     InvalidHandle,
+    /// A translator returned an object kind different from the requested kind.
+    UnexpectedNodeKind,
     Translator(FsError),
 }
 
