@@ -33,8 +33,23 @@ pub enum FsError {
 /// A filesystem server / translator. Paths passed to `lookup` are relative to
 /// the mount root; returned object IDs remain owned by that translator.
 pub trait FilesystemTranslator {
+    /// Return this translator's stable identity.
+    ///
+    /// A mount table snapshots the returned ID when the translator is mounted.
     fn id(&self) -> TranslatorId;
+
+    /// Resolve a path relative to the mount root.
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the path cannot be resolved.
     fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError>;
+
+    /// Read bytes from a translator-local object at the given offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the object cannot be read.
     fn read(&self, object_id: u64, offset: u64, output: &mut [u8]) -> Result<usize, FsError>;
 }
 
@@ -93,6 +108,7 @@ impl FsHandle<'_> {
 struct Mount<'a> {
     path: &'a str,
     translator: &'a dyn FilesystemTranslator,
+    translator_id: TranslatorId,
 }
 
 /// Fixed-capacity mount namespace. Mounts route absolute virtual paths to
@@ -133,15 +149,20 @@ impl<'a, const N: usize> MountTable<'a, N> {
         {
             return Err(NamespaceError::AlreadyMounted);
         }
+        let translator_id = translator.id();
         if self.mounts[..self.length].iter().flatten().any(|mount| {
-            mount.translator.id() == translator.id() && !core::ptr::eq(mount.translator, translator)
+            mount.translator_id == translator_id && !core::ptr::eq(mount.translator, translator)
         }) {
             return Err(NamespaceError::DuplicateTranslatorId);
         }
         if self.length == N {
             return Err(NamespaceError::MountTableFull);
         }
-        self.mounts[self.length] = Some(Mount { path, translator });
+        self.mounts[self.length] = Some(Mount {
+            path,
+            translator,
+            translator_id,
+        });
         self.length += 1;
         Ok(())
     }
@@ -154,7 +175,7 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .map_err(NamespaceError::Translator)?;
         Ok(FsHandle {
             translator: mount.translator,
-            translator_id: mount.translator.id(),
+            translator_id: mount.translator_id,
             object_id: node.object_id,
             kind: node.kind,
         })
