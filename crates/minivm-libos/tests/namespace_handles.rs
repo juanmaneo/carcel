@@ -1,0 +1,80 @@
+use core::cell::Cell;
+
+use minivm_libos::{
+    FilesystemTranslator, FsError, MountTable, NamespaceError, NodeKind, TranslatorId,
+    TranslatorNode,
+};
+
+struct TestTranslator {
+    id: TranslatorId,
+    contents: &'static [u8],
+    read_calls: Cell<usize>,
+}
+
+impl FilesystemTranslator for TestTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        if relative_path != "file" {
+            return Err(FsError::NotFound);
+        }
+        Ok(TranslatorNode {
+            object_id: 1,
+            kind: NodeKind::File,
+        })
+    }
+
+    fn read(&self, object_id: u64, offset: u64, output: &mut [u8]) -> Result<usize, FsError> {
+        self.read_calls.set(self.read_calls.get() + 1);
+        if object_id != 1 {
+            return Err(FsError::NotFound);
+        }
+        let offset = usize::try_from(offset).map_err(|_| FsError::Io)?;
+        let Some(remaining) = self.contents.get(offset..) else {
+            return Ok(0);
+        };
+        let count = core::cmp::min(remaining.len(), output.len());
+        output[..count].copy_from_slice(&remaining[..count]);
+        Ok(count)
+    }
+}
+
+#[test]
+fn handle_cannot_be_replayed_through_another_table_with_same_translator_id() {
+    let first_translator = TestTranslator {
+        id: TranslatorId(7),
+        contents: b"first",
+        read_calls: Cell::new(0),
+    };
+    let second_translator = TestTranslator {
+        id: TranslatorId(7),
+        contents: b"second",
+        read_calls: Cell::new(0),
+    };
+    let mut first_table = MountTable::<1>::new();
+    first_table
+        .mount("/", &first_translator)
+        .expect("the first translator should mount");
+    let mut second_table = MountTable::<1>::new();
+    second_table
+        .mount("/", &second_translator)
+        .expect("the second translator should mount");
+
+    let handle = first_table
+        .lookup("/file")
+        .expect("the first table should resolve its file");
+    let mut output = [0; 6];
+
+    assert_eq!(
+        second_table.read(handle, 0, &mut output),
+        Err(NamespaceError::InvalidHandle),
+        "a handle from a different translator instance must be rejected"
+    );
+    assert_eq!(
+        second_translator.read_calls.get(),
+        0,
+        "a foreign handle must be rejected before reaching the translator"
+    );
+}

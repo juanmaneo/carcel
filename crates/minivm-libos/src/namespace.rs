@@ -38,25 +38,54 @@ pub trait FilesystemTranslator {
     fn read(&self, object_id: u64, offset: u64, output: &mut [u8]) -> Result<usize, FsError>;
 }
 
-/// A stable reference to an object owned by a filesystem translator.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FsHandle {
-    translator: TranslatorId,
+/// A stable reference to an object owned by a specific filesystem translator instance.
+///
+/// The lifetime ties the handle to the translator instance that created it, so a
+/// different translator with a colliding [`TranslatorId`] cannot consume it.
+#[derive(Clone, Copy)]
+pub struct FsHandle<'a> {
+    translator: &'a dyn FilesystemTranslator,
+    translator_id: TranslatorId,
     object_id: u64,
     kind: NodeKind,
 }
 
-impl FsHandle {
+impl core::fmt::Debug for FsHandle<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("FsHandle")
+            .field("translator_id", &self.translator_id)
+            .field("object_id", &self.object_id)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl PartialEq for FsHandle<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self.translator, other.translator)
+            && self.translator_id == other.translator_id
+            && self.object_id == other.object_id
+            && self.kind == other.kind
+    }
+}
+
+impl Eq for FsHandle<'_> {}
+
+impl FsHandle<'_> {
+    /// Return the kind of the referenced object.
     pub const fn kind(self) -> NodeKind {
         self.kind
     }
 
+    /// Return the translator-local object identifier.
     pub const fn object_id(self) -> u64 {
         self.object_id
     }
 
+    /// Return the public identifier of the owning translator instance.
     pub const fn translator_id(self) -> TranslatorId {
-        self.translator
+        self.translator_id
     }
 }
 
@@ -117,14 +146,15 @@ impl<'a, const N: usize> MountTable<'a, N> {
         Ok(())
     }
 
-    pub fn lookup(&self, path: &str) -> Result<FsHandle, NamespaceError> {
+    pub fn lookup(&self, path: &str) -> Result<FsHandle<'a>, NamespaceError> {
         let (mount, relative) = self.route(path)?;
         let node = mount
             .translator
             .lookup(relative)
             .map_err(NamespaceError::Translator)?;
         Ok(FsHandle {
-            translator: mount.translator.id(),
+            translator: mount.translator,
+            translator_id: mount.translator.id(),
             object_id: node.object_id,
             kind: node.kind,
         })
@@ -132,7 +162,7 @@ impl<'a, const N: usize> MountTable<'a, N> {
 
     pub fn read(
         &self,
-        handle: FsHandle,
+        handle: FsHandle<'_>,
         offset: u64,
         output: &mut [u8],
     ) -> Result<usize, NamespaceError> {
@@ -142,7 +172,7 @@ impl<'a, const N: usize> MountTable<'a, N> {
         let translator = self.mounts[..self.length]
             .iter()
             .flatten()
-            .find(|mount| mount.translator.id() == handle.translator)
+            .find(|mount| core::ptr::eq(mount.translator, handle.translator))
             .map(|mount| mount.translator)
             .ok_or(NamespaceError::InvalidHandle)?;
         translator
