@@ -69,11 +69,20 @@ pub enum BootError {
     UsableMemorySizeOverflow,
 }
 
+/// Failure categories returned when the kernel starts or runs an application.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunError<E> {
+    /// The kernel was not ready to run an application.
     InvalidState,
+    /// Platform initialization failed.
     Platform(E),
+    /// The application failed and platform shutdown succeeded.
     Application(E),
+    /// The application succeeded, but platform shutdown failed.
+    Shutdown(E),
+    /// Both the application and platform shutdown failed; neither error is discarded.
+    ApplicationAndShutdown { application: E, shutdown: E },
 }
 
 /// Platform-specific lifecycle hooks for a guest ABI implementation.
@@ -148,12 +157,16 @@ impl<'a> Kernel<'a> {
         self.state = KernelState::Running;
         let application_result = application(platform);
         let shutdown_result = platform.shutdown();
-        let result = match application_result {
-            Err(error) => Err(RunError::Application(error)),
-            Ok(_) if shutdown_result.is_err() => {
-                Err(RunError::Platform(shutdown_result.unwrap_err()))
+        let result = match (application_result, shutdown_result) {
+            (Ok(status), Ok(())) => Ok(status),
+            (Err(application_error), Ok(())) => Err(RunError::Application(application_error)),
+            (Ok(_), Err(shutdown_error)) => Err(RunError::Shutdown(shutdown_error)),
+            (Err(application_error), Err(shutdown_error)) => {
+                Err(RunError::ApplicationAndShutdown {
+                    application: application_error,
+                    shutdown: shutdown_error,
+                })
             }
-            Ok(status) => Ok(status),
         };
         self.state = if result.is_ok() {
             KernelState::Halted

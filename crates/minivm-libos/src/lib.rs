@@ -117,17 +117,26 @@ impl<P: FrameProvider, const N: usize> PageAllocator<P, N> {
         })
     }
 
+    /// Return the guest-physical start address for a live page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PageError::InvalidPageId`] if `page` is foreign, stale, or released.
     pub fn frame_start(&self, page: PageId) -> Result<u64, PageError<P::Error>> {
-        let slot = self.valid_slot(page)?;
-        Ok(slot.grant.as_ref().expect("validated live page").start())
+        let (_, grant) = Self::valid_grant(&self.slots, self.allocator_id, page)?;
+        Ok(grant.start())
     }
 
+    /// Return a page's frame to its provider and release the page quota.
+    ///
+    /// If the provider rejects the release, the page remains live so the caller can retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PageError::InvalidPageId`] for a foreign, stale, or released page, or
+    /// [`PageError::Provider`] if the provider cannot release the frame.
     pub fn release(&mut self, page: PageId) -> Result<(), PageError<P::Error>> {
-        let slot_index = self.valid_slot_index(page)?;
-        let grant = self.slots[slot_index]
-            .grant
-            .as_ref()
-            .expect("validated live page");
+        let (slot_index, grant) = Self::valid_grant(&self.slots, self.allocator_id, page)?;
         self.provider
             .release_frame(grant)
             .map_err(PageError::Provider)?;
@@ -144,22 +153,24 @@ impl<P: FrameProvider, const N: usize> PageAllocator<P, N> {
         self.provider
     }
 
-    fn valid_slot(&self, page: PageId) -> Result<&PageSlot, PageError<P::Error>> {
-        let index = self.valid_slot_index(page)?;
-        Ok(&self.slots[index])
-    }
-
-    fn valid_slot_index(&self, page: PageId) -> Result<usize, PageError<P::Error>> {
-        if page.allocator != self.allocator_id {
+    fn valid_grant(
+        slots: &[PageSlot; N],
+        allocator_id: u64,
+        page: PageId,
+    ) -> Result<(usize, &FrameGrant), PageError<P::Error>> {
+        if page.allocator != allocator_id {
             return Err(PageError::InvalidPageId);
         }
-        let Some(slot) = self.slots.get(page.slot) else {
+        let Some(slot) = slots.get(page.slot) else {
             return Err(PageError::InvalidPageId);
         };
-        if slot.generation != page.generation || slot.grant.is_none() {
+        if slot.generation != page.generation {
             return Err(PageError::InvalidPageId);
         }
-        Ok(page.slot)
+        let Some(grant) = slot.grant.as_ref() else {
+            return Err(PageError::InvalidPageId);
+        };
+        Ok((page.slot, grant))
     }
 }
 
@@ -174,17 +185,21 @@ mod tests {
         kind: RegionKind::Usable,
     }];
 
-    fn allocator<const N: usize>(quota: usize) -> PageAllocator<FramePool<'static, N>, N> {
+    fn allocator<const N: usize>(
+        allocator_id: u64,
+        domain_id: u64,
+        quota: usize,
+    ) -> PageAllocator<FramePool<'static, N>, N> {
         PageAllocator::new(
-            7,
+            allocator_id,
             quota,
-            FramePool::new(ResourceDomainId::new(3), &MEMORY).unwrap(),
+            FramePool::new(ResourceDomainId::new(domain_id), &MEMORY).unwrap(),
         )
     }
 
     #[test]
     fn applies_quota_and_returns_frames_to_the_exokernel() {
-        let mut allocator = allocator::<4>(1);
+        let mut allocator = allocator::<4>(7, 3, 1);
         let page = allocator.allocate().unwrap();
         assert_eq!(allocator.frame_start(page), Ok(0x1000));
         assert_eq!(allocator.live_pages(), 1);
@@ -201,8 +216,8 @@ mod tests {
 
     #[test]
     fn rejects_page_ids_from_another_libos_instance() {
-        let mut first = allocator::<2>(2);
-        let mut second = allocator::<2>(2);
+        let mut first = allocator::<2>(7, 3, 2);
+        let mut second = allocator::<2>(8, 4, 2);
         let page = first.allocate().unwrap();
         assert_eq!(second.release(page), Err(PageError::InvalidPageId));
     }
