@@ -120,6 +120,7 @@ pub enum AddressSpaceError {
 ///
 /// `N` is the maximum number of mappings. The caller owns each [`PageId`] and
 /// must release it through its [`crate::PageAllocator`] after removing the mapping.
+/// W^X alias checks are local to this instance and do not coordinate separate address spaces.
 pub struct AddressSpace<const N: usize> {
     mappings: [Option<PageMapping>; N],
     length: usize,
