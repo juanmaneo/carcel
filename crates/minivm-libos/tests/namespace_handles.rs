@@ -11,6 +11,7 @@ struct TestTranslator {
     read_calls: Cell<usize>,
     write_calls: Cell<usize>,
     read_dir_calls: Cell<usize>,
+    lookup_at_calls: Cell<usize>,
 }
 
 impl FilesystemTranslator for TestTranslator {
@@ -30,6 +31,17 @@ impl FilesystemTranslator for TestTranslator {
             }),
             _ => Err(FsError::NotFound),
         }
+    }
+
+    fn lookup_at(&self, directory_id: u64, name: &str) -> Result<TranslatorNode, FsError> {
+        self.lookup_at_calls.set(self.lookup_at_calls.get() + 1);
+        if directory_id == 0 && name == "file" {
+            return Ok(TranslatorNode {
+                object_id: 1,
+                kind: NodeKind::File,
+            });
+        }
+        Err(FsError::NotFound)
     }
 
     fn read(&self, object_id: u64, offset: u64, output: &mut [u8]) -> Result<usize, FsError> {
@@ -69,6 +81,7 @@ fn handle_cannot_be_replayed_through_another_table_with_same_translator_id() {
         read_calls: Cell::new(0),
         write_calls: Cell::new(0),
         read_dir_calls: Cell::new(0),
+        lookup_at_calls: Cell::new(0),
     };
     let second_translator = TestTranslator {
         id: TranslatorId(7),
@@ -76,6 +89,7 @@ fn handle_cannot_be_replayed_through_another_table_with_same_translator_id() {
         read_calls: Cell::new(0),
         write_calls: Cell::new(0),
         read_dir_calls: Cell::new(0),
+        lookup_at_calls: Cell::new(0),
     };
     let mut first_table = MountTable::<1>::new();
     first_table
@@ -124,5 +138,15 @@ fn handle_cannot_be_replayed_through_another_table_with_same_translator_id() {
         second_translator.read_dir_calls.get(),
         0,
         "a foreign enumeration request must be rejected before reaching the translator"
+    );
+    assert_eq!(
+        second_table.lookup_at(directory, "file"),
+        Err(NamespaceError::InvalidHandle),
+        "a foreign directory handle must not be used for child lookup"
+    );
+    assert_eq!(
+        second_translator.lookup_at_calls.get(),
+        0,
+        "a foreign child lookup must be rejected before reaching the translator"
     );
 }

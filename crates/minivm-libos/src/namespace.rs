@@ -58,6 +58,18 @@ pub trait FilesystemTranslator {
     /// Returns the translator's filesystem error when the path cannot be resolved.
     fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError>;
 
+    /// Resolve one child name relative to a translator-owned directory object.
+    ///
+    /// Translators that do not support handle-relative lookup reject requests with
+    /// [`FsError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the child cannot be resolved.
+    fn lookup_at(&self, _directory_id: u64, _name: &str) -> Result<TranslatorNode, FsError> {
+        Err(FsError::Unsupported)
+    }
+
     /// Read bytes from a translator-local object at the given offset.
     ///
     /// # Errors
@@ -222,6 +234,45 @@ impl<'a, const N: usize> MountTable<'a, N> {
         })
     }
 
+    /// Resolve one child name relative to a directory handle.
+    ///
+    /// Names must be a single non-empty component other than `.` or `..`. Handles
+    /// whose translator is not mounted in this table are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::InvalidPath`] for an invalid child name,
+    /// [`NamespaceError::Translator`] for a non-directory handle or translator error,
+    /// and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    pub fn lookup_at(
+        &self,
+        directory: FsHandle<'_>,
+        name: &str,
+    ) -> Result<FsHandle<'a>, NamespaceError> {
+        if directory.kind != NodeKind::Directory {
+            return Err(NamespaceError::Translator(FsError::NotDirectory));
+        }
+        if !is_canonical_component(name) {
+            return Err(NamespaceError::InvalidPath);
+        }
+        let translator = self.mounts[..self.length]
+            .iter()
+            .flatten()
+            .find(|mount| core::ptr::eq(mount.translator, directory.translator))
+            .copied()
+            .ok_or(NamespaceError::InvalidHandle)?;
+        let node = translator
+            .translator
+            .lookup_at(directory.object_id, name)
+            .map_err(NamespaceError::Translator)?;
+        Ok(FsHandle {
+            translator: translator.translator,
+            translator_id: translator.translator_id,
+            object_id: node.object_id,
+            kind: node.kind,
+        })
+    }
+
     pub fn read(
         &self,
         handle: FsHandle<'_>,
@@ -335,6 +386,10 @@ pub enum NamespaceError {
     NoTranslator,
     InvalidHandle,
     Translator(FsError),
+}
+
+fn is_canonical_component(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
 }
 
 fn is_canonical_path(path: &str) -> bool {

@@ -46,6 +46,53 @@ impl FilesystemTranslator for TestTranslator {
     }
 }
 
+struct ChildLookupTranslator {
+    id: TranslatorId,
+    lookup_at_calls: Cell<usize>,
+}
+
+impl FilesystemTranslator for ChildLookupTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        match relative_path {
+            "" => Ok(TranslatorNode {
+                object_id: 0,
+                kind: NodeKind::Directory,
+            }),
+            "parent" => Ok(TranslatorNode {
+                object_id: 42,
+                kind: NodeKind::Directory,
+            }),
+            "file" => Ok(TranslatorNode {
+                object_id: 99,
+                kind: NodeKind::File,
+            }),
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    fn lookup_at(&self, directory_id: u64, name: &str) -> Result<TranslatorNode, FsError> {
+        self.lookup_at_calls.set(self.lookup_at_calls.get() + 1);
+        if directory_id != 42 {
+            return Err(FsError::NotDirectory);
+        }
+        if name == "child" {
+            return Ok(TranslatorNode {
+                object_id: 7,
+                kind: NodeKind::File,
+            });
+        }
+        Err(FsError::NotFound)
+    }
+
+    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+}
+
 #[test]
 fn mount_table_exposes_state_and_rejects_conflicting_mounts() {
     let first = TestTranslator {
@@ -206,6 +253,147 @@ fn filesystem_handles_expose_stable_object_metadata_and_instance_equality() {
     assert!(
         format!("{file:?}").contains("translator_id"),
         "debug output should identify the handle's translator"
+    );
+}
+
+#[test]
+fn handle_relative_lookup_returns_an_identity_bound_child_handle() {
+    let translator = ChildLookupTranslator {
+        id: TranslatorId(21),
+        lookup_at_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/parent")
+        .expect("the translator should resolve the parent directory");
+
+    let child = table
+        .lookup_at(directory, "child")
+        .expect("the translator should resolve a child relative to its directory");
+    assert_eq!(
+        child.object_id(),
+        7,
+        "the child handle should retain the translator's object identity"
+    );
+    assert_eq!(
+        child.kind(),
+        NodeKind::File,
+        "the child handle should retain the translator's node kind"
+    );
+    let mut output = [0; 1];
+    assert_eq!(
+        table.read(child, 0, &mut output),
+        Ok(0),
+        "the returned child handle should remain usable for object I/O"
+    );
+    assert_eq!(
+        translator.lookup_at_calls.get(),
+        1,
+        "a valid child lookup should reach the owning translator once"
+    );
+}
+
+#[test]
+fn handle_relative_lookup_rejects_invalid_names_before_the_translator() {
+    let translator = ChildLookupTranslator {
+        id: TranslatorId(22),
+        lookup_at_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/parent")
+        .expect("the translator should resolve the parent directory");
+
+    for name in ["", ".", "..", "child/grandchild", "/child", "nul\0child"] {
+        assert_eq!(
+            table.lookup_at(directory, name),
+            Err(NamespaceError::InvalidPath),
+            "child lookup should reject invalid path components"
+        );
+    }
+    assert_eq!(
+        translator.lookup_at_calls.get(),
+        0,
+        "invalid child names must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn handle_relative_lookup_rejects_files_before_the_translator() {
+    let translator = ChildLookupTranslator {
+        id: TranslatorId(23),
+        lookup_at_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let file = table
+        .lookup("/file")
+        .expect("the translator should resolve the file");
+
+    assert_eq!(
+        table.lookup_at(file, "child"),
+        Err(NamespaceError::Translator(FsError::NotDirectory)),
+        "child lookup should reject file handles as parents"
+    );
+    assert_eq!(
+        translator.lookup_at_calls.get(),
+        0,
+        "a non-directory handle must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn handle_relative_lookup_propagates_translator_errors() {
+    let translator = ChildLookupTranslator {
+        id: TranslatorId(24),
+        lookup_at_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/parent")
+        .expect("the translator should resolve the parent directory");
+
+    assert_eq!(
+        table.lookup_at(directory, "missing"),
+        Err(NamespaceError::Translator(FsError::NotFound)),
+        "child lookup should preserve translator failures"
+    );
+    assert_eq!(
+        translator.lookup_at_calls.get(),
+        1,
+        "a valid child lookup should reach the translator before propagating its error"
+    );
+}
+
+#[test]
+fn translators_without_handle_relative_lookup_reject_it_as_unsupported() {
+    let translator = TestTranslator {
+        id: TranslatorId(25),
+        read_error: None,
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/directory")
+        .expect("the translator should resolve its directory");
+
+    assert_eq!(
+        table.lookup_at(directory, "file"),
+        Err(NamespaceError::Translator(FsError::Unsupported)),
+        "translators without handle-relative lookup should fail closed"
     );
 }
 
