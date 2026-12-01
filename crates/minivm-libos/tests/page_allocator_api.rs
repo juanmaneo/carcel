@@ -71,6 +71,20 @@ fn distinct_allocator_ids_reject_foreign_page_handles() {
 }
 
 #[test]
+fn exhausted_tracking_capacity_is_reported_as_quota_exceeded() {
+    let mut allocator = make_allocator::<1>(41, 401, 1);
+    allocator
+        .allocate()
+        .expect("the allocator should issue the only tracked page");
+
+    assert_eq!(
+        allocator.allocate(),
+        Err(PageError::QuotaExceeded),
+        "exhausted fixed tracking capacity should use the bounded quota error"
+    );
+}
+
+#[test]
 fn out_of_range_page_slots_are_rejected() {
     let mut source = make_allocator::<2>(31, 301, 1);
     let _first_page = source

@@ -214,6 +214,12 @@ fn mount_table_rejects_noncanonical_component_paths() {
         .mount("/data", &translator)
         .expect("the data translator should mount");
 
+    assert_eq!(
+        table.mount("/invalid/", &translator),
+        Err(NamespaceError::InvalidPath),
+        "mount paths with trailing separators should be rejected"
+    );
+
     for path in ["/data/./file", "/data//file", "/data/../secret"] {
         assert_eq!(
             table.lookup(path),
@@ -221,6 +227,94 @@ fn mount_table_rejects_noncanonical_component_paths() {
             "noncanonical components should be rejected before translator lookup"
         );
     }
+}
+
+#[test]
+fn longest_mount_wins_and_handles_read_from_the_selected_translator() {
+    let root_translator = TestTranslator {
+        id: TranslatorId(8),
+        read_error: None,
+    };
+    let data_translator = TestTranslator {
+        id: TranslatorId(9),
+        read_error: None,
+    };
+    let mut table = MountTable::<2>::new();
+    table
+        .mount("/", &root_translator)
+        .expect("the root translator should mount");
+    table
+        .mount("/data", &data_translator)
+        .expect("the data translator should mount below the root");
+
+    let data_file = table
+        .lookup("/data/file")
+        .expect("the longest matching mount should resolve the data file");
+    assert_eq!(
+        data_file.translator_id(),
+        TranslatorId(9),
+        "the nested mount should own paths below its mount point"
+    );
+    let mut output = [0; 1];
+    assert_eq!(
+        table.read(data_file, 0, &mut output),
+        Ok(0),
+        "a successful translator read should return its byte count"
+    );
+
+    let root_file = table
+        .lookup("/file")
+        .expect("paths outside the nested mount should use the root translator");
+    assert_eq!(
+        root_file.translator_id(),
+        TranslatorId(8),
+        "the root mount should handle paths outside nested mounts"
+    );
+}
+
+#[test]
+fn reads_reject_handles_not_owned_by_the_mount_table() {
+    let translator = TestTranslator {
+        id: TranslatorId(10),
+        read_error: None,
+    };
+    let mut owner_table = MountTable::<1>::new();
+    owner_table
+        .mount("/", &translator)
+        .expect("the owner table should mount its translator");
+    let file = owner_table
+        .lookup("/file")
+        .expect("the owner table should resolve its file");
+    let other_table = MountTable::<1>::new();
+    let mut output = [0; 1];
+
+    assert_eq!(
+        other_table.read(file, 0, &mut output),
+        Err(NamespaceError::InvalidHandle),
+        "a table must not read a handle from a translator it does not own"
+    );
+}
+
+#[test]
+fn mount_table_rejects_distinct_translators_with_duplicate_ids() {
+    let first_translator = TestTranslator {
+        id: TranslatorId(11),
+        read_error: None,
+    };
+    let second_translator = TestTranslator {
+        id: TranslatorId(11),
+        read_error: None,
+    };
+    let mut table = MountTable::<2>::new();
+    table
+        .mount("/first", &first_translator)
+        .expect("the first translator should mount");
+
+    assert_eq!(
+        table.mount("/second", &second_translator),
+        Err(NamespaceError::DuplicateTranslatorId),
+        "distinct translator instances must not reuse an identity"
+    );
 }
 
 #[test]

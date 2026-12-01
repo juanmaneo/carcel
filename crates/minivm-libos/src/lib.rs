@@ -45,7 +45,6 @@ pub struct PageId {
 #[derive(Debug, Eq, PartialEq)]
 pub enum PageError<E> {
     QuotaExceeded,
-    TrackingCapacityExceeded,
     InvalidPageId,
     GenerationExhausted,
     Provider(E),
@@ -96,12 +95,12 @@ impl<P: FrameProvider, const N: usize> PageAllocator<P, N> {
     }
 
     pub fn allocate(&mut self) -> Result<PageId, PageError<P::Error>> {
+        let Some(slot_index) = self.slots.iter().position(|slot| slot.grant.is_none()) else {
+            return Err(PageError::QuotaExceeded);
+        };
         if self.live_pages >= self.quota {
             return Err(PageError::QuotaExceeded);
         }
-        let Some(slot_index) = self.slots.iter().position(|slot| slot.grant.is_none()) else {
-            return Err(PageError::TrackingCapacityExceeded);
-        };
         let generation = self.slots[slot_index]
             .generation
             .checked_add(1)
