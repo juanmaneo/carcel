@@ -1,0 +1,273 @@
+use minivm::{FramePool, MemoryRegion, RegionKind, ResourceDomainId};
+use minivm_libos::{
+    AddressSpace, AddressSpaceError, MappingPermissions, MemoryAccess, PageAllocator, VirtualPage,
+};
+
+static MEMORY: [MemoryRegion; 1] = [MemoryRegion {
+    start: 0x1000,
+    length: 0x4000,
+    kind: RegionKind::Usable,
+}];
+
+fn allocated_pages() -> (
+    minivm_libos::PageId,
+    minivm_libos::PageId,
+    minivm_libos::PageId,
+) {
+    let pool = FramePool::<3>::new(ResourceDomainId::new(41), &MEMORY)
+        .expect("test memory should provide frames");
+    let mut allocator = PageAllocator::<_, 3>::new(41, 3, pool);
+    let first_page = allocator
+        .allocate()
+        .expect("the first exokernel frame should be allocated");
+    let second_page = allocator
+        .allocate()
+        .expect("the second exokernel frame should be allocated");
+    let third_page = allocator
+        .allocate()
+        .expect("the third exokernel frame should be allocated");
+    (first_page, second_page, third_page)
+}
+
+#[test]
+fn virtual_pages_require_frame_alignment() {
+    assert_eq!(
+        VirtualPage::new(0x4001),
+        Err(AddressSpaceError::UnalignedAddress),
+        "an unaligned virtual address must not identify a page"
+    );
+    assert_eq!(
+        VirtualPage::new(0x4000)
+            .expect("an aligned virtual address should identify a page")
+            .address(),
+        0x4000,
+        "the page should preserve its aligned virtual address"
+    );
+}
+
+#[test]
+fn mappings_enforce_access_permissions_and_preserve_metadata() {
+    let (read_only_page, read_write_page, read_execute_page) = allocated_pages();
+    let read_only_virtual_page =
+        VirtualPage::new(0x4000).expect("the read-only page should be aligned");
+    let read_write_virtual_page =
+        VirtualPage::new(0x5000).expect("the read-write page should be aligned");
+    let read_execute_virtual_page =
+        VirtualPage::new(0x6000).expect("the read-execute page should be aligned");
+    let mut address_space = AddressSpace::<3>::new();
+    address_space
+        .map(
+            read_only_virtual_page,
+            read_only_page,
+            MappingPermissions::ReadOnly,
+        )
+        .expect("an unused read-only virtual page should accept a mapping");
+    address_space
+        .map(
+            read_write_virtual_page,
+            read_write_page,
+            MappingPermissions::ReadWrite,
+        )
+        .expect("an unused read-write virtual page should accept a mapping");
+    address_space
+        .map(
+            read_execute_virtual_page,
+            read_execute_page,
+            MappingPermissions::ReadExecute,
+        )
+        .expect("an unused executable virtual page should accept a mapping");
+
+    assert_eq!(
+        address_space.len(),
+        3,
+        "each successful mapping should increase the page count"
+    );
+    assert!(
+        !address_space.is_empty(),
+        "a populated address space must report that it is not empty"
+    );
+    let executable_mapping = address_space
+        .mapping(read_execute_virtual_page)
+        .expect("the mapped virtual page should expose its metadata");
+    assert_eq!(
+        executable_mapping.virtual_page(),
+        read_execute_virtual_page,
+        "mapping lookup should preserve the virtual page"
+    );
+    assert_eq!(
+        executable_mapping.page_id(),
+        read_execute_page,
+        "mapping lookup should preserve the backing grant"
+    );
+    assert_eq!(
+        executable_mapping.permissions(),
+        MappingPermissions::ReadExecute,
+        "mapping lookup should preserve its access mode"
+    );
+    assert_eq!(
+        address_space.page_for(read_only_virtual_page, MemoryAccess::Read),
+        Ok(read_only_page),
+        "a read-only mapping should permit reads"
+    );
+    assert_eq!(
+        address_space.page_for(read_only_virtual_page, MemoryAccess::Write),
+        Err(AddressSpaceError::PermissionDenied),
+        "a read-only mapping should deny writes"
+    );
+    assert_eq!(
+        address_space.page_for(read_only_virtual_page, MemoryAccess::Execute),
+        Err(AddressSpaceError::PermissionDenied),
+        "a read-only mapping should deny execution"
+    );
+    assert_eq!(
+        address_space.page_for(read_write_virtual_page, MemoryAccess::Read),
+        Ok(read_write_page),
+        "a writable mapping should permit reads"
+    );
+    assert_eq!(
+        address_space.page_for(read_write_virtual_page, MemoryAccess::Write),
+        Ok(read_write_page),
+        "a writable mapping should permit writes"
+    );
+    assert_eq!(
+        address_space.page_for(read_write_virtual_page, MemoryAccess::Execute),
+        Err(AddressSpaceError::PermissionDenied),
+        "a writable mapping should deny execution to preserve W^X"
+    );
+    assert_eq!(
+        address_space.page_for(read_execute_virtual_page, MemoryAccess::Read),
+        Ok(read_execute_page),
+        "an executable mapping should permit reads"
+    );
+    assert_eq!(
+        address_space.page_for(read_execute_virtual_page, MemoryAccess::Execute),
+        Ok(read_execute_page),
+        "an executable mapping should permit execution"
+    );
+    assert_eq!(
+        address_space.page_for(read_execute_virtual_page, MemoryAccess::Write),
+        Err(AddressSpaceError::PermissionDenied),
+        "an executable mapping should deny writes to preserve W^X"
+    );
+    let unmapped_virtual_page =
+        VirtualPage::new(0x7000).expect("an unmapped virtual page should still be aligned");
+    assert_eq!(
+        address_space.page_for(unmapped_virtual_page, MemoryAccess::Read),
+        Err(AddressSpaceError::NotMapped),
+        "access lookup must reject a page absent from a populated address space"
+    );
+}
+
+#[test]
+fn mapping_rejects_duplicate_virtual_pages_and_capacity_overflow() {
+    let (first_page, second_page, _) = allocated_pages();
+    let first_virtual_page = VirtualPage::new(0x4000).expect("the first page should be aligned");
+    let second_virtual_page = VirtualPage::new(0x5000).expect("the second page should be aligned");
+    let mut address_space = AddressSpace::<1>::new();
+    address_space
+        .map(
+            first_virtual_page,
+            first_page,
+            MappingPermissions::ReadWrite,
+        )
+        .expect("the first mapping should fit");
+
+    assert_eq!(
+        address_space.map(
+            first_virtual_page,
+            second_page,
+            MappingPermissions::ReadOnly
+        ),
+        Err(AddressSpaceError::AlreadyMapped),
+        "an occupied virtual address must not be replaced implicitly"
+    );
+    assert_eq!(
+        address_space.map(
+            second_virtual_page,
+            second_page,
+            MappingPermissions::ReadOnly
+        ),
+        Err(AddressSpaceError::CapacityExceeded),
+        "a mapping beyond the fixed capacity must be rejected"
+    );
+    assert_eq!(
+        address_space.len(),
+        1,
+        "failed maps must not change the mapping count"
+    );
+}
+
+#[test]
+fn zero_capacity_address_space_rejects_mapping_without_allocating_a_slot() {
+    let (page_id, _, _) = allocated_pages();
+    let virtual_page = VirtualPage::new(0x4000).expect("the virtual page should be aligned");
+    let mut address_space = AddressSpace::<0>::new();
+
+    assert_eq!(
+        address_space.map(virtual_page, page_id, MappingPermissions::ReadOnly),
+        Err(AddressSpaceError::CapacityExceeded),
+        "an address space with no slots must reject every mapping"
+    );
+    assert!(
+        address_space.is_empty(),
+        "rejected mappings must leave a zero-capacity address space empty"
+    );
+}
+
+#[test]
+fn unmapping_releases_the_mapping_slot_without_releasing_its_page() {
+    let (page_id, second_page, _) = allocated_pages();
+    let virtual_page = VirtualPage::new(0x4000).expect("the virtual page should be aligned");
+    let next_virtual_page =
+        VirtualPage::new(0x5000).expect("the next virtual page should be aligned");
+    let mut address_space = AddressSpace::<1>::default();
+    address_space
+        .map(virtual_page, page_id, MappingPermissions::ReadWrite)
+        .expect("the initial mapping should fit");
+
+    address_space
+        .unmap(virtual_page)
+        .expect("an existing virtual page should be unmapped");
+    assert!(
+        address_space.is_empty(),
+        "unmapping should clear the address space"
+    );
+    assert_eq!(
+        address_space.mapping(virtual_page),
+        Err(AddressSpaceError::NotMapped),
+        "an unmapped page should no longer expose mapping metadata"
+    );
+    assert_eq!(
+        address_space.page_for(virtual_page, MemoryAccess::Read),
+        Err(AddressSpaceError::NotMapped),
+        "an unmapped page should not resolve to a backing grant"
+    );
+    assert_eq!(
+        address_space.unmap(virtual_page),
+        Err(AddressSpaceError::NotMapped),
+        "unmapping an absent virtual page should be rejected"
+    );
+    address_space
+        .map(next_virtual_page, second_page, MappingPermissions::ReadOnly)
+        .expect("unmapping should make the fixed-capacity slot reusable");
+    assert_eq!(
+        address_space.unmap(virtual_page),
+        Err(AddressSpaceError::NotMapped),
+        "an absent address must not remove a different live mapping"
+    );
+    assert_eq!(
+        address_space.page_for(next_virtual_page, MemoryAccess::Read),
+        Ok(second_page),
+        "the reused slot should resolve to its newly assigned page grant"
+    );
+    assert_eq!(
+        address_space.mapping(virtual_page),
+        Err(AddressSpaceError::NotMapped),
+        "metadata lookup must not match a different live mapping"
+    );
+    assert_eq!(
+        address_space.page_for(virtual_page, MemoryAccess::Read),
+        Err(AddressSpaceError::NotMapped),
+        "access lookup must not match a different live mapping"
+    );
+}

@@ -7,8 +7,12 @@
 //! into generation-checked page IDs. Mapping, virtual memory, storage, and
 //! process abstractions are intentionally not claimed yet.
 
+pub mod memory;
 pub mod namespace;
 
+pub use memory::{
+    AddressSpace, AddressSpaceError, MappingPermissions, MemoryAccess, PageMapping, VirtualPage,
+};
 pub use namespace::{
     FilesystemTranslator, FsError, FsHandle, MountTable, NamespaceError, NodeKind, TranslatorId,
     TranslatorNode,

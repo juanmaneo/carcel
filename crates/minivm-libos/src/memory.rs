@@ -1,0 +1,230 @@
+//! Fixed-capacity virtual address-space metadata for LibOS processes.
+//!
+//! This records which exokernel page grants a virtual page uses. It does not
+//! install hardware page tables or establish isolation by itself.
+
+use crate::PageId;
+use minivm::FRAME_SIZE;
+
+/// A page-aligned guest virtual address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VirtualPage(u64);
+
+impl VirtualPage {
+    /// Construct a virtual page from its aligned starting address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AddressSpaceError::UnalignedAddress`] if `address` is not aligned to
+    /// [`FRAME_SIZE`].
+    pub const fn new(address: u64) -> Result<Self, AddressSpaceError> {
+        if !address.is_multiple_of(FRAME_SIZE) {
+            Err(AddressSpaceError::UnalignedAddress)
+        } else {
+            Ok(Self(address))
+        }
+    }
+
+    /// Return the aligned starting address of this virtual page.
+    pub const fn address(self) -> u64 {
+        self.0
+    }
+}
+
+/// Access mode recorded for one virtual page mapping.
+///
+/// Writable and executable permissions are mutually exclusive to enforce W^X.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MappingPermissions {
+    /// The page can be read but not written or executed.
+    ReadOnly,
+    /// The page can be read and written but not executed.
+    ReadWrite,
+    /// The page can be read and executed but not written.
+    ReadExecute,
+}
+
+impl MappingPermissions {
+    const fn allows(self, access: MemoryAccess) -> bool {
+        matches!(
+            (self, access),
+            (_, MemoryAccess::Read)
+                | (Self::ReadWrite, MemoryAccess::Write)
+                | (Self::ReadExecute, MemoryAccess::Execute)
+        )
+    }
+}
+
+/// Requested operation against a mapped guest page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryAccess {
+    /// Read data from the page.
+    Read,
+    /// Modify data in the page.
+    Write,
+    /// Execute instructions from the page.
+    Execute,
+}
+
+/// A page's virtual address, exokernel grant, and permitted access mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PageMapping {
+    virtual_page: VirtualPage,
+    page_id: PageId,
+    permissions: MappingPermissions,
+}
+
+impl PageMapping {
+    /// Return the virtual address associated with the mapping.
+    pub const fn virtual_page(self) -> VirtualPage {
+        self.virtual_page
+    }
+
+    /// Return the page capability associated with the mapping.
+    pub const fn page_id(self) -> PageId {
+        self.page_id
+    }
+
+    /// Return the access mode recorded for the mapping.
+    pub const fn permissions(self) -> MappingPermissions {
+        self.permissions
+    }
+}
+
+/// Errors returned when virtual page mappings cannot be managed or accessed.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AddressSpaceError {
+    /// A virtual address was not aligned to [`FRAME_SIZE`].
+    UnalignedAddress,
+    /// The virtual page already has a mapping.
+    AlreadyMapped,
+    /// No unused mapping slot is available.
+    CapacityExceeded,
+    /// No mapping exists at the requested virtual page.
+    NotMapped,
+    /// The requested access is not allowed by the mapping.
+    PermissionDenied,
+}
+
+/// Bounded virtual page map for a LibOS address space.
+///
+/// `N` is the maximum number of mappings. The caller owns each [`PageId`] and
+/// must release it through its [`crate::PageAllocator`] after removing the mapping.
+pub struct AddressSpace<const N: usize> {
+    mappings: [Option<PageMapping>; N],
+    length: usize,
+}
+
+impl<const N: usize> AddressSpace<N> {
+    /// Create an empty address space with a fixed mapping capacity.
+    pub const fn new() -> Self {
+        Self {
+            mappings: [None; N],
+            length: 0,
+        }
+    }
+
+    /// Return the number of pages currently mapped.
+    pub const fn len(&self) -> usize {
+        self.length
+    }
+
+    /// Return whether the address space has no mapped pages.
+    pub const fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    /// Map an exokernel page grant at a virtual page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AddressSpaceError::AlreadyMapped`] if the virtual page is occupied,
+    /// or [`AddressSpaceError::CapacityExceeded`] if no mapping slot is available.
+    pub fn map(
+        &mut self,
+        virtual_page: VirtualPage,
+        page_id: PageId,
+        permissions: MappingPermissions,
+    ) -> Result<(), AddressSpaceError> {
+        if self
+            .mappings
+            .iter()
+            .flatten()
+            .any(|mapping| mapping.virtual_page == virtual_page)
+        {
+            return Err(AddressSpaceError::AlreadyMapped);
+        }
+        let Some(slot) = self.mappings.iter_mut().find(|slot| slot.is_none()) else {
+            return Err(AddressSpaceError::CapacityExceeded);
+        };
+        *slot = Some(PageMapping {
+            virtual_page,
+            page_id,
+            permissions,
+        });
+        self.length += 1;
+        Ok(())
+    }
+
+    /// Remove the mapping at `virtual_page` without releasing its page grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AddressSpaceError::NotMapped`] if the virtual page has no mapping.
+    pub fn unmap(&mut self, virtual_page: VirtualPage) -> Result<(), AddressSpaceError> {
+        let Some(index) = self
+            .mappings
+            .iter()
+            .position(|slot| slot.is_some_and(|mapping| mapping.virtual_page == virtual_page))
+        else {
+            return Err(AddressSpaceError::NotMapped);
+        };
+        self.mappings[index] = None;
+        self.length -= 1;
+        Ok(())
+    }
+
+    /// Return the backing page if the requested operation is permitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AddressSpaceError::NotMapped`] if no mapping exists, or
+    /// [`AddressSpaceError::PermissionDenied`] if the mapping does not allow `access`.
+    pub fn page_for(
+        &self,
+        virtual_page: VirtualPage,
+        access: MemoryAccess,
+    ) -> Result<PageId, AddressSpaceError> {
+        let mapping = self
+            .mappings
+            .iter()
+            .flatten()
+            .find(|mapping| mapping.virtual_page == virtual_page)
+            .ok_or(AddressSpaceError::NotMapped)?;
+        if !mapping.permissions.allows(access) {
+            return Err(AddressSpaceError::PermissionDenied);
+        }
+        Ok(mapping.page_id)
+    }
+
+    /// Return the mapping metadata for a virtual page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AddressSpaceError::NotMapped`] if no mapping exists.
+    pub fn mapping(&self, virtual_page: VirtualPage) -> Result<PageMapping, AddressSpaceError> {
+        self.mappings
+            .iter()
+            .flatten()
+            .find(|mapping| mapping.virtual_page == virtual_page)
+            .copied()
+            .ok_or(AddressSpaceError::NotMapped)
+    }
+}
+
+impl<const N: usize> Default for AddressSpace<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
