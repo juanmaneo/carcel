@@ -569,7 +569,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
     /// # Errors
     ///
     /// Returns [`NamespaceError::Translator`] for non-file kinds or translator errors,
-    /// and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    /// [`NamespaceError::InvalidIoCount`] if the translator reports more bytes than the
+    /// output buffer can hold, and [`NamespaceError::InvalidHandle`] for a handle not
+    /// owned by this table.
     pub fn read(
         &self,
         handle: FsHandle<'_>,
@@ -591,9 +593,13 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .find(|mount| core::ptr::eq(mount.translator, handle.translator))
             .map(|mount| mount.translator)
             .ok_or(NamespaceError::InvalidHandle)?;
-        translator
+        let bytes_read = translator
             .read(handle.object_id, offset, output)
-            .map_err(NamespaceError::Translator)
+            .map_err(NamespaceError::Translator)?;
+        if bytes_read > output.len() {
+            return Err(NamespaceError::InvalidIoCount);
+        }
+        Ok(bytes_read)
     }
 
     /// Write bytes to a regular-file handle previously resolved through this mount table.
@@ -605,7 +611,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
     /// # Errors
     ///
     /// Returns [`NamespaceError::Translator`] for non-file kinds or translator errors,
-    /// and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    /// [`NamespaceError::InvalidIoCount`] if the translator reports more bytes than the
+    /// input buffer contains, and [`NamespaceError::InvalidHandle`] for a handle not
+    /// owned by this table.
     pub fn write(
         &self,
         handle: FsHandle<'_>,
@@ -627,9 +635,13 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .find(|mount| core::ptr::eq(mount.translator, handle.translator))
             .map(|mount| mount.translator)
             .ok_or(NamespaceError::InvalidHandle)?;
-        translator
+        let bytes_written = translator
             .write(handle.object_id, offset, input)
-            .map_err(NamespaceError::Translator)
+            .map_err(NamespaceError::Translator)?;
+        if bytes_written > input.len() {
+            return Err(NamespaceError::InvalidIoCount);
+        }
+        Ok(bytes_written)
     }
 
     /// Return a translator-owned directory entry using an object handle.
@@ -705,6 +717,8 @@ pub enum NamespaceError {
     CrossTranslator,
     /// A translator returned an object kind different from the requested kind.
     UnexpectedNodeKind,
+    /// A translator reported more I/O bytes than the supplied buffer can hold.
+    InvalidIoCount,
     /// A translator returned a directory entry name that is not one safe component.
     InvalidDirectoryEntry,
     Translator(FsError),

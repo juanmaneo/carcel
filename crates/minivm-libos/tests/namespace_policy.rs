@@ -1712,6 +1712,38 @@ struct WriteTranslator {
     read_dir_calls: Cell<usize>,
 }
 
+struct InvalidIoCountTranslator {
+    id: TranslatorId,
+}
+
+impl FilesystemTranslator for InvalidIoCountTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        match relative_path {
+            "" => Ok(TranslatorNode {
+                object_id: 1,
+                kind: NodeKind::Directory,
+            }),
+            "file" => Ok(TranslatorNode {
+                object_id: 2,
+                kind: NodeKind::File,
+            }),
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, FsError> {
+        Ok(2)
+    }
+
+    fn write(&self, _: u64, _: u64, _: &[u8]) -> Result<usize, FsError> {
+        Ok(2)
+    }
+}
+
 impl FilesystemTranslator for WriteTranslator {
     fn id(&self) -> TranslatorId {
         self.id
@@ -1790,6 +1822,32 @@ fn writes_forward_to_the_translator() {
         translator.write_calls.get(),
         1,
         "a valid file write should reach the translator once"
+    );
+}
+
+#[test]
+fn namespace_rejects_translator_io_counts_larger_than_buffers() {
+    let translator = InvalidIoCountTranslator {
+        id: TranslatorId(61),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let file = table
+        .lookup("/file")
+        .expect("the translator should resolve the file");
+    let mut output = [0; 1];
+
+    assert_eq!(
+        table.read(file, 0, &mut output),
+        Err(NamespaceError::InvalidIoCount),
+        "a read count larger than the output buffer must be rejected"
+    );
+    assert_eq!(
+        table.write(file, 0, b"x"),
+        Err(NamespaceError::InvalidIoCount),
+        "a write count larger than the input buffer must be rejected"
     );
 }
 
