@@ -29,6 +29,15 @@ pub enum CreateKind {
     Directory,
 }
 
+/// Kind of directory entry requested for removal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnlinkKind {
+    /// Remove a non-directory entry, including a file, symlink, or device node.
+    File,
+    /// Remove a directory entry, subject to the translator's empty-directory rules.
+    Directory,
+}
+
 /// One entry returned by a filesystem translator's directory enumeration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DirectoryEntry<'a> {
@@ -93,6 +102,18 @@ pub trait FilesystemTranslator {
         _name: &str,
         _kind: CreateKind,
     ) -> Result<TranslatorNode, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Remove one child entry relative to a translator-owned directory object.
+    ///
+    /// Translators that do not support removal reject requests with
+    /// [`FsError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the entry cannot be removed.
+    fn unlink_at(&self, _directory_id: u64, _name: &str, _kind: UnlinkKind) -> Result<(), FsError> {
         Err(FsError::Unsupported)
     }
 
@@ -344,6 +365,39 @@ impl<'a, const N: usize> MountTable<'a, N> {
             object_id: node.object_id,
             kind: node.kind,
         })
+    }
+
+    /// Remove a child entry relative to a directory handle.
+    ///
+    /// The name must be one canonical component. Handles not owned by this table,
+    /// non-directory parents, and unsupported translator operations are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::InvalidPath`] for an invalid child name,
+    /// [`NamespaceError::Translator`] for a non-directory parent or translator error,
+    /// and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    pub fn unlink_at(
+        &self,
+        directory: FsHandle<'_>,
+        name: &str,
+        kind: UnlinkKind,
+    ) -> Result<(), NamespaceError> {
+        if directory.kind != NodeKind::Directory {
+            return Err(NamespaceError::Translator(FsError::NotDirectory));
+        }
+        if !is_canonical_component(name) {
+            return Err(NamespaceError::InvalidPath);
+        }
+        let translator = self.mounts[..self.length]
+            .iter()
+            .flatten()
+            .find(|mount| core::ptr::eq(mount.translator, directory.translator))
+            .map(|mount| mount.translator)
+            .ok_or(NamespaceError::InvalidHandle)?;
+        translator
+            .unlink_at(directory.object_id, name, kind)
+            .map_err(NamespaceError::Translator)
     }
 
     pub fn read(

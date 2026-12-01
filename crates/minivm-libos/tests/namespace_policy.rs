@@ -2,7 +2,7 @@ use core::cell::Cell;
 
 use minivm_libos::{
     CreateKind, DirectoryEntry, FilesystemTranslator, FsError, FsHandle, MountTable,
-    NamespaceError, NodeKind, TranslatorId, TranslatorNode,
+    NamespaceError, NodeKind, TranslatorId, TranslatorNode, UnlinkKind,
 };
 
 struct TestTranslator {
@@ -100,6 +100,51 @@ impl FilesystemTranslator for CreateTranslator {
             },
         };
         Ok(node)
+    }
+
+    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+}
+
+struct UnlinkTranslator {
+    id: TranslatorId,
+    unlink_at_calls: Cell<(usize, usize)>,
+}
+
+impl FilesystemTranslator for UnlinkTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        match relative_path {
+            "" | "parent" => Ok(TranslatorNode {
+                object_id: 0,
+                kind: NodeKind::Directory,
+            }),
+            "file" => Ok(TranslatorNode {
+                object_id: 1,
+                kind: NodeKind::File,
+            }),
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    fn unlink_at(&self, directory_id: u64, name: &str, kind: UnlinkKind) -> Result<(), FsError> {
+        if directory_id != 0 {
+            return Err(FsError::NotDirectory);
+        }
+        if name == "error" {
+            return Err(FsError::Io);
+        }
+        let (file_calls, directory_calls) = self.unlink_at_calls.get();
+        let calls = match kind {
+            UnlinkKind::File => (file_calls + 1, directory_calls),
+            UnlinkKind::Directory => (file_calls, directory_calls + 1),
+        };
+        self.unlink_at_calls.set(calls);
+        Ok(())
     }
 
     fn read(&self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, FsError> {
@@ -629,6 +674,133 @@ fn translators_without_creation_support_reject_create_requests() {
         table.create_at(directory, "new-file", CreateKind::File),
         Err(NamespaceError::Translator(FsError::Unsupported)),
         "translators without creation support should fail closed"
+    );
+}
+
+#[test]
+fn unlink_at_forwards_file_and_directory_removals() {
+    let translator = UnlinkTranslator {
+        id: TranslatorId(32),
+        unlink_at_calls: Cell::new((0, 0)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    assert_eq!(
+        table.unlink_at(directory, "file", UnlinkKind::File),
+        Ok(()),
+        "the namespace should forward non-directory entry removal"
+    );
+    assert_eq!(
+        table.unlink_at(directory, "child-directory", UnlinkKind::Directory),
+        Ok(()),
+        "the namespace should forward directory removal"
+    );
+    assert_eq!(
+        translator.unlink_at_calls.get(),
+        (1, 1),
+        "each removal kind should reach the translator once"
+    );
+}
+
+#[test]
+fn unlink_at_rejects_invalid_names_before_the_translator() {
+    let translator = UnlinkTranslator {
+        id: TranslatorId(33),
+        unlink_at_calls: Cell::new((0, 0)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    for name in ["", ".", "..", "child/grandchild", "/child", "nul\0child"] {
+        assert_eq!(
+            table.unlink_at(directory, name, UnlinkKind::File),
+            Err(NamespaceError::InvalidPath),
+            "removal should reject invalid path components"
+        );
+    }
+    assert_eq!(
+        translator.unlink_at_calls.get(),
+        (0, 0),
+        "invalid child names must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn unlink_at_rejects_file_parents_before_the_translator() {
+    let translator = UnlinkTranslator {
+        id: TranslatorId(34),
+        unlink_at_calls: Cell::new((0, 0)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let file = table
+        .lookup("/file")
+        .expect("the translator should resolve its file");
+
+    assert_eq!(
+        table.unlink_at(file, "child", UnlinkKind::File),
+        Err(NamespaceError::Translator(FsError::NotDirectory)),
+        "file handles must not be used as removal parents"
+    );
+    assert_eq!(
+        translator.unlink_at_calls.get(),
+        (0, 0),
+        "a file parent must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn unlink_at_propagates_translator_errors() {
+    let translator = UnlinkTranslator {
+        id: TranslatorId(35),
+        unlink_at_calls: Cell::new((0, 0)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    assert_eq!(
+        table.unlink_at(directory, "error", UnlinkKind::File),
+        Err(NamespaceError::Translator(FsError::Io)),
+        "the translator's removal error should reach the caller"
+    );
+}
+
+#[test]
+fn translators_without_removal_support_reject_unlink_requests() {
+    let translator = TestTranslator {
+        id: TranslatorId(36),
+        read_error: None,
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/directory")
+        .expect("the translator should resolve its directory");
+
+    assert_eq!(
+        table.unlink_at(directory, "child", UnlinkKind::File),
+        Err(NamespaceError::Translator(FsError::Unsupported)),
+        "translators without removal support should fail closed"
     );
 }
 
