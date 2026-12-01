@@ -96,23 +96,38 @@ pub trait Platform: GuestAbi {
     fn shutdown(&mut self) -> Result<(), Self::Error>;
 }
 
+#[derive(Clone, Copy)]
+enum KernelPhase<'a> {
+    Reset,
+    Ready(BootInfo<'a>),
+    Starting,
+    Running,
+    Halted,
+    Faulted,
+}
+
 pub struct Kernel<'a> {
-    state: KernelState,
-    boot_info: Option<BootInfo<'a>>,
+    phase: KernelPhase<'a>,
     usable_memory_bytes: u64,
 }
 
 impl<'a> Kernel<'a> {
     pub const fn new() -> Self {
         Self {
-            state: KernelState::Reset,
-            boot_info: None,
+            phase: KernelPhase::Reset,
             usable_memory_bytes: 0,
         }
     }
 
     pub const fn state(&self) -> KernelState {
-        self.state
+        match self.phase {
+            KernelPhase::Reset => KernelState::Reset,
+            KernelPhase::Ready(_) => KernelState::Ready,
+            KernelPhase::Starting => KernelState::Starting,
+            KernelPhase::Running => KernelState::Running,
+            KernelPhase::Halted => KernelState::Halted,
+            KernelPhase::Faulted => KernelState::Faulted,
+        }
     }
 
     pub const fn usable_memory_bytes(&self) -> u64 {
@@ -120,13 +135,12 @@ impl<'a> Kernel<'a> {
     }
 
     pub fn initialize(&mut self, boot_info: BootInfo<'a>) -> Result<(), BootError> {
-        if self.state != KernelState::Reset {
+        if !matches!(self.phase, KernelPhase::Reset) {
             return Err(BootError::InvalidState);
         }
         let usable_memory_bytes = validate_boot_info(&boot_info)?;
-        self.boot_info = Some(boot_info);
+        self.phase = KernelPhase::Ready(boot_info);
         self.usable_memory_bytes = usable_memory_bytes;
-        self.state = KernelState::Ready;
         Ok(())
     }
 
@@ -141,20 +155,17 @@ impl<'a> Kernel<'a> {
         P: Platform,
         F: FnOnce(&mut P) -> Result<ExitStatus, P::Error>,
     {
-        if self.state != KernelState::Ready {
-            return Err(RunError::InvalidState);
-        }
-        self.state = KernelState::Starting;
-        let Some(boot_info) = self.boot_info.as_ref() else {
-            self.state = KernelState::Faulted;
-            return Err(RunError::InvalidState);
+        let boot_info = match self.phase {
+            KernelPhase::Ready(boot_info) => boot_info,
+            _ => return Err(RunError::InvalidState),
         };
-        if let Err(error) = platform.initialize(boot_info) {
-            self.state = KernelState::Faulted;
+        self.phase = KernelPhase::Starting;
+        if let Err(error) = platform.initialize(&boot_info) {
+            self.phase = KernelPhase::Faulted;
             return Err(RunError::Platform(error));
         }
 
-        self.state = KernelState::Running;
+        self.phase = KernelPhase::Running;
         let application_result = application(platform);
         let shutdown_result = platform.shutdown();
         let result = match (application_result, shutdown_result) {
@@ -168,10 +179,10 @@ impl<'a> Kernel<'a> {
                 })
             }
         };
-        self.state = if result.is_ok() {
-            KernelState::Halted
+        self.phase = if result.is_ok() {
+            KernelPhase::Halted
         } else {
-            KernelState::Faulted
+            KernelPhase::Faulted
         };
         result
     }

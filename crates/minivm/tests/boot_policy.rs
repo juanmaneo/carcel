@@ -156,6 +156,11 @@ fn default_kernel_accepts_boot_info_only_once() {
         Err(BootError::InvalidState),
         "boot information should only initialize the reset kernel"
     );
+    assert_eq!(
+        kernel.state(),
+        KernelState::Ready,
+        "a rejected second initialization should preserve the ready state"
+    );
     assert_eq!(kernel.usable_memory_bytes(), 0x1000);
 }
 
