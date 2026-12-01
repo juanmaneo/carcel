@@ -336,6 +336,42 @@ fn mount_table_rejects_distinct_translators_with_duplicate_ids() {
 }
 
 #[test]
+fn mounts_one_translator_at_multiple_paths_for_bind_like_aliases() {
+    let translator = TestTranslator {
+        id: TranslatorId(12),
+        read_error: None,
+    };
+    let mut table = MountTable::<2>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    table
+        .mount("/data", &translator)
+        .expect("the same translator should support a bind-like alias");
+
+    let root = table
+        .lookup("/")
+        .expect("the root alias should resolve the translator root");
+    let alias = table
+        .lookup("/data")
+        .expect("the bind-like alias should resolve the same translator root");
+    assert_eq!(
+        root, alias,
+        "aliases to one translator root should preserve object identity"
+    );
+
+    let file = table
+        .lookup("/data/file")
+        .expect("paths below the alias should resolve through the shared translator");
+    let mut output = [0; 1];
+    assert_eq!(
+        table.read(file, 0, &mut output),
+        Ok(0),
+        "the alias should return handles that the mount table can read"
+    );
+}
+
+#[test]
 fn handles_are_the_public_identity_type() {
     fn assert_handle_type(_: FsHandle<'_>) {}
 
