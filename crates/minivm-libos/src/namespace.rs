@@ -117,6 +117,24 @@ pub trait FilesystemTranslator {
         Err(FsError::Unsupported)
     }
 
+    /// Rename one child entry between translator-owned directory objects.
+    ///
+    /// Translators that do not support rename reject requests with
+    /// [`FsError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the entry cannot be renamed.
+    fn rename_at(
+        &self,
+        _old_directory_id: u64,
+        _old_name: &str,
+        _new_directory_id: u64,
+        _new_name: &str,
+    ) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
     /// Read bytes from a translator-local object at the given offset.
     ///
     /// # Errors
@@ -400,6 +418,55 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .map_err(NamespaceError::Translator)
     }
 
+    /// Rename a child entry between directory handles owned by one translator.
+    ///
+    /// Both names must be canonical components. Cross-translator rename is rejected
+    /// because this layer cannot make it atomic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::InvalidPath`] for an invalid name,
+    /// [`NamespaceError::Translator`] for a non-directory parent or translator error,
+    /// [`NamespaceError::InvalidHandle`] for an unowned handle, and
+    /// [`NamespaceError::CrossTranslator`] when the handles belong to different translators.
+    pub fn rename_at(
+        &self,
+        old_directory: FsHandle<'_>,
+        old_name: &str,
+        new_directory: FsHandle<'_>,
+        new_name: &str,
+    ) -> Result<(), NamespaceError> {
+        if old_directory.kind != NodeKind::Directory || new_directory.kind != NodeKind::Directory {
+            return Err(NamespaceError::Translator(FsError::NotDirectory));
+        }
+        if !is_canonical_component(old_name) || !is_canonical_component(new_name) {
+            return Err(NamespaceError::InvalidPath);
+        }
+        let old_translator = self.mounts[..self.length]
+            .iter()
+            .flatten()
+            .find(|mount| core::ptr::eq(mount.translator, old_directory.translator))
+            .map(|mount| mount.translator)
+            .ok_or(NamespaceError::InvalidHandle)?;
+        let new_translator = self.mounts[..self.length]
+            .iter()
+            .flatten()
+            .find(|mount| core::ptr::eq(mount.translator, new_directory.translator))
+            .map(|mount| mount.translator)
+            .ok_or(NamespaceError::InvalidHandle)?;
+        if !core::ptr::eq(old_translator, new_translator) {
+            return Err(NamespaceError::CrossTranslator);
+        }
+        old_translator
+            .rename_at(
+                old_directory.object_id,
+                old_name,
+                new_directory.object_id,
+                new_name,
+            )
+            .map_err(NamespaceError::Translator)
+    }
+
     pub fn read(
         &self,
         handle: FsHandle<'_>,
@@ -512,6 +579,8 @@ pub enum NamespaceError {
     MountTableFull,
     NoTranslator,
     InvalidHandle,
+    /// The operation would cross translator boundaries and cannot be atomic here.
+    CrossTranslator,
     /// A translator returned an object kind different from the requested kind.
     UnexpectedNodeKind,
     Translator(FsError),

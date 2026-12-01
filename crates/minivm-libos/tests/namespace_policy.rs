@@ -152,6 +152,58 @@ impl FilesystemTranslator for UnlinkTranslator {
     }
 }
 
+struct RenameTranslator {
+    id: TranslatorId,
+    rename_at_calls: Cell<usize>,
+    directory_ids: Cell<(u64, u64)>,
+}
+
+impl FilesystemTranslator for RenameTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        match relative_path {
+            "" => Ok(TranslatorNode {
+                object_id: 0,
+                kind: NodeKind::Directory,
+            }),
+            "other-parent" => Ok(TranslatorNode {
+                object_id: 42,
+                kind: NodeKind::Directory,
+            }),
+            "file" => Ok(TranslatorNode {
+                object_id: 99,
+                kind: NodeKind::File,
+            }),
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    fn rename_at(
+        &self,
+        old_directory_id: u64,
+        old_name: &str,
+        new_directory_id: u64,
+        new_name: &str,
+    ) -> Result<(), FsError> {
+        self.rename_at_calls.set(self.rename_at_calls.get() + 1);
+        self.directory_ids.set((old_directory_id, new_directory_id));
+        if old_name == "error" || new_name == "error" {
+            return Err(FsError::Io);
+        }
+        if old_name != "source" || new_name != "destination" {
+            return Err(FsError::NotFound);
+        }
+        Ok(())
+    }
+
+    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+}
+
 struct ChildLookupTranslator {
     id: TranslatorId,
     lookup_at_calls: Cell<usize>,
@@ -801,6 +853,260 @@ fn translators_without_removal_support_reject_unlink_requests() {
         table.unlink_at(directory, "child", UnlinkKind::File),
         Err(NamespaceError::Translator(FsError::Unsupported)),
         "translators without removal support should fail closed"
+    );
+}
+
+#[test]
+fn rename_at_forwards_same_translator_directory_handles() {
+    let translator = RenameTranslator {
+        id: TranslatorId(37),
+        rename_at_calls: Cell::new(0),
+        directory_ids: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let root = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+    let destination = table
+        .lookup("/other-parent")
+        .expect("the translator should resolve the destination directory");
+
+    assert_eq!(
+        table.rename_at(root, "source", destination, "destination"),
+        Ok(()),
+        "the namespace should forward a rename between directories in one translator"
+    );
+    assert_eq!(
+        translator.rename_at_calls.get(),
+        1,
+        "a valid rename should reach the translator once"
+    );
+    assert_eq!(
+        translator.directory_ids.get(),
+        (0, 42),
+        "the translator should receive the object IDs from both directory handles"
+    );
+}
+
+#[test]
+fn rename_at_rejects_invalid_names_before_the_translator() {
+    let translator = RenameTranslator {
+        id: TranslatorId(38),
+        rename_at_calls: Cell::new(0),
+        directory_ids: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    for (old_name, new_name) in [("..", "new"), ("old", "nested/child"), ("", "new")] {
+        assert_eq!(
+            table.rename_at(directory, old_name, directory, new_name),
+            Err(NamespaceError::InvalidPath),
+            "rename should reject non-canonical source and destination names"
+        );
+    }
+    assert_eq!(
+        translator.rename_at_calls.get(),
+        0,
+        "invalid rename names must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn rename_at_rejects_non_directory_parents_before_the_translator() {
+    let translator = RenameTranslator {
+        id: TranslatorId(39),
+        rename_at_calls: Cell::new(0),
+        directory_ids: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let file = table
+        .lookup("/file")
+        .expect("the translator should resolve its file");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    assert_eq!(
+        table.rename_at(file, "source", directory, "destination"),
+        Err(NamespaceError::Translator(FsError::NotDirectory)),
+        "a file handle must not be used as a rename parent"
+    );
+    assert_eq!(
+        translator.rename_at_calls.get(),
+        0,
+        "a non-directory parent must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn rename_at_rejects_a_non_directory_destination_parent_before_the_translator() {
+    let translator = RenameTranslator {
+        id: TranslatorId(44),
+        rename_at_calls: Cell::new(0),
+        directory_ids: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+    let file = table
+        .lookup("/file")
+        .expect("the translator should resolve its file");
+
+    assert_eq!(
+        table.rename_at(directory, "source", file, "destination"),
+        Err(NamespaceError::Translator(FsError::NotDirectory)),
+        "a file handle must not be used as the destination rename parent"
+    );
+    assert_eq!(
+        translator.rename_at_calls.get(),
+        0,
+        "a non-directory destination parent must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn rename_at_rejects_a_foreign_destination_handle_before_the_translator() {
+    let translator = RenameTranslator {
+        id: TranslatorId(45),
+        rename_at_calls: Cell::new(0),
+        directory_ids: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let foreign_translator = RenameTranslator {
+        id: TranslatorId(45),
+        rename_at_calls: Cell::new(0),
+        directory_ids: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let mut foreign_table = MountTable::<1>::new();
+    foreign_table
+        .mount("/", &foreign_translator)
+        .expect("the foreign root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+    let foreign_directory = foreign_table
+        .lookup("/")
+        .expect("the foreign translator should resolve its root directory");
+
+    assert_eq!(
+        table.rename_at(directory, "source", foreign_directory, "destination"),
+        Err(NamespaceError::InvalidHandle),
+        "a destination handle from another table must be rejected"
+    );
+    assert_eq!(
+        translator.rename_at_calls.get(),
+        0,
+        "an unowned destination handle must be rejected before reaching the translator"
+    );
+    assert_eq!(
+        foreign_translator.rename_at_calls.get(),
+        0,
+        "an unowned destination handle must not reach its foreign translator"
+    );
+}
+
+#[test]
+fn rename_at_rejects_cross_translator_operations() {
+    let left_translator = RenameTranslator {
+        id: TranslatorId(40),
+        rename_at_calls: Cell::new(0),
+        directory_ids: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let right_translator = RenameTranslator {
+        id: TranslatorId(41),
+        rename_at_calls: Cell::new(0),
+        directory_ids: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<2>::new();
+    table
+        .mount("/left", &left_translator)
+        .expect("the left translator should mount");
+    table
+        .mount("/right", &right_translator)
+        .expect("the right translator should mount");
+    let left = table
+        .lookup("/left")
+        .expect("the left translator should resolve its mount root");
+    let right = table
+        .lookup("/right")
+        .expect("the right translator should resolve its mount root");
+
+    assert_eq!(
+        table.rename_at(left, "source", right, "destination"),
+        Err(NamespaceError::CrossTranslator),
+        "cross-translator rename must fail rather than attempt a non-atomic move"
+    );
+    assert_eq!(
+        left_translator.rename_at_calls.get(),
+        0,
+        "cross-translator rename must not reach the source translator"
+    );
+    assert_eq!(
+        right_translator.rename_at_calls.get(),
+        0,
+        "cross-translator rename must not reach the destination translator"
+    );
+}
+
+#[test]
+fn rename_at_propagates_translator_errors() {
+    let translator = RenameTranslator {
+        id: TranslatorId(42),
+        rename_at_calls: Cell::new(0),
+        directory_ids: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    assert_eq!(
+        table.rename_at(directory, "error", directory, "destination"),
+        Err(NamespaceError::Translator(FsError::Io)),
+        "the translator's rename error should reach the caller"
+    );
+}
+
+#[test]
+fn translators_without_rename_support_reject_rename_requests() {
+    let translator = TestTranslator {
+        id: TranslatorId(43),
+        read_error: None,
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    assert_eq!(
+        table.rename_at(directory, "old", directory, "new"),
+        Err(NamespaceError::Translator(FsError::Unsupported)),
+        "translators without rename support should fail closed"
     );
 }
 
