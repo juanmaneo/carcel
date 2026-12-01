@@ -2535,6 +2535,35 @@ fn directory_handles_fail_closed_at_nested_mount_boundaries() {
 }
 
 #[test]
+fn nested_aliases_of_one_translator_fail_closed_without_mount_path_identity() {
+    let translator = MountBoundaryTranslator {
+        id: TranslatorId(105),
+        operation_calls: Cell::new([0; 6]),
+    };
+    let mut table = MountTable::<2>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    table
+        .mount("/data", &translator)
+        .expect("the translator should support a nested alias");
+    let root = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    assert_eq!(
+        table.lookup_at(root, "child"),
+        Err(NamespaceError::MountBoundary),
+        "relative lookup must not bypass a nested alias of the same translator"
+    );
+    assert_eq!(
+        translator.operation_calls.get(),
+        [0; 6],
+        "an ambiguous handle-relative operation must not reach the translator"
+    );
+}
+
+#[test]
 fn directory_handles_without_nested_mounts_remain_usable() {
     let root_translator = MountBoundaryTranslator {
         id: TranslatorId(103),

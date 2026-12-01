@@ -329,9 +329,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
     /// Resolve one child name relative to a directory handle.
     ///
     /// Names must be a single non-empty component other than `.` or `..`. Handles
-    /// whose translator is not mounted in this table are rejected. If a distinct nested
-    /// mount could be bypassed because the handle does not retain its virtual path, the
-    /// operation fails closed.
+    /// whose translator is not mounted in this table are rejected. If a nested mount
+    /// could be bypassed because the handle does not retain its virtual path, the operation
+    /// fails closed.
     ///
     /// # Errors
     ///
@@ -399,7 +399,7 @@ impl<'a, const N: usize> MountTable<'a, N> {
     ///
     /// The name must be one canonical component. Handles not owned by this table,
     /// non-directory parents, unsupported translator operations, and operations that
-    /// could bypass a distinct nested mount are rejected.
+    /// could bypass a nested mount are rejected.
     ///
     /// # Errors
     ///
@@ -451,7 +451,7 @@ impl<'a, const N: usize> MountTable<'a, N> {
     ///
     /// The name must be one canonical component. Handles not owned by this table,
     /// non-directory parents, unsupported translator operations, and operations that
-    /// could bypass a distinct nested mount are rejected.
+    /// could bypass a nested mount are rejected.
     ///
     /// # Errors
     ///
@@ -710,14 +710,14 @@ impl<'a, const N: usize> MountTable<'a, N> {
     }
 
     fn has_mounted_descendant(&self, translator: &dyn FilesystemTranslator) -> bool {
-        // Mount paths are unique, so a different translator under this prefix is strictly nested.
+        // Handles lack mount-path identity, so nested aliases of this translator are ambiguous too.
         self.mounts[..self.length].iter().flatten().any(|ancestor| {
             core::ptr::eq(ancestor.translator, translator)
                 && self.mounts[..self.length]
                     .iter()
                     .flatten()
                     .any(|candidate| {
-                        !core::ptr::eq(candidate.translator, translator)
+                        candidate.path != ancestor.path
                             && path_is_under(candidate.path, ancestor.path)
                     })
         })
