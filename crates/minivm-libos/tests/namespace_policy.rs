@@ -15,6 +15,10 @@ impl FilesystemTranslator for TestTranslator {
 
     fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
         let node = match relative_path {
+            "" => TranslatorNode {
+                object_id: 0,
+                kind: NodeKind::Directory,
+            },
             "file" | "directory" => TranslatorNode {
                 object_id: 1,
                 kind: if relative_path == "file" {
@@ -246,6 +250,20 @@ fn longest_mount_wins_and_handles_read_from_the_selected_translator() {
     table
         .mount("/data", &data_translator)
         .expect("the data translator should mount below the root");
+
+    let data_root = table
+        .lookup("/data")
+        .expect("the nested mount should resolve its root directory");
+    assert_eq!(
+        data_root.translator_id(),
+        TranslatorId(9),
+        "an exact mount-point path should be owned by the nested translator"
+    );
+    assert_eq!(
+        data_root.kind(),
+        NodeKind::Directory,
+        "an exact mount-point lookup should resolve the translator root directory"
+    );
 
     let data_file = table
         .lookup("/data/file")
