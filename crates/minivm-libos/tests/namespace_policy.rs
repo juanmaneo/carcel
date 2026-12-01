@@ -1526,6 +1526,47 @@ fn reads_reject_handles_not_owned_by_the_mount_table() {
 }
 
 #[test]
+fn foreign_handle_operations_never_reach_an_unmounted_translator() {
+    let translator = HandleOperationTranslator {
+        id: TranslatorId(62),
+        operation_calls: Cell::new((0, 0, 0)),
+    };
+    let mut owner_table = MountTable::<1>::new();
+    owner_table
+        .mount("/", &translator)
+        .expect("the owner table should mount its translator");
+    let file = owner_table
+        .lookup("/file")
+        .expect("the owner table should resolve its file");
+    let directory = owner_table
+        .lookup("/")
+        .expect("the owner table should resolve its directory");
+    let other_table = MountTable::<1>::new();
+    let mut output = [0; 1];
+
+    assert_eq!(
+        other_table.read(file, 0, &mut output),
+        Err(NamespaceError::InvalidHandle),
+        "a foreign file handle must not be read through another table"
+    );
+    assert_eq!(
+        other_table.write(file, 0, b"x"),
+        Err(NamespaceError::InvalidHandle),
+        "a foreign file handle must not be written through another table"
+    );
+    assert_eq!(
+        other_table.read_dir(directory, 0),
+        Err(NamespaceError::InvalidHandle),
+        "a foreign directory handle must not be enumerated through another table"
+    );
+    assert_eq!(
+        translator.operation_calls.get(),
+        (0, 0, 0),
+        "unowned operations must be rejected before invoking the translator"
+    );
+}
+
+#[test]
 fn mount_table_rejects_distinct_translators_with_duplicate_ids() {
     let first_translator = TestTranslator {
         id: TranslatorId(11),
@@ -1714,6 +1755,49 @@ struct WriteTranslator {
 
 struct InvalidIoCountTranslator {
     id: TranslatorId,
+}
+
+struct HandleOperationTranslator {
+    id: TranslatorId,
+    operation_calls: Cell<(usize, usize, usize)>,
+}
+
+impl FilesystemTranslator for HandleOperationTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        match relative_path {
+            "" => Ok(TranslatorNode {
+                object_id: 1,
+                kind: NodeKind::Directory,
+            }),
+            "file" => Ok(TranslatorNode {
+                object_id: 2,
+                kind: NodeKind::File,
+            }),
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, FsError> {
+        let (reads, writes, enumerations) = self.operation_calls.get();
+        self.operation_calls.set((reads + 1, writes, enumerations));
+        Ok(0)
+    }
+
+    fn write(&self, _: u64, _: u64, input: &[u8]) -> Result<usize, FsError> {
+        let (reads, writes, enumerations) = self.operation_calls.get();
+        self.operation_calls.set((reads, writes + 1, enumerations));
+        Ok(input.len())
+    }
+
+    fn read_dir(&self, _: u64, _: u64) -> Result<Option<DirectoryEntry<'_>>, FsError> {
+        let (reads, writes, enumerations) = self.operation_calls.get();
+        self.operation_calls.set((reads, writes, enumerations + 1));
+        Ok(None)
+    }
 }
 
 impl FilesystemTranslator for InvalidIoCountTranslator {
