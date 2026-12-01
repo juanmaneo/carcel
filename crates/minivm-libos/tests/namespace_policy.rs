@@ -2401,3 +2401,168 @@ fn handles_are_the_public_identity_type() {
             .expect("the translator should resolve its file"),
     );
 }
+
+struct MountBoundaryTranslator {
+    id: TranslatorId,
+    operation_calls: Cell<[usize; 6]>,
+}
+
+impl FilesystemTranslator for MountBoundaryTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        match relative_path {
+            "" => Ok(TranslatorNode {
+                object_id: 0,
+                kind: NodeKind::Directory,
+            }),
+            "file" => Ok(TranslatorNode {
+                object_id: 1,
+                kind: NodeKind::File,
+            }),
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    fn lookup_at(&self, _: u64, _: &str) -> Result<TranslatorNode, FsError> {
+        let mut calls = self.operation_calls.get();
+        calls[0] += 1;
+        self.operation_calls.set(calls);
+        Err(FsError::NotFound)
+    }
+
+    fn create_at(&self, _: u64, _: &str, _: CreateKind) -> Result<TranslatorNode, FsError> {
+        let mut calls = self.operation_calls.get();
+        calls[1] += 1;
+        self.operation_calls.set(calls);
+        Err(FsError::NotFound)
+    }
+
+    fn unlink_at(&self, _: u64, _: &str, _: UnlinkKind) -> Result<(), FsError> {
+        let mut calls = self.operation_calls.get();
+        calls[2] += 1;
+        self.operation_calls.set(calls);
+        Err(FsError::NotFound)
+    }
+
+    fn link_at(&self, _: u64, _: u64, _: &str) -> Result<(), FsError> {
+        let mut calls = self.operation_calls.get();
+        calls[3] += 1;
+        self.operation_calls.set(calls);
+        Err(FsError::NotFound)
+    }
+
+    fn rename_at(&self, _: u64, _: &str, _: u64, _: &str) -> Result<(), FsError> {
+        let mut calls = self.operation_calls.get();
+        calls[4] += 1;
+        self.operation_calls.set(calls);
+        Err(FsError::NotFound)
+    }
+
+    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+
+    fn read_dir(&self, _: u64, _: u64) -> Result<Option<DirectoryEntry<'_>>, FsError> {
+        let mut calls = self.operation_calls.get();
+        calls[5] += 1;
+        self.operation_calls.set(calls);
+        Ok(None)
+    }
+}
+
+#[test]
+fn directory_handles_fail_closed_at_nested_mount_boundaries() {
+    let root_translator = MountBoundaryTranslator {
+        id: TranslatorId(101),
+        operation_calls: Cell::new([0; 6]),
+    };
+    let data_translator = ChildLookupTranslator {
+        id: TranslatorId(102),
+        lookup_at_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<2>::new();
+    table
+        .mount("/", &root_translator)
+        .expect("the root translator should mount");
+    table
+        .mount("/data", &data_translator)
+        .expect("the data translator should mount");
+    let root = table
+        .lookup("/")
+        .expect("the root translator should resolve its root directory");
+    let source = table
+        .lookup("/file")
+        .expect("the root translator should resolve its file");
+
+    assert_eq!(
+        table.lookup_at(root, "child"),
+        Err(NamespaceError::MountBoundary),
+        "child lookup must fail closed when a nested mount may be bypassed"
+    );
+    assert_eq!(
+        table.create_at(root, "created", CreateKind::File),
+        Err(NamespaceError::MountBoundary),
+        "creation must fail closed when a nested mount may be bypassed"
+    );
+    assert_eq!(
+        table.unlink_at(root, "removed", UnlinkKind::File),
+        Err(NamespaceError::MountBoundary),
+        "removal must fail closed when a nested mount may be bypassed"
+    );
+    assert_eq!(
+        table.link_at(source, root, "alias"),
+        Err(NamespaceError::MountBoundary),
+        "hard-link creation must fail closed when a nested mount may be bypassed"
+    );
+    assert_eq!(
+        table.rename_at(root, "source", root, "destination"),
+        Err(NamespaceError::MountBoundary),
+        "rename must fail closed when a nested mount may be bypassed"
+    );
+    assert_eq!(
+        table.read_dir(root, 0),
+        Err(NamespaceError::MountBoundary),
+        "enumeration must fail closed when a nested mount may be bypassed"
+    );
+    assert_eq!(
+        root_translator.operation_calls.get(),
+        [0; 6],
+        "no boundary-sensitive operation may reach the root translator"
+    );
+}
+
+#[test]
+fn directory_handles_without_nested_mounts_remain_usable() {
+    let root_translator = MountBoundaryTranslator {
+        id: TranslatorId(103),
+        operation_calls: Cell::new([0; 6]),
+    };
+    let data_translator = ChildLookupTranslator {
+        id: TranslatorId(104),
+        lookup_at_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<2>::new();
+    table
+        .mount("/", &root_translator)
+        .expect("the root translator should mount");
+    table
+        .mount("/data", &data_translator)
+        .expect("the data translator should mount");
+    let parent = table
+        .lookup("/data/parent")
+        .expect("the data translator should resolve its parent directory");
+
+    assert_eq!(
+        table.lookup_at(parent, "child").map(FsHandle::kind),
+        Ok(NodeKind::File),
+        "a mounted translator without deeper mounts should remain operable"
+    );
+    assert_eq!(
+        data_translator.lookup_at_calls.get(),
+        1,
+        "an unblocked operation should reach its owning translator once"
+    );
+}

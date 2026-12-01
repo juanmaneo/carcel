@@ -329,13 +329,16 @@ impl<'a, const N: usize> MountTable<'a, N> {
     /// Resolve one child name relative to a directory handle.
     ///
     /// Names must be a single non-empty component other than `.` or `..`. Handles
-    /// whose translator is not mounted in this table are rejected.
+    /// whose translator is not mounted in this table are rejected. If a distinct nested
+    /// mount could be bypassed because the handle does not retain its virtual path, the
+    /// operation fails closed.
     ///
     /// # Errors
     ///
     /// Returns [`NamespaceError::InvalidPath`] for an invalid child name,
     /// [`NamespaceError::Translator`] for a non-directory handle or translator error,
-    /// and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    /// [`NamespaceError::InvalidHandle`] for a handle not owned by this table, and
+    /// [`NamespaceError::MountBoundary`] when this operation could bypass a nested mount.
     pub fn lookup_at(
         &self,
         directory: FsHandle<'_>,
@@ -353,6 +356,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .find(|mount| core::ptr::eq(mount.translator, directory.translator))
             .copied()
             .ok_or(NamespaceError::InvalidHandle)?;
+        if self.has_mounted_descendant(translator.translator) {
+            return Err(NamespaceError::MountBoundary);
+        }
         let node = translator
             .translator
             .lookup_at(directory.object_id, name)
@@ -392,13 +398,15 @@ impl<'a, const N: usize> MountTable<'a, N> {
     /// Create a child object relative to a directory handle.
     ///
     /// The name must be one canonical component. Handles not owned by this table,
-    /// non-directory parents, and unsupported translator operations are rejected.
+    /// non-directory parents, unsupported translator operations, and operations that
+    /// could bypass a distinct nested mount are rejected.
     ///
     /// # Errors
     ///
     /// Returns [`NamespaceError::InvalidPath`] for an invalid child name,
     /// [`NamespaceError::Translator`] for a non-directory handle or translator error,
-    /// and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    /// [`NamespaceError::InvalidHandle`] for a handle not owned by this table, and
+    /// [`NamespaceError::MountBoundary`] when this operation could bypass a nested mount.
     pub fn create_at(
         &self,
         directory: FsHandle<'_>,
@@ -417,6 +425,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .find(|mount| core::ptr::eq(mount.translator, directory.translator))
             .copied()
             .ok_or(NamespaceError::InvalidHandle)?;
+        if self.has_mounted_descendant(translator.translator) {
+            return Err(NamespaceError::MountBoundary);
+        }
         let node = translator
             .translator
             .create_at(directory.object_id, name, kind)
@@ -439,13 +450,15 @@ impl<'a, const N: usize> MountTable<'a, N> {
     /// Remove a child entry relative to a directory handle.
     ///
     /// The name must be one canonical component. Handles not owned by this table,
-    /// non-directory parents, and unsupported translator operations are rejected.
+    /// non-directory parents, unsupported translator operations, and operations that
+    /// could bypass a distinct nested mount are rejected.
     ///
     /// # Errors
     ///
     /// Returns [`NamespaceError::InvalidPath`] for an invalid child name,
     /// [`NamespaceError::Translator`] for a non-directory parent or translator error,
-    /// and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    /// [`NamespaceError::InvalidHandle`] for a handle not owned by this table, and
+    /// [`NamespaceError::MountBoundary`] when this operation could bypass a nested mount.
     pub fn unlink_at(
         &self,
         directory: FsHandle<'_>,
@@ -464,6 +477,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .find(|mount| core::ptr::eq(mount.translator, directory.translator))
             .map(|mount| mount.translator)
             .ok_or(NamespaceError::InvalidHandle)?;
+        if self.has_mounted_descendant(translator) {
+            return Err(NamespaceError::MountBoundary);
+        }
         translator
             .unlink_at(directory.object_id, name, kind)
             .map_err(NamespaceError::Translator)
@@ -473,13 +489,15 @@ impl<'a, const N: usize> MountTable<'a, N> {
     ///
     /// The name must be one canonical component. Cross-translator links are rejected;
     /// target-kind and filesystem-specific hard-link rules are delegated to the translator.
+    /// The operation fails closed if the destination handle could bypass a nested mount.
     ///
     /// # Errors
     ///
     /// Returns [`NamespaceError::InvalidPath`] for an invalid child name,
     /// [`NamespaceError::Translator`] for a non-directory parent or translator error,
-    /// [`NamespaceError::InvalidHandle`] for an unowned handle, and
-    /// [`NamespaceError::CrossTranslator`] when the source and parent use different translators.
+    /// [`NamespaceError::InvalidHandle`] for an unowned handle,
+    /// [`NamespaceError::CrossTranslator`] when the source and parent use different translators,
+    /// and [`NamespaceError::MountBoundary`] when the destination could bypass a nested mount.
     pub fn link_at(
         &self,
         source: FsHandle<'_>,
@@ -507,6 +525,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
         if !core::ptr::eq(source_translator, directory_translator) {
             return Err(NamespaceError::CrossTranslator);
         }
+        if self.has_mounted_descendant(directory_translator) {
+            return Err(NamespaceError::MountBoundary);
+        }
         source_translator
             .link_at(source.object_id, directory.object_id, name)
             .map_err(NamespaceError::Translator)
@@ -515,14 +536,16 @@ impl<'a, const N: usize> MountTable<'a, N> {
     /// Rename a child entry between directory handles owned by one translator.
     ///
     /// Both names must be canonical components. Cross-translator rename is rejected
-    /// because this layer cannot make it atomic.
+    /// because this layer cannot make it atomic. Renames fail closed when either directory
+    /// handle could bypass a nested mount because handles do not retain their virtual paths.
     ///
     /// # Errors
     ///
     /// Returns [`NamespaceError::InvalidPath`] for an invalid name,
     /// [`NamespaceError::Translator`] for a non-directory parent or translator error,
-    /// [`NamespaceError::InvalidHandle`] for an unowned handle, and
-    /// [`NamespaceError::CrossTranslator`] when the handles belong to different translators.
+    /// [`NamespaceError::InvalidHandle`] for an unowned handle,
+    /// [`NamespaceError::CrossTranslator`] when the handles belong to different translators,
+    /// and [`NamespaceError::MountBoundary`] when either directory could bypass a nested mount.
     pub fn rename_at(
         &self,
         old_directory: FsHandle<'_>,
@@ -550,6 +573,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .ok_or(NamespaceError::InvalidHandle)?;
         if !core::ptr::eq(old_translator, new_translator) {
             return Err(NamespaceError::CrossTranslator);
+        }
+        if self.has_mounted_descendant(old_translator) {
+            return Err(NamespaceError::MountBoundary);
         }
         old_translator
             .rename_at(
@@ -647,14 +673,16 @@ impl<'a, const N: usize> MountTable<'a, N> {
     /// Return a translator-owned directory entry using an object handle.
     ///
     /// A directory handle is required. Start with cursor `0`, then pass each returned
-    /// entry's `next_cursor` to continue. `Ok(None)` means enumeration is complete.
+    /// entry's `next_cursor` to continue. `Ok(None)` means enumeration is complete. The
+    /// operation fails closed if an unknown nested-mount boundary could be bypassed.
     ///
     /// # Errors
     ///
     /// Returns [`NamespaceError::Translator`] for non-directory handles or translator
     /// errors, [`NamespaceError::InvalidHandle`] for a handle not owned by this table,
-    /// and [`NamespaceError::InvalidDirectoryEntry`] when the translator returns a name
-    /// that is not one canonical path component.
+    /// [`NamespaceError::InvalidDirectoryEntry`] when the translator returns a name that
+    /// is not one canonical path component, and [`NamespaceError::MountBoundary`] when
+    /// enumeration could bypass a nested mount.
     pub fn read_dir(
         &self,
         handle: FsHandle<'_>,
@@ -669,6 +697,9 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .find(|mount| core::ptr::eq(mount.translator, handle.translator))
             .map(|mount| mount.translator)
             .ok_or(NamespaceError::InvalidHandle)?;
+        if self.has_mounted_descendant(translator) {
+            return Err(NamespaceError::MountBoundary);
+        }
         let entry = translator
             .read_dir(handle.object_id, cursor)
             .map_err(NamespaceError::Translator)?;
@@ -676,6 +707,20 @@ impl<'a, const N: usize> MountTable<'a, N> {
             return Err(NamespaceError::InvalidDirectoryEntry);
         }
         Ok(entry)
+    }
+
+    fn has_mounted_descendant(&self, translator: &dyn FilesystemTranslator) -> bool {
+        // Mount paths are unique, so a different translator under this prefix is strictly nested.
+        self.mounts[..self.length].iter().flatten().any(|ancestor| {
+            core::ptr::eq(ancestor.translator, translator)
+                && self.mounts[..self.length]
+                    .iter()
+                    .flatten()
+                    .any(|candidate| {
+                        !core::ptr::eq(candidate.translator, translator)
+                            && path_is_under(candidate.path, ancestor.path)
+                    })
+        })
     }
 
     fn route<'b>(&self, path: &'b str) -> Result<(Mount<'a>, &'b str), NamespaceError> {
@@ -715,6 +760,8 @@ pub enum NamespaceError {
     InvalidHandle,
     /// The operation would cross translator boundaries and cannot be atomic here.
     CrossTranslator,
+    /// The operation could bypass a nested mount because the handle has no virtual path.
+    MountBoundary,
     /// A translator returned an object kind different from the requested kind.
     UnexpectedNodeKind,
     /// A translator reported more I/O bytes than the supplied buffer can hold.
