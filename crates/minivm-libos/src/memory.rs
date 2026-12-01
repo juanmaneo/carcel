@@ -185,6 +185,31 @@ impl<const N: usize> AddressSpace<N> {
         Ok(())
     }
 
+    /// Change a mapping's access mode and return its previous mode.
+    ///
+    /// The permission type excludes writable-and-executable mappings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AddressSpaceError::NotMapped`] if no mapping exists at `virtual_page`.
+    pub fn protect(
+        &mut self,
+        virtual_page: VirtualPage,
+        permissions: MappingPermissions,
+    ) -> Result<MappingPermissions, AddressSpaceError> {
+        let Some(mapping) = self
+            .mappings
+            .iter_mut()
+            .flatten()
+            .find(|mapping| mapping.virtual_page == virtual_page)
+        else {
+            return Err(AddressSpaceError::NotMapped);
+        };
+        let previous_permissions = mapping.permissions;
+        mapping.permissions = permissions;
+        Ok(previous_permissions)
+    }
+
     /// Return the backing page if the requested operation is permitted.
     ///
     /// # Errors

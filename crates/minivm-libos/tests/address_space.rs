@@ -159,6 +159,46 @@ fn mappings_enforce_access_permissions_and_preserve_metadata() {
 }
 
 #[test]
+fn protection_changes_permissions_without_violating_wx_or_mutating_missing_pages() {
+    let (page_id, _, _) = allocated_pages();
+    let virtual_page = VirtualPage::new(0x4000).expect("the virtual page should be aligned");
+    let absent_virtual_page =
+        VirtualPage::new(0x5000).expect("the absent virtual page should be aligned");
+    let mut address_space = AddressSpace::<2>::new();
+    address_space
+        .map(virtual_page, page_id, MappingPermissions::ReadWrite)
+        .expect("the initial writable mapping should fit");
+
+    assert_eq!(
+        address_space.protect(virtual_page, MappingPermissions::ReadExecute),
+        Ok(MappingPermissions::ReadWrite),
+        "protection changes should report the mapping's previous access mode"
+    );
+    assert_eq!(
+        address_space.page_for(virtual_page, MemoryAccess::Write),
+        Err(AddressSpaceError::PermissionDenied),
+        "a read-execute mapping must deny writes"
+    );
+    assert_eq!(
+        address_space.page_for(virtual_page, MemoryAccess::Execute),
+        Ok(page_id),
+        "a read-execute mapping should permit execution"
+    );
+    assert_eq!(
+        address_space.protect(absent_virtual_page, MappingPermissions::ReadOnly),
+        Err(AddressSpaceError::NotMapped),
+        "protection must reject an absent virtual page"
+    );
+    assert_eq!(
+        address_space
+            .mapping(virtual_page)
+            .map(|mapping| mapping.permissions()),
+        Ok(MappingPermissions::ReadExecute),
+        "a failed protection change must leave existing mappings unchanged"
+    );
+}
+
+#[test]
 fn mapping_rejects_duplicate_virtual_pages_and_capacity_overflow() {
     let (first_page, second_page, _) = allocated_pages();
     let first_virtual_page = VirtualPage::new(0x4000).expect("the first page should be aligned");
