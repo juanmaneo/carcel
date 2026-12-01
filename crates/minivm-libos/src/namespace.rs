@@ -117,6 +117,19 @@ pub trait FilesystemTranslator {
         Err(FsError::Unsupported)
     }
 
+    /// Create a hard link to an object in a translator-owned directory.
+    ///
+    /// Translators that do not support hard links reject requests with
+    /// [`FsError::Unsupported`]. Target-kind and filesystem-specific link rules remain
+    /// the translator's responsibility.
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the link cannot be created.
+    fn link_at(&self, _object_id: u64, _directory_id: u64, _name: &str) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
     /// Rename one child entry between translator-owned directory objects.
     ///
     /// Translators that do not support rename reject requests with
@@ -415,6 +428,49 @@ impl<'a, const N: usize> MountTable<'a, N> {
             .ok_or(NamespaceError::InvalidHandle)?;
         translator
             .unlink_at(directory.object_id, name, kind)
+            .map_err(NamespaceError::Translator)
+    }
+
+    /// Create a hard link to an object relative to a directory handle.
+    ///
+    /// The name must be one canonical component. Cross-translator links are rejected;
+    /// target-kind and filesystem-specific hard-link rules are delegated to the translator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::InvalidPath`] for an invalid child name,
+    /// [`NamespaceError::Translator`] for a non-directory parent or translator error,
+    /// [`NamespaceError::InvalidHandle`] for an unowned handle, and
+    /// [`NamespaceError::CrossTranslator`] when the source and parent use different translators.
+    pub fn link_at(
+        &self,
+        source: FsHandle<'_>,
+        directory: FsHandle<'_>,
+        name: &str,
+    ) -> Result<(), NamespaceError> {
+        if directory.kind != NodeKind::Directory {
+            return Err(NamespaceError::Translator(FsError::NotDirectory));
+        }
+        if !is_canonical_component(name) {
+            return Err(NamespaceError::InvalidPath);
+        }
+        let source_translator = self.mounts[..self.length]
+            .iter()
+            .flatten()
+            .find(|mount| core::ptr::eq(mount.translator, source.translator))
+            .map(|mount| mount.translator)
+            .ok_or(NamespaceError::InvalidHandle)?;
+        let directory_translator = self.mounts[..self.length]
+            .iter()
+            .flatten()
+            .find(|mount| core::ptr::eq(mount.translator, directory.translator))
+            .map(|mount| mount.translator)
+            .ok_or(NamespaceError::InvalidHandle)?;
+        if !core::ptr::eq(source_translator, directory_translator) {
+            return Err(NamespaceError::CrossTranslator);
+        }
+        source_translator
+            .link_at(source.object_id, directory.object_id, name)
             .map_err(NamespaceError::Translator)
     }
 

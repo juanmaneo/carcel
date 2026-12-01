@@ -204,6 +204,48 @@ impl FilesystemTranslator for RenameTranslator {
     }
 }
 
+struct LinkTranslator {
+    id: TranslatorId,
+    link_at_calls: Cell<usize>,
+    linked_objects: Cell<(u64, u64)>,
+}
+
+impl FilesystemTranslator for LinkTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        match relative_path {
+            "" | "other-parent" => Ok(TranslatorNode {
+                object_id: if relative_path.is_empty() { 0 } else { 42 },
+                kind: NodeKind::Directory,
+            }),
+            "file" => Ok(TranslatorNode {
+                object_id: 99,
+                kind: NodeKind::File,
+            }),
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    fn link_at(&self, object_id: u64, directory_id: u64, name: &str) -> Result<(), FsError> {
+        self.link_at_calls.set(self.link_at_calls.get() + 1);
+        self.linked_objects.set((object_id, directory_id));
+        if name == "error" {
+            return Err(FsError::Io);
+        }
+        if name != "alias" {
+            return Err(FsError::NotFound);
+        }
+        Ok(())
+    }
+
+    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+}
+
 struct ChildLookupTranslator {
     id: TranslatorId,
     lookup_at_calls: Cell<usize>,
@@ -853,6 +895,250 @@ fn translators_without_removal_support_reject_unlink_requests() {
         table.unlink_at(directory, "child", UnlinkKind::File),
         Err(NamespaceError::Translator(FsError::Unsupported)),
         "translators without removal support should fail closed"
+    );
+}
+
+#[test]
+fn link_at_forwards_object_and_parent_identity_to_the_translator() {
+    let translator = LinkTranslator {
+        id: TranslatorId(46),
+        link_at_calls: Cell::new(0),
+        linked_objects: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let source = table
+        .lookup("/file")
+        .expect("the translator should resolve the source file");
+    let directory = table
+        .lookup("/other-parent")
+        .expect("the translator should resolve the destination directory");
+
+    assert_eq!(
+        table.link_at(source, directory, "alias"),
+        Ok(()),
+        "the namespace should forward a same-translator hard link"
+    );
+    assert_eq!(
+        translator.link_at_calls.get(),
+        1,
+        "a valid hard link should reach the translator once"
+    );
+    assert_eq!(
+        translator.linked_objects.get(),
+        (99, 42),
+        "the translator should receive the source object and destination directory IDs"
+    );
+}
+
+#[test]
+fn link_at_rejects_invalid_names_before_the_translator() {
+    let translator = LinkTranslator {
+        id: TranslatorId(47),
+        link_at_calls: Cell::new(0),
+        linked_objects: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let source = table
+        .lookup("/file")
+        .expect("the translator should resolve the source file");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    for name in ["..", "nested/alias", ""] {
+        assert_eq!(
+            table.link_at(source, directory, name),
+            Err(NamespaceError::InvalidPath),
+            "hard links must reject names that are not canonical components"
+        );
+    }
+    assert_eq!(
+        translator.link_at_calls.get(),
+        0,
+        "invalid hard-link names must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn link_at_rejects_non_directory_destinations_before_the_translator() {
+    let translator = LinkTranslator {
+        id: TranslatorId(48),
+        link_at_calls: Cell::new(0),
+        linked_objects: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let source = table
+        .lookup("/file")
+        .expect("the translator should resolve the source file");
+    let file = table
+        .lookup("/file")
+        .expect("the translator should resolve its file");
+
+    assert_eq!(
+        table.link_at(source, file, "alias"),
+        Err(NamespaceError::Translator(FsError::NotDirectory)),
+        "a file handle must not be used as a hard-link destination directory"
+    );
+    assert_eq!(
+        translator.link_at_calls.get(),
+        0,
+        "a non-directory destination must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn link_at_rejects_foreign_source_and_destination_handles() {
+    let translator = LinkTranslator {
+        id: TranslatorId(49),
+        link_at_calls: Cell::new(0),
+        linked_objects: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let foreign_translator = LinkTranslator {
+        id: TranslatorId(49),
+        link_at_calls: Cell::new(0),
+        linked_objects: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let mut foreign_table = MountTable::<1>::new();
+    foreign_table
+        .mount("/", &foreign_translator)
+        .expect("the foreign root translator should mount");
+    let source = table
+        .lookup("/file")
+        .expect("the translator should resolve the source file");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+    let foreign_source = foreign_table
+        .lookup("/file")
+        .expect("the foreign translator should resolve its source file");
+    let foreign_directory = foreign_table
+        .lookup("/")
+        .expect("the foreign translator should resolve its root directory");
+
+    assert_eq!(
+        table.link_at(foreign_source, directory, "alias"),
+        Err(NamespaceError::InvalidHandle),
+        "a source handle from another mount table must be rejected"
+    );
+    assert_eq!(
+        table.link_at(source, foreign_directory, "alias"),
+        Err(NamespaceError::InvalidHandle),
+        "a destination handle from another mount table must be rejected"
+    );
+    assert_eq!(
+        translator.link_at_calls.get(),
+        0,
+        "foreign handles must be rejected before reaching the translator"
+    );
+    assert_eq!(
+        foreign_translator.link_at_calls.get(),
+        0,
+        "foreign handles must not reach their owning translator"
+    );
+}
+
+#[test]
+fn link_at_rejects_cross_translator_operations() {
+    let source_translator = LinkTranslator {
+        id: TranslatorId(50),
+        link_at_calls: Cell::new(0),
+        linked_objects: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let destination_translator = LinkTranslator {
+        id: TranslatorId(51),
+        link_at_calls: Cell::new(0),
+        linked_objects: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<2>::new();
+    table
+        .mount("/source", &source_translator)
+        .expect("the source translator should mount");
+    table
+        .mount("/destination", &destination_translator)
+        .expect("the destination translator should mount");
+    let source = table
+        .lookup("/source/file")
+        .expect("the source translator should resolve its file");
+    let directory = table
+        .lookup("/destination")
+        .expect("the destination translator should resolve its mount root");
+
+    assert_eq!(
+        table.link_at(source, directory, "alias"),
+        Err(NamespaceError::CrossTranslator),
+        "hard links must not cross translator boundaries"
+    );
+    assert_eq!(
+        source_translator.link_at_calls.get(),
+        0,
+        "cross-translator hard links must not reach the source translator"
+    );
+    assert_eq!(
+        destination_translator.link_at_calls.get(),
+        0,
+        "cross-translator hard links must not reach the destination translator"
+    );
+}
+
+#[test]
+fn link_at_propagates_translator_errors() {
+    let translator = LinkTranslator {
+        id: TranslatorId(52),
+        link_at_calls: Cell::new(0),
+        linked_objects: Cell::new((u64::MAX, u64::MAX)),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let source = table
+        .lookup("/file")
+        .expect("the translator should resolve the source file");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    assert_eq!(
+        table.link_at(source, directory, "error"),
+        Err(NamespaceError::Translator(FsError::Io)),
+        "the translator's hard-link error should reach the caller"
+    );
+}
+
+#[test]
+fn translators_without_hard_link_support_reject_link_requests() {
+    let translator = TestTranslator {
+        id: TranslatorId(53),
+        read_error: None,
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let source = table
+        .lookup("/file")
+        .expect("the translator should resolve the source file");
+    let directory = table
+        .lookup("/")
+        .expect("the translator should resolve its root directory");
+
+    assert_eq!(
+        table.link_at(source, directory, "alias"),
+        Err(NamespaceError::Translator(FsError::Unsupported)),
+        "translators without hard-link support should fail closed"
     );
 }
 
