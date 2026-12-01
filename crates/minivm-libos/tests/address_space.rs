@@ -254,9 +254,14 @@ fn unmapping_keeps_a_page_grant_live_until_the_allocator_releases_it() {
         .map(virtual_page, page_id, MappingPermissions::ReadWrite)
         .expect("the address space should accept the allocated page");
 
-    address_space
+    let removed_mapping = address_space
         .unmap(virtual_page)
         .expect("the mapped page should be removable from the address space");
+    assert_eq!(
+        removed_mapping.page_id(),
+        page_id,
+        "unmapping should return the grant associated with the removed mapping"
+    );
     assert_eq!(
         allocator.frame_start(page_id),
         Ok(frame_start),
@@ -306,9 +311,19 @@ fn unmapping_releases_the_mapping_slot_without_releasing_its_page() {
         .map(virtual_page, page_id, MappingPermissions::ReadWrite)
         .expect("the initial mapping should fit");
 
-    address_space
+    let removed_mapping = address_space
         .unmap(virtual_page)
         .expect("an existing virtual page should be unmapped");
+    assert_eq!(
+        removed_mapping.virtual_page(),
+        virtual_page,
+        "unmapping should return metadata for the removed virtual page"
+    );
+    assert_eq!(
+        removed_mapping.page_id(),
+        page_id,
+        "unmapping should return metadata for the backing grant"
+    );
     assert!(
         address_space.is_empty(),
         "unmapping should clear the address space"

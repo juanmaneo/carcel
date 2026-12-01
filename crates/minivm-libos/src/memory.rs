@@ -167,22 +167,24 @@ impl<const N: usize> AddressSpace<N> {
         Ok(())
     }
 
-    /// Remove the mapping at `virtual_page` without releasing its page grant.
+    /// Remove and return the mapping at `virtual_page` without releasing its page grant.
+    ///
+    /// The returned mapping retains the page ID, allowing the caller to release the grant
+    /// through its [`crate::PageAllocator`] after removing the virtual mapping.
     ///
     /// # Errors
     ///
     /// Returns [`AddressSpaceError::NotMapped`] if the virtual page has no mapping.
-    pub fn unmap(&mut self, virtual_page: VirtualPage) -> Result<(), AddressSpaceError> {
-        let Some(index) = self
-            .mappings
-            .iter()
-            .position(|slot| slot.is_some_and(|mapping| mapping.virtual_page == virtual_page))
-        else {
+    pub fn unmap(&mut self, virtual_page: VirtualPage) -> Result<PageMapping, AddressSpaceError> {
+        let Some((index, mapping)) = self.mappings.iter().enumerate().find_map(|(index, slot)| {
+            slot.filter(|mapping| mapping.virtual_page == virtual_page)
+                .map(|mapping| (index, mapping))
+        }) else {
             return Err(AddressSpaceError::NotMapped);
         };
         self.mappings[index] = None;
         self.length -= 1;
-        Ok(())
+        Ok(mapping)
     }
 
     /// Change a mapping's access mode and return its previous mode.
