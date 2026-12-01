@@ -57,6 +57,8 @@ pub enum FsError {
     PermissionDenied,
     NotDirectory,
     IsDirectory,
+    /// The requested symlink operation targeted a non-symlink object.
+    NotSymlink,
     Io,
     Unsupported,
 }
@@ -85,6 +87,18 @@ pub trait FilesystemTranslator {
     ///
     /// Returns the translator's filesystem error when the child cannot be resolved.
     fn lookup_at(&self, _directory_id: u64, _name: &str) -> Result<TranslatorNode, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Return a symlink's target text without resolving or following it.
+    ///
+    /// Translators that do not support symlink reads reject requests with
+    /// [`FsError::Unsupported`]. The returned text is not a host path capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the target cannot be read.
+    fn read_link(&self, _object_id: u64) -> Result<&str, FsError> {
         Err(FsError::Unsupported)
     }
 
@@ -349,6 +363,30 @@ impl<'a, const N: usize> MountTable<'a, N> {
             object_id: node.object_id,
             kind: node.kind,
         })
+    }
+
+    /// Return a symlink target without following or interpreting it.
+    ///
+    /// Callers must not treat the returned target as a host path; any future target
+    /// resolution must go through the virtual namespace's path policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::Translator`] for non-symlink handles or translator
+    /// errors, and [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    pub fn read_link(&self, handle: FsHandle<'_>) -> Result<&str, NamespaceError> {
+        if handle.kind != NodeKind::Symlink {
+            return Err(NamespaceError::Translator(FsError::NotSymlink));
+        }
+        let translator = self.mounts[..self.length]
+            .iter()
+            .flatten()
+            .find(|mount| core::ptr::eq(mount.translator, handle.translator))
+            .map(|mount| mount.translator)
+            .ok_or(NamespaceError::InvalidHandle)?;
+        translator
+            .read_link(handle.object_id)
+            .map_err(NamespaceError::Translator)
     }
 
     /// Create a child object relative to a directory handle.

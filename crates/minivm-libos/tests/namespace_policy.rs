@@ -33,6 +33,10 @@ impl FilesystemTranslator for TestTranslator {
                 object_id: 2,
                 kind: NodeKind::File,
             },
+            "symlink" => TranslatorNode {
+                object_id: 3,
+                kind: NodeKind::Symlink,
+            },
             _ => return Err(FsError::NotFound),
         };
         Ok(node)
@@ -1579,6 +1583,49 @@ fn mounts_one_translator_at_multiple_paths_for_bind_like_aliases() {
     );
 }
 
+struct SymlinkTranslator {
+    id: TranslatorId,
+    target: &'static str,
+    read_link_error: Option<FsError>,
+    read_link_calls: Cell<usize>,
+}
+
+impl FilesystemTranslator for SymlinkTranslator {
+    fn id(&self) -> TranslatorId {
+        self.id
+    }
+
+    fn lookup(&self, relative_path: &str) -> Result<TranslatorNode, FsError> {
+        match relative_path {
+            "" => Ok(TranslatorNode {
+                object_id: 0,
+                kind: NodeKind::Directory,
+            }),
+            "link" => Ok(TranslatorNode {
+                object_id: 1,
+                kind: NodeKind::Symlink,
+            }),
+            "file" => Ok(TranslatorNode {
+                object_id: 2,
+                kind: NodeKind::File,
+            }),
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, FsError> {
+        Ok(0)
+    }
+
+    fn read_link(&self, _: u64) -> Result<&str, FsError> {
+        self.read_link_calls.set(self.read_link_calls.get() + 1);
+        if let Some(error) = self.read_link_error {
+            return Err(error);
+        }
+        Ok(self.target)
+    }
+}
+
 struct DirectoryEntryTranslator {
     id: TranslatorId,
     entry_name: &'static str,
@@ -1860,6 +1907,154 @@ fn directory_enumeration_returns_entries_and_end_of_directory() {
         translator.read_dir_calls.get(),
         2,
         "each directory cursor request should reach the translator"
+    );
+}
+
+#[test]
+fn read_link_returns_target_text_without_following_the_symlink() {
+    let translator = SymlinkTranslator {
+        id: TranslatorId(54),
+        target: "../../secret",
+        read_link_error: None,
+        read_link_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let link = table
+        .lookup("/link")
+        .expect("the translator should resolve the symlink");
+
+    assert_eq!(
+        table.read_link(link),
+        Ok("../../secret"),
+        "the namespace should return symlink text without resolving traversal"
+    );
+    assert_eq!(
+        translator.read_link_calls.get(),
+        1,
+        "a valid symlink read should reach the translator once"
+    );
+}
+
+#[test]
+fn read_link_rejects_non_symlinks_before_the_translator() {
+    let translator = SymlinkTranslator {
+        id: TranslatorId(55),
+        target: "target",
+        read_link_error: None,
+        read_link_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let file = table
+        .lookup("/file")
+        .expect("the translator should resolve the file");
+
+    assert_eq!(
+        table.read_link(file),
+        Err(NamespaceError::Translator(FsError::NotSymlink)),
+        "non-symlink handles must not be passed to the translator's readlink operation"
+    );
+    assert_eq!(
+        translator.read_link_calls.get(),
+        0,
+        "non-symlink handles must be rejected before reaching the translator"
+    );
+}
+
+#[test]
+fn read_link_rejects_foreign_handles_before_the_translator() {
+    let translator = SymlinkTranslator {
+        id: TranslatorId(56),
+        target: "target",
+        read_link_error: None,
+        read_link_calls: Cell::new(0),
+    };
+    let foreign_translator = SymlinkTranslator {
+        id: TranslatorId(57),
+        target: "foreign-target",
+        read_link_error: None,
+        read_link_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let mut foreign_table = MountTable::<1>::new();
+    foreign_table
+        .mount("/", &foreign_translator)
+        .expect("the foreign root translator should mount");
+    let foreign_link = foreign_table
+        .lookup("/link")
+        .expect("the foreign translator should resolve its symlink");
+
+    assert_eq!(
+        table.read_link(foreign_link),
+        Err(NamespaceError::InvalidHandle),
+        "symlink handles from another mount table must be rejected"
+    );
+    assert_eq!(
+        translator.read_link_calls.get(),
+        0,
+        "foreign symlink handles must not reach this translator"
+    );
+    assert_eq!(
+        foreign_translator.read_link_calls.get(),
+        0,
+        "foreign symlink handles must not reach their owning translator"
+    );
+}
+
+#[test]
+fn read_link_propagates_translator_errors() {
+    let translator = SymlinkTranslator {
+        id: TranslatorId(58),
+        target: "target",
+        read_link_error: Some(FsError::Io),
+        read_link_calls: Cell::new(0),
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let link = table
+        .lookup("/link")
+        .expect("the translator should resolve its symlink");
+
+    assert_eq!(
+        table.read_link(link),
+        Err(NamespaceError::Translator(FsError::Io)),
+        "the caller should receive symlink target read failures"
+    );
+    assert_eq!(
+        translator.read_link_calls.get(),
+        1,
+        "a valid symlink request should reach the translator before its error is returned"
+    );
+}
+
+#[test]
+fn translators_without_symlink_read_support_reject_read_link_requests() {
+    let translator = TestTranslator {
+        id: TranslatorId(59),
+        read_error: None,
+    };
+    let mut table = MountTable::<1>::new();
+    table
+        .mount("/", &translator)
+        .expect("the root translator should mount");
+    let link = table
+        .lookup("/symlink")
+        .expect("the translator should resolve its symlink");
+
+    assert_eq!(
+        table.read_link(link),
+        Err(NamespaceError::Translator(FsError::Unsupported)),
+        "translators without symlink target support should fail closed"
     );
 }
 
