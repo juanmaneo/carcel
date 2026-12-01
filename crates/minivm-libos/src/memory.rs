@@ -53,6 +53,13 @@ impl MappingPermissions {
                 | (Self::ReadExecute, MemoryAccess::Execute)
         )
     }
+
+    const fn conflicts_with(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::ReadWrite, Self::ReadExecute) | (Self::ReadExecute, Self::ReadWrite)
+        )
+    }
 }
 
 /// Requested operation against a mapped guest page.
@@ -105,6 +112,8 @@ pub enum AddressSpaceError {
     NotMapped,
     /// The requested access is not allowed by the mapping.
     PermissionDenied,
+    /// Mappings of one page grant would collectively allow both writes and execution.
+    WriteExecuteAlias,
 }
 
 /// Bounded virtual page map for a LibOS address space.
@@ -140,7 +149,9 @@ impl<const N: usize> AddressSpace<N> {
     /// # Errors
     ///
     /// Returns [`AddressSpaceError::AlreadyMapped`] if the virtual page is occupied,
-    /// or [`AddressSpaceError::CapacityExceeded`] if no mapping slot is available.
+    /// [`AddressSpaceError::WriteExecuteAlias`] if another mapping of the same grant has
+    /// conflicting write/execute permissions, or [`AddressSpaceError::CapacityExceeded`]
+    /// if no mapping slot is available.
     pub fn map(
         &mut self,
         virtual_page: VirtualPage,
@@ -154,6 +165,11 @@ impl<const N: usize> AddressSpace<N> {
             .any(|mapping| mapping.virtual_page == virtual_page)
         {
             return Err(AddressSpaceError::AlreadyMapped);
+        }
+        if self.mappings.iter().flatten().any(|mapping| {
+            mapping.page_id == page_id && mapping.permissions.conflicts_with(permissions)
+        }) {
+            return Err(AddressSpaceError::WriteExecuteAlias);
         }
         let Some(slot) = self.mappings.iter_mut().find(|slot| slot.is_none()) else {
             return Err(AddressSpaceError::CapacityExceeded);
@@ -189,26 +205,39 @@ impl<const N: usize> AddressSpace<N> {
 
     /// Change a mapping's access mode and return its previous mode.
     ///
-    /// The permission type excludes writable-and-executable mappings.
+    /// The permission type excludes writable-and-executable mappings, including conflicting
+    /// permissions introduced by aliases to the same page grant.
     ///
     /// # Errors
     ///
-    /// Returns [`AddressSpaceError::NotMapped`] if no mapping exists at `virtual_page`.
+    /// Returns [`AddressSpaceError::NotMapped`] if no mapping exists at `virtual_page`, or
+    /// [`AddressSpaceError::WriteExecuteAlias`] if the new permissions would create a
+    /// write/execute alias.
     pub fn protect(
         &mut self,
         virtual_page: VirtualPage,
         permissions: MappingPermissions,
     ) -> Result<MappingPermissions, AddressSpaceError> {
-        let Some(mapping) = self
-            .mappings
-            .iter_mut()
-            .flatten()
-            .find(|mapping| mapping.virtual_page == virtual_page)
+        let Some((mapping_index, mapping)) =
+            self.mappings.iter().enumerate().find_map(|(index, slot)| {
+                slot.filter(|mapping| mapping.virtual_page == virtual_page)
+                    .map(|mapping| (index, mapping))
+            })
         else {
             return Err(AddressSpaceError::NotMapped);
         };
+        if self.mappings.iter().flatten().any(|candidate| {
+            candidate.virtual_page != virtual_page
+                && candidate.page_id == mapping.page_id
+                && candidate.permissions.conflicts_with(permissions)
+        }) {
+            return Err(AddressSpaceError::WriteExecuteAlias);
+        }
         let previous_permissions = mapping.permissions;
-        mapping.permissions = permissions;
+        self.mappings[mapping_index] = Some(PageMapping {
+            permissions,
+            ..mapping
+        });
         Ok(previous_permissions)
     }
 

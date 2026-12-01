@@ -199,6 +199,144 @@ fn protection_changes_permissions_without_violating_wx_or_mutating_missing_pages
 }
 
 #[test]
+fn mapping_rejects_write_execute_aliases_of_one_page_grant() {
+    let (page_id, _, _) = allocated_pages();
+    let writable_virtual_page = VirtualPage::new(0x4000).expect("the first page should be aligned");
+    let executable_virtual_page =
+        VirtualPage::new(0x5000).expect("the second page should be aligned");
+    let read_only_virtual_page =
+        VirtualPage::new(0x6000).expect("the third page should be aligned");
+    let mut address_space = AddressSpace::<3>::new();
+    address_space
+        .map(
+            writable_virtual_page,
+            page_id,
+            MappingPermissions::ReadWrite,
+        )
+        .expect("the first mapping of the grant should fit");
+
+    assert_eq!(
+        address_space.map(
+            executable_virtual_page,
+            page_id,
+            MappingPermissions::ReadExecute
+        ),
+        Err(AddressSpaceError::WriteExecuteAlias),
+        "one grant must not be writable through one alias and executable through another"
+    );
+    address_space
+        .map(
+            read_only_virtual_page,
+            page_id,
+            MappingPermissions::ReadOnly,
+        )
+        .expect("a read-only alias does not combine writable and executable access");
+
+    let mut executable_address_space = AddressSpace::<2>::new();
+    executable_address_space
+        .map(
+            executable_virtual_page,
+            page_id,
+            MappingPermissions::ReadExecute,
+        )
+        .expect("an executable mapping should fit in a separate address space");
+    assert_eq!(
+        executable_address_space.map(
+            writable_virtual_page,
+            page_id,
+            MappingPermissions::ReadWrite
+        ),
+        Err(AddressSpaceError::WriteExecuteAlias),
+        "one grant must not be executable through one alias and writable through another"
+    );
+}
+
+#[test]
+fn protection_rejects_write_execute_aliases_without_mutating_mappings() {
+    let (page_id, _, _) = allocated_pages();
+    let writable_virtual_page = VirtualPage::new(0x4000).expect("the first page should be aligned");
+    let read_only_virtual_page =
+        VirtualPage::new(0x5000).expect("the second page should be aligned");
+    let mut address_space = AddressSpace::<2>::new();
+    address_space
+        .map(
+            writable_virtual_page,
+            page_id,
+            MappingPermissions::ReadWrite,
+        )
+        .expect("the writable mapping should fit");
+    address_space
+        .map(
+            read_only_virtual_page,
+            page_id,
+            MappingPermissions::ReadOnly,
+        )
+        .expect("the read-only alias should fit");
+
+    assert_eq!(
+        address_space.protect(read_only_virtual_page, MappingPermissions::ReadExecute),
+        Err(AddressSpaceError::WriteExecuteAlias),
+        "protection must reject adding executable access beside a writable alias"
+    );
+    assert_eq!(
+        address_space
+            .mapping(read_only_virtual_page)
+            .map(|mapping| mapping.permissions()),
+        Ok(MappingPermissions::ReadOnly),
+        "a rejected protection change must preserve the previous mapping permissions"
+    );
+
+    let executable_virtual_page =
+        VirtualPage::new(0x6000).expect("the third page should be aligned");
+    let mut executable_address_space = AddressSpace::<2>::new();
+    executable_address_space
+        .map(
+            executable_virtual_page,
+            page_id,
+            MappingPermissions::ReadExecute,
+        )
+        .expect("the executable mapping should fit in a separate address space");
+    executable_address_space
+        .map(
+            read_only_virtual_page,
+            page_id,
+            MappingPermissions::ReadOnly,
+        )
+        .expect("the read-only alias should fit beside the executable mapping");
+    assert_eq!(
+        executable_address_space.protect(read_only_virtual_page, MappingPermissions::ReadWrite),
+        Err(AddressSpaceError::WriteExecuteAlias),
+        "protection must reject adding writable access beside an executable alias"
+    );
+}
+
+#[test]
+fn one_slot_address_space_rejects_a_write_execute_alias_before_capacity() {
+    let (page_id, _, _) = allocated_pages();
+    let writable_virtual_page = VirtualPage::new(0x4000).expect("the first page should be aligned");
+    let executable_virtual_page =
+        VirtualPage::new(0x5000).expect("the second page should be aligned");
+    let mut address_space = AddressSpace::<1>::new();
+    address_space
+        .map(
+            writable_virtual_page,
+            page_id,
+            MappingPermissions::ReadWrite,
+        )
+        .expect("the initial mapping should fit");
+
+    assert_eq!(
+        address_space.map(
+            executable_virtual_page,
+            page_id,
+            MappingPermissions::ReadExecute
+        ),
+        Err(AddressSpaceError::WriteExecuteAlias),
+        "alias policy must be checked before the full-capacity result"
+    );
+}
+
+#[test]
 fn mapping_rejects_duplicate_virtual_pages_and_capacity_overflow() {
     let (first_page, second_page, _) = allocated_pages();
     let first_virtual_page = VirtualPage::new(0x4000).expect("the first page should be aligned");
