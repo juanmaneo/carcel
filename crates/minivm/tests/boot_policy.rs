@@ -160,6 +160,29 @@ fn default_kernel_accepts_boot_info_only_once() {
 }
 
 #[test]
+fn accepts_xen_pvh_boot_information() {
+    let mut kernel = Kernel::new();
+    assert_eq!(
+        kernel.initialize(BootInfo {
+            vmm: VmmKind::XenPvh,
+            ..valid_boot_info()
+        }),
+        Ok(()),
+        "valid Xen PVH semantic boot information should initialize the kernel"
+    );
+    assert_eq!(
+        kernel.state(),
+        KernelState::Ready,
+        "valid Xen boot information should make the kernel ready"
+    );
+    assert_eq!(
+        kernel.usable_memory_bytes(),
+        0x1000,
+        "Xen boot should expose the validated usable memory size"
+    );
+}
+
+#[test]
 fn rejects_invalid_boot_magic() {
     let mut kernel = Kernel::new();
     assert_eq!(
