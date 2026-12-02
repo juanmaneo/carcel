@@ -11,15 +11,32 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// Unix implementation of the narrow PAL rooted at an opened directory handle.
+///
+/// This descriptor-relative interface is not a process security boundary and
+/// does not call `chroot`; it does not prevent access to host resources by code
+/// running in the same process.
 pub struct UnixPal {
     root: UnixDir,
     started: std::time::Instant,
 }
+
+/// An opaque, cloneable directory handle owned by [`UnixPal`].
 #[derive(Clone)]
 pub struct UnixDir(Arc<OwnedFd>);
+
+/// An opaque file handle owned by [`UnixPal`].
 pub struct UnixFile(Mutex<File>);
 
 impl UnixPal {
+    /// Opens the directory that acts as this PAL's virtual root.
+    ///
+    /// Opening the root does not enter a process chroot or establish an OS
+    /// security boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating-system error if `root` cannot be opened as a file.
     pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
         let file = File::open(root)?;
         let fd: OwnedFd = file.into();
@@ -141,9 +158,9 @@ impl Pal for UnixPal {
     fn read_dir(&self, dir: &Self::Dir) -> io::Result<Vec<String>> {
         let mut entries = fs::Dir::read_from(dir.0.as_fd()).map_err(io::Error::from)?;
         let mut names = Vec::new();
-        while let Some(entry) = entries.read() {
-            let entry = entry.map_err(io::Error::from)?;
-            let bytes = entry.file_name().to_bytes();
+        while let Some(directory_entry) = entries.read() {
+            let directory_entry = directory_entry.map_err(io::Error::from)?;
+            let bytes = directory_entry.file_name().to_bytes();
             if bytes == b"." || bytes == b".." {
                 continue;
             }

@@ -12,3 +12,6 @@ sandbox-perm = { path = "../sandbox-perm" }
 [dev-dependencies]
 sandbox-fake-pal = { path = "../sandbox-fake-pal" }
 sandbox-pal-unix = { path = "../sandbox-pal-unix" }
+
+[lints.rust]
+unsafe_code = "forbid"

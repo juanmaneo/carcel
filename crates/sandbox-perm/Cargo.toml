@@ -3,6 +3,9 @@ name = "sandbox-perm"
 version = "0.1.0"
 edition = "2024"
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [dependencies]
 sandbox-types = { path = "../sandbox-types" }
 

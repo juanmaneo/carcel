@@ -8,7 +8,7 @@ use sandbox_types::{
 use std::{
     collections::{HashMap, HashSet},
     fmt, io,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Clone)]
@@ -122,10 +122,11 @@ fn config_error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-/// Conservative view and policy composition. Mounts are directory-handle capabilities;
-/// symlink following is rejected by the initial resolver.
+/// A file capability usable only through the sandbox that opened it.
+/// Moving the owning sandbox preserves access; dropping it does not transfer access.
 pub struct SandboxFile<F> {
     inner: F,
+    identity: Arc<()>,
     metadata: Option<Metadata>,
     readable: bool,
     writable: bool,
@@ -141,6 +142,8 @@ impl<F> fmt::Debug for SandboxFile<F> {
 
 pub struct Sandbox<P: Pal> {
     pal: P,
+    // Handles retain this allocation so identity cannot be reused after the owner drops.
+    identity: Arc<()>,
     mounts: HashMap<VirtualPath, Mount<P::Dir>>,
     hidden: HashSet<VirtualPath>,
     read_only: HashSet<VirtualPath>,
@@ -164,6 +167,7 @@ impl<P: Pal> Sandbox<P> {
         );
         Ok(Self {
             pal,
+            identity: Arc::new(()),
             mounts,
             hidden: HashSet::new(),
             read_only: HashSet::new(),
@@ -224,11 +228,29 @@ impl<P: Pal> Sandbox<P> {
             .cloned()
     }
 
+    /// Opens an authorized path with at least one of read or write enabled.
+    /// Creation and truncation additionally require write access.
+    ///
+    /// # Errors
+    /// Invalid options return [`io::ErrorKind::InvalidInput`] before any PAL call.
+    /// Policy, quota, and PAL failures are propagated as I/O errors.
     pub fn open(
         &self,
         path: &VirtualPath,
         options: OpenOptions,
     ) -> io::Result<SandboxFile<P::File>> {
+        if !options.read && !options.write {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "open requires read or write access",
+            ));
+        }
+        if (options.create || options.truncate) && !options.write {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "create and truncate require write access",
+            ));
+        }
         self.quota.check_operation(&self.limits)?;
         if options.write {
             self.check_path_write(path)?;
@@ -253,6 +275,7 @@ impl<P: Pal> Sandbox<P> {
         }
         Ok(SandboxFile {
             inner: file,
+            identity: Arc::clone(&self.identity),
             metadata,
             readable: options.read,
             writable: options.write,
@@ -261,7 +284,15 @@ impl<P: Pal> Sandbox<P> {
         })
     }
 
+    /// Reads a file opened by this sandbox.
+    ///
+    /// # Errors
+    /// Foreign handles return [`io::ErrorKind::PermissionDenied`] before quota
+    /// accounting or any PAL call. Access, quota, and PAL failures are propagated.
     pub fn read(&self, file: &SandboxFile<P::File>, buf: &mut [u8]) -> io::Result<usize> {
+        if !Arc::ptr_eq(&self.identity, &file.identity) {
+            return Err(denied());
+        }
         self.quota.check_operation(&self.limits)?;
         if !file.readable {
             return Err(denied());
@@ -274,7 +305,15 @@ impl<P: Pal> Sandbox<P> {
         self.pal.read(&file.inner, buf)
     }
 
+    /// Writes a file opened by this sandbox.
+    ///
+    /// # Errors
+    /// Foreign handles return [`io::ErrorKind::PermissionDenied`] before quota
+    /// accounting or any PAL call. Access, quota, and PAL failures are propagated.
     pub fn write(&self, file: &SandboxFile<P::File>, buf: &[u8]) -> io::Result<usize> {
+        if !Arc::ptr_eq(&self.identity, &file.identity) {
+            return Err(denied());
+        }
         self.quota.check_operation(&self.limits)?;
         if !file.writable {
             return Err(denied());

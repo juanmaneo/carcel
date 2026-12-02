@@ -1,0 +1,181 @@
+use sandbox_pal::Pal;
+use sandbox_pal_unix::UnixPal;
+use sandbox_types::{NodeKind, OpenOptions, PalSeekFrom};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn create() -> Self {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the system clock should be after the Unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "carcel-sandbox-pal-unix-{}-{timestamp}",
+            std::process::id(),
+        ));
+        fs::create_dir(&path).expect("the isolated test root should be created");
+        Self(path)
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        // Cleanup is best-effort because Drop cannot report an error and this directory is test-only.
+        if let Err(cleanup_error) = fs::remove_dir_all(&self.0) {
+            eprintln!("could not remove temporary test root: {cleanup_error}");
+        }
+    }
+}
+
+#[test]
+fn unix_pal_operates_through_its_public_descriptor_relative_api() {
+    let test_root = TestRoot::create();
+    let pal = UnixPal::new(test_root.path()).expect("the test root should open as a Unix PAL");
+    let root_directory = pal
+        .root_dir()
+        .expect("the PAL should return its root handle");
+
+    assert_eq!(
+        pal.stat_at(&root_directory, "missing", false)
+            .expect_err("stat should fail for a missing child")
+            .kind(),
+        ErrorKind::NotFound,
+        "missing entries should preserve the operating-system not-found error",
+    );
+    assert_eq!(
+        pal.stat_at(&root_directory, "../outside", false)
+            .expect_err("parent traversal should be rejected")
+            .kind(),
+        ErrorKind::InvalidInput,
+        "PAL operations should accept only one safe component",
+    );
+
+    pal.mkdir_at(&root_directory, "data")
+        .expect("the PAL should create a child directory");
+    let child_directory = pal
+        .open_dir_at(&root_directory, "data")
+        .expect("the PAL should open its child directory");
+    let data_file = pal
+        .open_at(
+            &child_directory,
+            "payload",
+            OpenOptions {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+            },
+        )
+        .expect("the PAL should create a child file");
+
+    assert_eq!(
+        pal.write(&data_file, b"sandbox")
+            .expect("the PAL should write file contents"),
+        7,
+        "the write should report the number of bytes written",
+    );
+    assert_eq!(
+        pal.seek(&data_file, PalSeekFrom::Start(0))
+            .expect("the PAL should seek to the beginning"),
+        0,
+        "seeking to the start should return offset zero",
+    );
+    let mut contents = [0; 7];
+    assert_eq!(
+        pal.read(&data_file, &mut contents)
+            .expect("the PAL should read file contents"),
+        7,
+        "the read should report the number of bytes read",
+    );
+    assert_eq!(
+        &contents, b"sandbox",
+        "the PAL should return written contents"
+    );
+    assert_eq!(
+        pal.stat(&data_file)
+            .expect("the PAL should stat an open file")
+            .kind,
+        NodeKind::File,
+        "the open payload should be reported as a file",
+    );
+    assert_eq!(
+        pal.stat_at(&root_directory, "data", false)
+            .expect("the PAL should stat a directory entry")
+            .kind,
+        NodeKind::Directory,
+        "the data entry should be reported as a directory",
+    );
+    assert_eq!(
+        pal.read_dir(&child_directory)
+            .expect("the PAL should list its child directory"),
+        vec!["payload".to_owned()],
+        "directory listings should contain ordinary child names",
+    );
+    assert!(
+        pal.monotonic_time()
+            .expect("monotonic time should be available")
+            .as_nanos()
+            > 0,
+        "the PAL should report elapsed monotonic time",
+    );
+    assert!(
+        pal.wall_time()
+            .expect("wall time should be available")
+            .duration_since(UNIX_EPOCH)
+            .is_ok(),
+        "wall time should not precede the Unix epoch",
+    );
+    let mut random_bytes = [0; 16];
+    pal.random(&mut random_bytes)
+        .expect("the PAL should fill a random byte buffer");
+
+    drop(data_file);
+    drop(child_directory);
+    pal.unlink_at(&root_directory, "data", true)
+        .expect_err("a non-empty child directory should not be removed");
+    let empty_directory = pal
+        .open_dir_at(&root_directory, "data")
+        .expect("the remaining child directory should still be available");
+    let empty_file = pal
+        .open_at(&empty_directory, "payload", OpenOptions::read_only())
+        .expect("the PAL should reopen the existing file read-only");
+    drop(empty_file);
+    pal.unlink_at(&empty_directory, "payload", false)
+        .expect("the PAL should remove an existing file");
+    drop(empty_directory);
+    assert_eq!(
+        pal.unlink_at(&root_directory, "data", false)
+            .expect_err("a directory should not be unlinked as a file")
+            .kind(),
+        ErrorKind::IsADirectory,
+        "unlinking a directory as a file should preserve the operating-system error",
+    );
+    pal.unlink_at(&root_directory, "data", true)
+        .expect("the PAL should remove an empty directory");
+}
+
+#[test]
+fn unix_pal_reports_an_invalid_root_without_entering_a_chroot() {
+    let test_root = TestRoot::create();
+    let missing_root = test_root.path().join("not-created");
+
+    assert_eq!(
+        UnixPal::new(missing_root)
+            .err()
+            .expect("an absent root should fail to open")
+            .kind(),
+        ErrorKind::NotFound,
+        "opening an absent PAL root should return the host error",
+    );
+}
