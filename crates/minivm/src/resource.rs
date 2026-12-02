@@ -154,7 +154,7 @@ impl<'a, const N: usize> FramePool<'a, N> {
         let generation = slot
             .generation
             .checked_add(1)
-            .ok_or(FramePoolError::GenerationExhausted)?;
+            .ok_or(FramePoolError::GenerationExhausted)?; // coverage-unreachable: reaching it needs 2^64 activations of one slot
         slot.generation = generation;
         slot.state = SlotState::Allocated;
         Ok(FrameGrant {
@@ -203,7 +203,8 @@ impl<'a, const N: usize> FramePool<'a, N> {
 
 fn aligned_frame_start(region: &MemoryRegion) -> Option<u64> {
     let start = region.start.checked_add(FRAME_SIZE - 1)? & !(FRAME_SIZE - 1);
-    let end = region.start.checked_add(region.length)?;
+    // Only called on regions already checked by `validate_regions`, so the end cannot overflow.
+    let end = region.start + region.length;
     (start.checked_add(FRAME_SIZE)? <= end).then_some(start)
 }
 

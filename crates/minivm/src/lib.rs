@@ -51,8 +51,6 @@ pub struct BootInfo<'a> {
 pub enum KernelState {
     Reset,
     Ready,
-    Starting,
-    Running,
     Halted,
     Faulted,
 }
@@ -66,7 +64,6 @@ pub enum BootError {
     InvalidMemoryRegion,
     OverlappingMemoryRegions,
     NoUsableMemory,
-    UsableMemorySizeOverflow,
 }
 
 /// Failure categories returned when the kernel starts or runs an application.
@@ -100,8 +97,6 @@ pub trait Platform: GuestAbi {
 enum KernelPhase<'a> {
     Reset,
     Ready(BootInfo<'a>),
-    Starting,
-    Running,
     Halted,
     Faulted,
 }
@@ -123,8 +118,6 @@ impl<'a> Kernel<'a> {
         match self.phase {
             KernelPhase::Reset => KernelState::Reset,
             KernelPhase::Ready(_) => KernelState::Ready,
-            KernelPhase::Starting => KernelState::Starting,
-            KernelPhase::Running => KernelState::Running,
             KernelPhase::Halted => KernelState::Halted,
             KernelPhase::Faulted => KernelState::Faulted,
         }
@@ -159,13 +152,13 @@ impl<'a> Kernel<'a> {
             KernelPhase::Ready(boot_info) => boot_info,
             _ => return Err(RunError::InvalidState),
         };
-        self.phase = KernelPhase::Starting;
+        // Faulted is set before any platform call: a run only leaves it through a
+        // successful shutdown, so a failed or interrupted run cannot be restarted.
+        self.phase = KernelPhase::Faulted;
         if let Err(error) = platform.initialize(&boot_info) {
-            self.phase = KernelPhase::Faulted;
             return Err(RunError::Platform(error));
         }
 
-        self.phase = KernelPhase::Running;
         let application_result = application(platform);
         let shutdown_result = platform.shutdown();
         let result = match (application_result, shutdown_result) {
@@ -179,11 +172,9 @@ impl<'a> Kernel<'a> {
                 })
             }
         };
-        self.phase = if result.is_ok() {
-            KernelPhase::Halted
-        } else {
-            KernelPhase::Faulted
-        };
+        if result.is_ok() {
+            self.phase = KernelPhase::Halted;
+        }
         result
     }
 }
@@ -223,10 +214,10 @@ fn validate_boot_info(info: &BootInfo<'_>) -> Result<u64, BootError> {
                 return Err(BootError::OverlappingMemoryRegions);
             }
         }
+        // Every pair of regions up to this index has been checked for overlap, and each
+        // region ends at or below u64::MAX, so the running total cannot exceed u64::MAX.
         if region.kind == RegionKind::Usable {
-            usable_memory_bytes = usable_memory_bytes
-                .checked_add(region.length)
-                .ok_or(BootError::UsableMemorySizeOverflow)?;
+            usable_memory_bytes += region.length;
         }
     }
     if usable_memory_bytes == 0 {

@@ -358,3 +358,44 @@ fn released_capacity_does_not_hide_physical_exhaustion() {
         "an available tracking slot cannot provide another physical frame"
     );
 }
+
+#[test]
+fn grant_from_a_larger_pool_is_stale_in_a_smaller_pool_with_the_same_domain() {
+    let mut large = FramePool::<2>::new(ResourceDomainId::new(5), &MULTIPLE_USABLE_FRAMES)
+        .expect("two usable frames should create the larger pool");
+    let _first = large
+        .allocate()
+        .expect("the first frame should be allocated from the larger pool");
+    let second_slot = large
+        .allocate()
+        .expect("the second frame should occupy slot one of the larger pool");
+
+    let mut small = FramePool::<1>::new(ResourceDomainId::new(5), &MULTIPLE_USABLE_FRAMES)
+        .expect("the smaller pool should be created with the same domain ID");
+    assert_eq!(
+        small.release(&second_slot),
+        Err(FramePoolError::StaleGrant),
+        "a grant whose slot does not exist in this pool must fail closed"
+    );
+}
+
+#[test]
+fn allocation_stops_before_a_frame_whose_end_overflows() {
+    let top_region = [MemoryRegion {
+        start: 0xFFFF_FFFF_FFFF_0000,
+        length: 0xFFFF,
+        kind: RegionKind::Usable,
+    }];
+    let mut pool = FramePool::<16>::new(ResourceDomainId::new(6), &top_region)
+        .expect("a region ending at u64::MAX should contain aligned frames");
+
+    for _ in 0..15 {
+        pool.allocate()
+            .expect("frames below the top frame should fit");
+    }
+    assert_eq!(
+        pool.allocate(),
+        Err(FramePoolError::Exhausted),
+        "the frame whose end would exceed u64::MAX must not be granted"
+    );
+}
