@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     fs,
     process::{Command, Output},
     time::SystemTime,
@@ -20,13 +21,19 @@ fn fixture() -> std::path::PathBuf {
     root
 }
 
-fn run(root: &std::path::Path, action: &str, path: &str) -> Output {
+fn run_arguments(arguments: impl IntoIterator<Item = OsString>) -> Output {
     Command::new(env!("CARGO_BIN_EXE_carcel"))
-        .arg(root)
-        .arg(action)
-        .arg(path)
+        .args(arguments)
         .output()
         .expect("the PoC binary should start")
+}
+
+fn run(root: &std::path::Path, action: &str, path: &str) -> Output {
+    run_arguments([
+        root.as_os_str().to_os_string(),
+        OsString::from(action),
+        OsString::from(path),
+    ])
 }
 
 #[test]
@@ -87,5 +94,180 @@ fn writes_through_read_only_binds_are_denied() {
     assert_eq!(
         contents, b"hello from the sandbox\n",
         "a denied write should leave host contents unchanged"
+    );
+}
+
+#[test]
+fn malformed_cli_arguments_return_usage_errors() {
+    let root = fixture();
+    let root_arg = root.as_os_str().to_os_string();
+    let valid_path = OsString::from("/data/message");
+    let cases = [
+        Vec::new(),
+        vec![root_arg.clone()],
+        vec![root_arg.clone(), OsString::from("--read")],
+        vec![
+            root_arg.clone(),
+            OsString::from("--execute"),
+            valid_path.clone(),
+        ],
+        vec![
+            root_arg.clone(),
+            OsString::from("--read"),
+            valid_path.clone(),
+            OsString::from("0644"),
+            OsString::from("extra"),
+        ],
+    ];
+
+    for arguments in cases {
+        let output = run_arguments(arguments);
+        assert!(!output.status.success(), "malformed arguments should fail");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("usage: carcel"),
+            "malformed arguments should print the public CLI usage message"
+        );
+    }
+    fs::remove_dir_all(&root).expect("test fixture should be removed");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_action_and_guest_path_return_usage_errors() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let root = fixture();
+    let action_output = run_arguments([
+        root.as_os_str().to_os_string(),
+        OsString::from_vec(vec![0xff]),
+        OsString::from("/data/message"),
+    ]);
+    let path_output = run_arguments([
+        root.as_os_str().to_os_string(),
+        OsString::from("--read"),
+        OsString::from_vec(vec![0xff]),
+    ]);
+    fs::remove_dir_all(&root).expect("test fixture should be removed");
+
+    for output in [action_output, path_output] {
+        assert!(
+            !output.status.success(),
+            "non-Unicode CLI fields should fail"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("usage: carcel"),
+            "non-Unicode action and path values should print usage"
+        );
+    }
+}
+
+#[test]
+fn missing_roots_and_invalid_data_layouts_return_errors() {
+    let root = fixture();
+    let missing_root_output = run_arguments([
+        root.join("missing-root").into_os_string(),
+        OsString::from("--read"),
+        OsString::from("/data/message"),
+    ]);
+    let file_root = root.join("file-root");
+    fs::write(&file_root, b"not a directory").expect("file root fixture should be created");
+    let file_root_output = run_arguments([
+        file_root.into_os_string(),
+        OsString::from("--read"),
+        OsString::from("/data/message"),
+    ]);
+    let empty_root = root.join("empty-root");
+    fs::create_dir(&empty_root).expect("empty root fixture should be created");
+    let missing_data_output = run_arguments([
+        empty_root.into_os_string(),
+        OsString::from("--read"),
+        OsString::from("/data/message"),
+    ]);
+    let data_file_root = root.join("data-file-root");
+    fs::create_dir(&data_file_root).expect("data-file root fixture should be created");
+    fs::write(data_file_root.join("data"), b"not a directory")
+        .expect("non-directory data fixture should be created");
+    let data_file_output = run_arguments([
+        data_file_root.into_os_string(),
+        OsString::from("--read"),
+        OsString::from("/data/message"),
+    ]);
+    fs::remove_dir_all(&root).expect("test fixture should be removed");
+
+    for output in [
+        missing_root_output,
+        file_root_output,
+        missing_data_output,
+        data_file_output,
+    ] {
+        assert!(
+            !output.status.success(),
+            "invalid root or data layouts should fail before file access"
+        );
+        assert!(
+            !output.stderr.is_empty(),
+            "invalid root and data errors should be reported on stderr"
+        );
+    }
+}
+
+#[test]
+fn missing_guest_files_and_invalid_modes_return_errors() {
+    let root = fixture();
+    let missing_output = run(&root, "--read", "/data/missing");
+    let invalid_mode_output = run_arguments([
+        root.as_os_str().to_os_string(),
+        OsString::from("--read"),
+        OsString::from("/data/message"),
+        OsString::from("not-a-mode"),
+    ]);
+    fs::remove_dir_all(&root).expect("test fixture should be removed");
+
+    assert!(
+        !missing_output.status.success(),
+        "a guest path absent from the host data directory should fail"
+    );
+    assert!(
+        !invalid_mode_output.status.success(),
+        "malformed permission modes should fail"
+    );
+    assert!(
+        !invalid_mode_output.stderr.is_empty(),
+        "invalid mode failures should be reported on stderr"
+    );
+}
+
+#[test]
+fn nested_guest_paths_collect_directory_metadata() {
+    let root = fixture();
+    fs::create_dir(root.join("data/nested")).expect("nested fixture directory should be created");
+    fs::write(root.join("data/nested/message"), b"nested data\n")
+        .expect("nested fixture file should be created");
+    let output = run(&root, "--read", "/data/nested/message");
+    fs::remove_dir_all(&root).expect("test fixture should be removed");
+
+    assert!(
+        output.status.success(),
+        "a nested guest file should be readable"
+    );
+    assert_eq!(
+        output.stdout, b"nested data\n",
+        "nested reads should return the fixture contents"
+    );
+}
+
+#[test]
+fn selecting_the_data_directory_reaches_the_pal_read_error() {
+    let root = fixture();
+    let output = run(&root, "--read", "/data");
+    fs::remove_dir_all(&root).expect("test fixture should be removed");
+
+    assert!(
+        !output.status.success(),
+        "a directory cannot be consumed as a regular file by the CLI"
+    );
+    assert!(
+        !output.stderr.is_empty(),
+        "the PAL directory-read error should be reported"
     );
 }
