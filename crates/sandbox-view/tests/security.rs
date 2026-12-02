@@ -6,11 +6,22 @@ use sandbox_types::{
     Credentials, Metadata, NodeKind, ObjectId, OpenOptions, VirtualGid, VirtualMode, VirtualPath,
     VirtualUid,
 };
-use sandbox_view::Sandbox;
+use sandbox_view::{Sandbox, ViewConfig};
 use std::{fs, io, time::SystemTime};
 
 fn path(value: &str) -> VirtualPath {
     VirtualPath::parse(value).expect("fixture path should be valid")
+}
+
+fn metadata(mode: u16) -> Metadata {
+    Metadata {
+        object_id: ObjectId(0),
+        uid: VirtualUid(1000),
+        gid: VirtualGid(1000),
+        mode: VirtualMode::from_bits(mode),
+        acl: None,
+        kind: NodeKind::File,
+    }
 }
 
 fn sandbox<P: Pal>(pal: P) -> Sandbox<P> {
@@ -44,6 +55,21 @@ fn fake_pal() -> FakePal {
     pal.insert_file("file", b"original")
         .expect("fixture file should be created");
     pal
+}
+
+fn limited_sandbox(limits: Limits) -> (FakePal, Sandbox<FakePal>) {
+    let pal = fake_pal();
+    let mut view = Sandbox::new(
+        pal.clone(),
+        Credentials {
+            uid: VirtualUid(1000),
+            gid: VirtualGid(1000),
+        },
+        limits,
+    )
+    .expect("sandbox should open the fake PAL root");
+    view.set_metadata(path("/file"), metadata(0o600));
+    (pal, view)
 }
 
 fn with_unix_pals(scenario: &str, acceptance: impl FnOnce(UnixPal, UnixPal)) {
@@ -356,5 +382,428 @@ fn a_handle_outliving_its_owner_remains_foreign() {
         pal.call_count(),
         calls_before,
         "orphaned handles must not reach the PAL through a replacement sandbox"
+    );
+}
+
+#[test]
+fn handle_access_modes_are_enforced_before_pal_calls() {
+    let (pal, view) = limited_sandbox(Limits::default());
+    let write_only = view
+        .open(
+            &path("/file"),
+            OpenOptions {
+                write: true,
+                ..OpenOptions::EMPTY
+            },
+        )
+        .expect("write-only file should open");
+    let calls_before_read = pal.call_count();
+    assert_eq!(
+        view.read(&write_only, &mut [0; 1])
+            .expect_err("write-only handles should not be readable")
+            .kind(),
+        io::ErrorKind::PermissionDenied,
+        "reads from write-only handles should be denied"
+    );
+    assert_eq!(
+        pal.call_count(),
+        calls_before_read,
+        "denied reads from write-only handles should not reach the PAL"
+    );
+
+    let read_only = view
+        .open(&path("/file"), OpenOptions::read_only())
+        .expect("read-only file should open");
+    let calls_before_write = pal.call_count();
+    assert_eq!(
+        view.write(&read_only, b"x")
+            .expect_err("read-only handles should not be writable")
+            .kind(),
+        io::ErrorKind::PermissionDenied,
+        "writes to read-only handles should be denied"
+    );
+    assert_eq!(
+        pal.call_count(),
+        calls_before_write,
+        "denied writes to read-only handles should not reach the PAL"
+    );
+}
+
+#[test]
+fn operation_quota_rejects_reads_before_pal_calls() {
+    let quota_limits = Limits {
+        max_operations: 1,
+        ..Limits::default()
+    };
+    let (pal, view) = limited_sandbox(quota_limits);
+    let file = view
+        .open(&path("/file"), OpenOptions::read_only())
+        .expect("the first operation should open the file");
+    let calls_before = pal.call_count();
+    assert_eq!(
+        view.read(&file, &mut [0; 1])
+            .expect_err("the read should exceed the operation quota")
+            .kind(),
+        io::ErrorKind::Other,
+        "operation quota exhaustion should be reported"
+    );
+    assert_eq!(
+        pal.call_count(),
+        calls_before,
+        "operation quota failures should not reach the PAL"
+    );
+}
+
+#[test]
+fn open_operation_quota_rejects_before_pal_calls() {
+    let quota_limits = Limits {
+        max_operations: 0,
+        ..Limits::default()
+    };
+    let (pal, view) = limited_sandbox(quota_limits);
+    let calls_before = pal.call_count();
+
+    assert_eq!(
+        view.open(&path("/file"), OpenOptions::read_only())
+            .expect_err("opening should fail when no operations are allowed")
+            .kind(),
+        io::ErrorKind::Other,
+        "zero operation quota should reject open"
+    );
+    assert_eq!(
+        pal.call_count(),
+        calls_before,
+        "operation quota failures should not reach the PAL"
+    );
+}
+
+#[test]
+fn write_operation_quota_rejects_before_pal_calls() {
+    let quota_limits = Limits {
+        max_operations: 1,
+        ..Limits::default()
+    };
+    let (pal, view) = limited_sandbox(quota_limits);
+    let file = view
+        .open(
+            &path("/file"),
+            OpenOptions {
+                write: true,
+                ..OpenOptions::EMPTY
+            },
+        )
+        .expect("the first operation should open the file");
+    let calls_before = pal.call_count();
+
+    assert_eq!(
+        view.write(&file, b"x")
+            .expect_err("the write should exceed the operation quota")
+            .kind(),
+        io::ErrorKind::Other,
+        "operation quota exhaustion should reject writes"
+    );
+    assert_eq!(
+        pal.call_count(),
+        calls_before,
+        "write operation quota failures should not reach the PAL"
+    );
+}
+
+#[test]
+fn open_handle_quota_rejects_additional_opens_before_pal_calls() {
+    let quota_limits = Limits {
+        max_open_handles: 1,
+        ..Limits::default()
+    };
+    let (pal, view) = limited_sandbox(quota_limits);
+    let _first = view
+        .open(&path("/file"), OpenOptions::read_only())
+        .expect("the first handle should fit the quota");
+    let calls_before = pal.call_count();
+    assert_eq!(
+        view.open(&path("/file"), OpenOptions::read_only())
+            .expect_err("a second live handle should exceed the quota")
+            .kind(),
+        io::ErrorKind::Other,
+        "open handle quota exhaustion should be reported"
+    );
+    assert_eq!(
+        pal.call_count(),
+        calls_before,
+        "handle quota failures should not reach the PAL"
+    );
+}
+
+#[test]
+fn oversized_files_are_rejected_after_pal_stat() {
+    let quota_limits = Limits {
+        max_file_size: 1,
+        ..Limits::default()
+    };
+    let (pal, view) = limited_sandbox(quota_limits);
+    let calls_before = pal.call_count();
+    assert_eq!(
+        view.open(&path("/file"), OpenOptions::read_only())
+            .expect_err("files over the configured size limit should be rejected")
+            .kind(),
+        io::ErrorKind::Other,
+        "oversized files should report a quota error"
+    );
+    assert!(
+        pal.call_count() > calls_before,
+        "file size can only be checked after opening and statting through the PAL"
+    );
+}
+
+#[test]
+fn byte_write_quota_rejects_writes_before_pal_calls() {
+    let quota_limits = Limits {
+        max_bytes_written: 0,
+        ..Limits::default()
+    };
+    let (pal, view) = limited_sandbox(quota_limits);
+    let file = view
+        .open(
+            &path("/file"),
+            OpenOptions {
+                write: true,
+                ..OpenOptions::EMPTY
+            },
+        )
+        .expect("writable file should open before write quota is charged");
+    let calls_before = pal.call_count();
+    assert_eq!(
+        view.write(&file, b"x")
+            .expect_err("writes over the byte quota should be rejected")
+            .kind(),
+        io::ErrorKind::Other,
+        "write quota exhaustion should be reported"
+    );
+    assert_eq!(
+        pal.call_count(),
+        calls_before,
+        "byte quota failures should not reach the PAL"
+    );
+}
+
+#[test]
+fn file_size_quota_rejects_growth_before_pal_calls() {
+    let quota_limits = Limits {
+        max_file_size: 8,
+        ..Limits::default()
+    };
+    let (pal, view) = limited_sandbox(quota_limits);
+    let file = view
+        .open(
+            &path("/file"),
+            OpenOptions {
+                write: true,
+                ..OpenOptions::EMPTY
+            },
+        )
+        .expect("a file at the size limit should still open");
+    let calls_before = pal.call_count();
+    assert_eq!(
+        view.write(&file, b"x")
+            .expect_err("a write growing the file past its limit should fail")
+            .kind(),
+        io::ErrorKind::Other,
+        "file growth over the size quota should be reported"
+    );
+    assert_eq!(
+        pal.call_count(),
+        calls_before,
+        "file size quota failures should not reach the PAL"
+    );
+}
+
+#[test]
+fn authorized_missing_files_propagate_pal_open_errors() {
+    let pal = fake_pal();
+    let mut view = sandbox(pal);
+    view.set_metadata(path("/missing"), metadata(0o600));
+    assert_eq!(
+        view.open(&path("/missing"), OpenOptions::read_only())
+            .expect_err("authorized paths absent from the PAL should fail to open")
+            .kind(),
+        io::ErrorKind::NotFound,
+        "PAL open errors should be propagated"
+    );
+}
+
+#[test]
+fn missing_or_non_searchable_parent_metadata_blocks_open_before_pal_calls() {
+    let pal = fake_pal();
+    let root = pal.root_dir().expect("fake PAL root should open");
+    pal.mkdir_at(&root, "directory")
+        .expect("fixture directory should be created");
+    pal.insert_file("directory/file", b"contents")
+        .expect("fixture file should be created");
+
+    for parent_metadata in [None, Some(metadata(0o600))] {
+        let mut view = Sandbox::new(
+            pal.clone(),
+            Credentials {
+                uid: VirtualUid(1000),
+                gid: VirtualGid(1000),
+            },
+            Limits::default(),
+        )
+        .expect("sandbox should open the fake PAL root");
+        if let Some(parent_entry) = parent_metadata {
+            view.set_metadata(path("/directory"), parent_entry);
+        }
+        view.set_metadata(path("/directory/file"), metadata(0o600));
+        let calls_before = pal.call_count();
+
+        assert_eq!(
+            view.open(&path("/directory/file"), OpenOptions::read_only())
+                .expect_err("parent search access should be required")
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+            "missing or non-searchable parents should be denied"
+        );
+        assert_eq!(
+            pal.call_count(),
+            calls_before,
+            "parent search denials should not reach the PAL"
+        );
+    }
+}
+
+#[test]
+fn write_permission_denials_do_not_reach_pal_calls() {
+    let (pal, mut view) = limited_sandbox(Limits::default());
+    view.set_metadata(path("/file"), metadata(0o400));
+    let calls_before = pal.call_count();
+
+    assert_eq!(
+        view.open(
+            &path("/file"),
+            OpenOptions {
+                write: true,
+                ..OpenOptions::EMPTY
+            }
+        )
+        .expect_err("metadata without write permission should block opening for write")
+        .kind(),
+        io::ErrorKind::PermissionDenied,
+        "write permission should be checked against virtual metadata"
+    );
+    assert_eq!(
+        pal.call_count(),
+        calls_before,
+        "permission-denied writes should not reach the PAL"
+    );
+}
+
+#[test]
+fn opened_object_metadata_is_queryable_by_pal_identity() {
+    let pal = fake_pal();
+    let mut view = sandbox(pal.clone());
+    let root = pal.root_dir().expect("fake PAL root should open");
+    let stat = pal
+        .stat_at(&root, "file", false)
+        .expect("fixture file should be stat-able");
+    let mut expected_metadata = metadata(0o600);
+    expected_metadata.object_id = stat.object_id;
+
+    assert_eq!(
+        view.metadata_for_object(stat.object_id),
+        None,
+        "object metadata should be absent before an authorized open"
+    );
+    view.set_metadata(path("/file"), metadata(0o600));
+    let file = view
+        .open(&path("/file"), OpenOptions::read_only())
+        .expect("authorized file should open and register its metadata");
+    assert!(
+        format!("{file:?}").contains("SandboxFile"),
+        "public file handles should have a useful non-exhaustive debug label"
+    );
+    assert_eq!(
+        view.metadata_for_object(stat.object_id),
+        Some(expected_metadata),
+        "open should associate virtual metadata with the PAL object identity"
+    );
+}
+
+#[test]
+fn root_paths_are_denied_before_pal_calls() {
+    let (pal, mut view) = limited_sandbox(Limits::default());
+    view.set_metadata(VirtualPath::root(), metadata(0o700));
+    let calls_before = pal.call_count();
+
+    assert_eq!(
+        view.open(&VirtualPath::root(), OpenOptions::read_only())
+            .expect_err("the virtual root is not an openable file path")
+            .kind(),
+        io::ErrorKind::PermissionDenied,
+        "opening the root path should be denied"
+    );
+    assert_eq!(
+        pal.call_count(),
+        calls_before,
+        "root path denials should not reach the PAL"
+    );
+}
+
+#[test]
+fn opening_a_mount_root_returns_not_found_without_pal_calls() {
+    let pal = fake_pal();
+    let mut config = ViewConfig::default();
+    config.bind(path("/"), path("/mapped"));
+    let mut view = Sandbox::with_config(
+        pal.clone(),
+        Credentials {
+            uid: VirtualUid(1000),
+            gid: VirtualGid(1000),
+        },
+        Limits::default(),
+        config,
+    )
+    .expect("binding the fake PAL root should succeed");
+    view.set_metadata(path("/mapped"), metadata(0o600));
+    let calls_before = pal.call_count();
+
+    assert_eq!(
+        view.open(&path("/mapped"), OpenOptions::read_only())
+            .expect_err("a mount root has no file component to open")
+            .kind(),
+        io::ErrorKind::NotFound,
+        "opening a mount root should return NotFound"
+    );
+    assert_eq!(
+        pal.call_count(),
+        calls_before,
+        "mount root resolution should fail before opening through the PAL"
+    );
+}
+
+#[test]
+fn missing_intermediate_mounted_directories_propagate_pal_errors() {
+    let pal = fake_pal();
+    let mut config = ViewConfig::default();
+    config.bind(path("/"), path("/mapped"));
+    let mut view = Sandbox::with_config(
+        pal.clone(),
+        Credentials {
+            uid: VirtualUid(1000),
+            gid: VirtualGid(1000),
+        },
+        Limits::default(),
+        config,
+    )
+    .expect("binding the fake PAL root should succeed");
+    view.set_metadata(path("/mapped"), metadata(0o711));
+    view.set_metadata(path("/mapped/missing"), metadata(0o711));
+    view.set_metadata(path("/mapped/missing/file"), metadata(0o600));
+
+    assert_eq!(
+        view.open(&path("/mapped/missing/file"), OpenOptions::read_only())
+            .expect_err("missing intermediate directories should stop resolution")
+            .kind(),
+        io::ErrorKind::NotFound,
+        "PAL directory traversal errors should propagate"
     );
 }
