@@ -179,3 +179,207 @@ fn unix_pal_reports_an_invalid_root_without_entering_a_chroot() {
         "opening an absent PAL root should return the host error",
     );
 }
+
+#[test]
+fn unix_pal_exercises_open_seek_rename_and_operation_errors() {
+    let test_root = TestRoot::create();
+    let pal = UnixPal::new(test_root.path()).expect("the temporary root should open");
+    let root = pal.root_dir().expect("the root handle should open");
+
+    assert_eq!(
+        pal.open_at(&root, "../escape", OpenOptions::EMPTY)
+            .err()
+            .expect("unsafe open should fail")
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        pal.open_dir_at(&root, "missing")
+            .err()
+            .expect("opening a missing directory should fail")
+            .kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        pal.open_dir_at(&root, "bad/name")
+            .err()
+            .expect("an unsafe directory component should fail")
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        pal.open_at(&root, "missing", OpenOptions::read_only())
+            .err()
+            .expect("opening a missing file should fail")
+            .kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        pal.stat_at(&root, "bad/name", false).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        pal.mkdir_at(&root, "bad\\name").unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        pal.unlink_at(&root, "..", false).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        pal.rename_at(&root, "../old", &root, "new")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        pal.rename_at(&root, "old", &root, "../new")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(pal.rename_at(&root, "missing", &root, "new").is_err());
+
+    pal.mkdir_at(&root, "directory")
+        .expect("a child directory should be created");
+    assert!(pal.mkdir_at(&root, "directory").is_err());
+    let directory = pal
+        .open_dir_at(&root, "directory")
+        .expect("the child directory should open");
+    let file = pal
+        .open_at(
+            &directory,
+            "original",
+            OpenOptions {
+                read: false,
+                write: true,
+                create: true,
+                truncate: false,
+            },
+        )
+        .expect("write-only create should open");
+    assert_eq!(pal.write(&file, b"contents").unwrap(), 8);
+    assert!(pal.read(&file, &mut [0; 1]).is_err());
+    drop(file);
+
+    let file = pal
+        .open_at(
+            &directory,
+            "original",
+            OpenOptions {
+                read: false,
+                write: true,
+                create: false,
+                truncate: true,
+            },
+        )
+        .expect("write-only truncate should open the existing file");
+    assert_eq!(pal.stat(&file).unwrap().size, 0);
+    assert_eq!(pal.seek(&file, PalSeekFrom::Start(0)).unwrap(), 0);
+    pal.write(&file, b"abcdef").unwrap();
+    assert_eq!(pal.seek(&file, PalSeekFrom::Current(-2)).unwrap(), 4);
+    assert_eq!(pal.seek(&file, PalSeekFrom::End(-1)).unwrap(), 5);
+    assert_eq!(pal.seek(&file, PalSeekFrom::Current(1)).unwrap(), 6);
+    drop(file);
+
+    let readable = pal
+        .open_at(&directory, "original", OpenOptions::read_only())
+        .expect("the file should reopen read-only");
+    assert!(pal.write(&readable, b"x").is_err());
+    let mut bytes = [0; 8];
+    assert_eq!(pal.read(&readable, &mut bytes).unwrap(), 6);
+    assert_eq!(&bytes[..6], b"abcdef");
+    assert_eq!(pal.read(&readable, &mut bytes).unwrap(), 0);
+    drop(readable);
+
+    assert!(pal.stat_at(&root, "missing", true).is_err());
+    pal.rename_at(&directory, "original", &directory, "renamed")
+        .expect("rename should move the file entry");
+    assert_eq!(
+        pal.stat_at(&directory, "renamed", false).unwrap().kind,
+        NodeKind::File
+    );
+    assert!(pal.unlink_at(&directory, "missing", false).is_err());
+    pal.unlink_at(&directory, "renamed", false)
+        .expect("unlink should remove the renamed file");
+    drop(directory);
+    pal.unlink_at(&root, "directory", true)
+        .expect("unlink with the directory flag should remove an empty directory");
+
+    let mut empty = [];
+    pal.random(&mut empty)
+        .expect("an empty random request should succeed");
+}
+
+#[test]
+fn unix_pal_classifies_symlinks_sockets_and_reports_follow_behavior() {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    let test_root = TestRoot::create();
+    let pal = UnixPal::new(test_root.path()).expect("the temporary root should open");
+    let root = pal.root_dir().expect("the root handle should open");
+    let target = pal
+        .open_at(
+            &root,
+            "target",
+            OpenOptions {
+                read: true,
+                write: true,
+                create: true,
+                truncate: false,
+            },
+        )
+        .expect("the target file should be created");
+    drop(target);
+    symlink("target", test_root.path().join("link")).expect("the test symlink should be created");
+    fs::create_dir(test_root.path().join("subdir")).expect("the directory should be created");
+    let _socket = UnixListener::bind(test_root.path().join("socket"))
+        .expect("the test Unix socket should bind");
+
+    assert_eq!(
+        pal.stat_at(&root, "link", false).unwrap().kind,
+        NodeKind::Symlink
+    );
+    assert_eq!(
+        pal.stat_at(&root, "link", true).unwrap().kind,
+        NodeKind::File
+    );
+    assert_eq!(
+        pal.stat_at(&root, "socket", false).unwrap().kind,
+        NodeKind::Other
+    );
+    assert_eq!(
+        pal.stat_at(&root, "subdir", false).unwrap().kind,
+        NodeKind::Directory
+    );
+    assert!(
+        pal.open_at(&root, "link", OpenOptions::read_only())
+            .is_err()
+    );
+    assert!(pal.open_dir_at(&root, "link").is_err());
+
+    let file_path = test_root.path().join("not-a-directory");
+    fs::write(&file_path, b"x").expect("a regular file should be created");
+    let file_root =
+        UnixPal::new(file_path).expect("opening a regular file as a root handle succeeds");
+    assert!(file_root.root_dir().is_err());
+}
+
+#[test]
+fn unix_pal_rejects_directory_entries_that_are_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let test_root = TestRoot::create();
+    let pal = UnixPal::new(test_root.path()).expect("the temporary root should open");
+    let root = pal.root_dir().expect("the root handle should open");
+    let invalid_name = OsStr::from_bytes(b"invalid-\xff-name");
+    fs::write(test_root.path().join(invalid_name), b"x")
+        .expect("the Unix filesystem should accept a non-UTF-8 test name");
+
+    assert_eq!(
+        pal.read_dir(&root).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+}
