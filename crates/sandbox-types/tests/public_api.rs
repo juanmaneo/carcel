@@ -189,3 +189,36 @@ fn virtual_path_display_propagates_a_formatter_error() {
 
     assert!(write!(&mut writer, "{path}").is_err());
 }
+
+#[test]
+fn lock_unpoisoned_returns_the_guard_after_a_holder_panicked() {
+    let shared = std::sync::Mutex::new(7_u32);
+    let poisoning = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = shared.lock();
+        panic!("poison the mutex while holding it");
+    }));
+    assert!(
+        poisoning.is_err(),
+        "the holder must panic so the mutex is poisoned"
+    );
+    assert!(
+        shared.is_poisoned(),
+        "the mutex should be poisoned before recovery"
+    );
+    assert_eq!(
+        *sandbox_types::lock_unpoisoned(&shared),
+        7,
+        "the guard should expose the value after poisoning"
+    );
+}
+
+#[test]
+fn lock_unpoisoned_locks_a_healthy_mutex() {
+    let shared = std::sync::Mutex::new(String::from("ready"));
+    sandbox_types::lock_unpoisoned(&shared).push_str("-locked");
+    assert_eq!(
+        *sandbox_types::lock_unpoisoned(&shared),
+        "ready-locked",
+        "a healthy mutex should be lockable and mutable"
+    );
+}

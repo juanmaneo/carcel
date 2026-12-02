@@ -1,4 +1,17 @@
-use std::{fmt, io};
+use std::{
+    fmt, io,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
+
+/// Locks `mutex`, recovering the guard when an earlier holder panicked.
+///
+/// Poisoning only records that a panic happened while the lock was held. Every value guarded
+/// in this workspace is plain data that stays structurally valid after such a panic, so the
+/// guard is returned instead of turning one panic into a cascade of panics. The function item
+/// form keeps coverage free of an unexecuted closure region.
+pub fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ObjectId(pub u128);
