@@ -2595,3 +2595,188 @@ fn directory_handles_without_nested_mounts_remain_usable() {
         "an unblocked operation should reach its owning translator once"
     );
 }
+
+#[test]
+fn capacity_two_mount_table_exercises_public_routes_and_handle_operations() {
+    let alpha = TestTranslator {
+        id: TranslatorId(106),
+        read_error: None,
+    };
+    let omega = TestTranslator {
+        id: TranslatorId(107),
+        read_error: None,
+    };
+    let third = TestTranslator {
+        id: TranslatorId(108),
+        read_error: None,
+    };
+    let mut table = MountTable::<2>::new();
+    assert!(table.is_empty());
+    table
+        .mount("/alpha", &alpha)
+        .expect("the first independent mount should succeed");
+    table
+        .mount("/omega", &omega)
+        .expect("the second independent mount should succeed");
+    assert_eq!(table.len(), 2);
+    assert!(!table.is_empty());
+    assert_eq!(
+        table.mount("/alpha", &alpha),
+        Err(NamespaceError::AlreadyMounted)
+    );
+    assert_eq!(
+        table.mount("/third", &third),
+        Err(NamespaceError::MountTableFull)
+    );
+
+    let empty = MountTable::<2>::new();
+    assert_eq!(
+        empty.lookup("/unmounted"),
+        Err(NamespaceError::NoTranslator),
+        "a canonical path with no owning mount should be rejected"
+    );
+
+    let alpha_directory = table
+        .lookup("/alpha")
+        .expect("the first translator should resolve its root");
+    let alpha_file = table
+        .lookup("/alpha/file")
+        .expect("the first translator should resolve its file");
+    let alpha_symlink = table
+        .lookup("/alpha/symlink")
+        .expect("the first translator should resolve its symlink");
+    let omega_directory = table
+        .lookup("/omega")
+        .expect("the second translator should resolve its root");
+
+    assert_eq!(
+        table.lookup("/alpha/missing"),
+        Err(NamespaceError::Translator(FsError::NotFound))
+    );
+
+    assert_eq!(
+        table.lookup_at(alpha_directory, "child"),
+        Err(NamespaceError::Translator(FsError::Unsupported))
+    );
+    assert_eq!(
+        table.lookup_at(alpha_file, "child"),
+        Err(NamespaceError::Translator(FsError::NotDirectory))
+    );
+    assert_eq!(
+        table.create_at(alpha_directory, "new", CreateKind::File),
+        Err(NamespaceError::Translator(FsError::Unsupported))
+    );
+    assert_eq!(
+        table.create_at(alpha_file, "new", CreateKind::File),
+        Err(NamespaceError::Translator(FsError::NotDirectory))
+    );
+    assert_eq!(
+        table.unlink_at(alpha_directory, "file", UnlinkKind::File),
+        Err(NamespaceError::Translator(FsError::Unsupported))
+    );
+    assert_eq!(
+        table.unlink_at(alpha_file, "file", UnlinkKind::File),
+        Err(NamespaceError::Translator(FsError::NotDirectory))
+    );
+    assert_eq!(
+        table.link_at(alpha_file, alpha_directory, "alias"),
+        Err(NamespaceError::Translator(FsError::Unsupported))
+    );
+    assert_eq!(
+        table.link_at(alpha_file, omega_directory, "alias"),
+        Err(NamespaceError::CrossTranslator)
+    );
+    assert_eq!(
+        table.rename_at(alpha_directory, "old", alpha_directory, "new"),
+        Err(NamespaceError::Translator(FsError::Unsupported))
+    );
+    assert_eq!(
+        table.rename_at(alpha_directory, "old", omega_directory, "new"),
+        Err(NamespaceError::CrossTranslator)
+    );
+    assert_eq!(table.read(alpha_file, 0, &mut [0; 1]), Ok(0));
+    assert_eq!(
+        table.read(alpha_directory, 0, &mut [0; 1]),
+        Err(NamespaceError::Translator(FsError::IsDirectory))
+    );
+    assert_eq!(
+        table.write(alpha_file, 0, b"x"),
+        Err(NamespaceError::Translator(FsError::Unsupported))
+    );
+    assert_eq!(
+        table.read_dir(alpha_directory, 0),
+        Err(NamespaceError::Translator(FsError::Unsupported))
+    );
+    assert_eq!(
+        table.read_dir(alpha_file, 0),
+        Err(NamespaceError::Translator(FsError::NotDirectory))
+    );
+    assert_eq!(
+        table.read_link(alpha_symlink),
+        Err(NamespaceError::Translator(FsError::Unsupported))
+    );
+    assert_eq!(
+        table.read_link(alpha_file),
+        Err(NamespaceError::Translator(FsError::NotSymlink))
+    );
+
+    let foreign = TestTranslator {
+        id: TranslatorId(109),
+        read_error: None,
+    };
+    let mut foreign_owner = MountTable::<2>::new();
+    foreign_owner
+        .mount("/foreign", &foreign)
+        .expect("the foreign owner should mount its translator");
+    let foreign_directory = foreign_owner
+        .lookup("/foreign")
+        .expect("the foreign owner should resolve its directory");
+    assert_eq!(
+        table.link_at(alpha_file, foreign_directory, "alias"),
+        Err(NamespaceError::InvalidHandle),
+        "a valid source cannot be linked into an unmounted destination"
+    );
+    assert_eq!(
+        table.rename_at(alpha_directory, "old", foreign_directory, "new"),
+        Err(NamespaceError::InvalidHandle),
+        "a valid source directory cannot rename into an unmounted destination"
+    );
+
+    let foreign_table = MountTable::<2>::new();
+    assert_eq!(
+        foreign_table.lookup_at(alpha_directory, "child"),
+        Err(NamespaceError::InvalidHandle)
+    );
+    assert_eq!(
+        foreign_table.read_link(alpha_symlink),
+        Err(NamespaceError::InvalidHandle)
+    );
+    assert_eq!(
+        foreign_table.create_at(alpha_directory, "new", CreateKind::File),
+        Err(NamespaceError::InvalidHandle)
+    );
+    assert_eq!(
+        foreign_table.unlink_at(alpha_directory, "file", UnlinkKind::File),
+        Err(NamespaceError::InvalidHandle)
+    );
+    assert_eq!(
+        foreign_table.link_at(alpha_file, alpha_directory, "alias"),
+        Err(NamespaceError::InvalidHandle)
+    );
+    assert_eq!(
+        foreign_table.rename_at(alpha_directory, "old", alpha_directory, "new"),
+        Err(NamespaceError::InvalidHandle)
+    );
+    assert_eq!(
+        foreign_table.read(alpha_file, 0, &mut [0; 1]),
+        Err(NamespaceError::InvalidHandle)
+    );
+    assert_eq!(
+        foreign_table.write(alpha_file, 0, b"x"),
+        Err(NamespaceError::InvalidHandle)
+    );
+    assert_eq!(
+        foreign_table.read_dir(alpha_directory, 0),
+        Err(NamespaceError::InvalidHandle)
+    );
+}
