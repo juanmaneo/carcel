@@ -3,7 +3,7 @@ use sandbox_jail::{Limits, Quota};
 use sandbox_pal::Pal;
 use sandbox_perm::check;
 use sandbox_types::{
-    Access, Credentials, Metadata, NodeKind, ObjectId, OpenOptions, Stat, VirtualPath,
+    Access, Credentials, Metadata, ObjectId, OpenOptions, Stat, VirtualPath, lock_unpoisoned,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -127,7 +127,6 @@ fn config_error(message: &'static str) -> io::Error {
 pub struct SandboxFile<F> {
     inner: F,
     identity: Arc<()>,
-    metadata: Option<Metadata>,
     readable: bool,
     writable: bool,
     size: Mutex<u64>,
@@ -144,6 +143,7 @@ pub struct Sandbox<P: Pal> {
     pal: P,
     // Handles retain this allocation so identity cannot be reused after the owner drops.
     identity: Arc<()>,
+    root: Mount<P::Dir>,
     mounts: HashMap<VirtualPath, Mount<P::Dir>>,
     hidden: HashSet<VirtualPath>,
     read_only: HashSet<VirtualPath>,
@@ -156,19 +156,15 @@ pub struct Sandbox<P: Pal> {
 
 impl<P: Pal> Sandbox<P> {
     pub fn new(pal: P, credentials: Credentials, limits: Limits) -> io::Result<Self> {
-        let root = pal.root_dir()?;
-        let mut mounts = HashMap::new();
-        mounts.insert(
-            VirtualPath::root(),
-            Mount {
-                dir: root,
-                read_only: false,
-            },
-        );
+        let root = Mount {
+            dir: pal.root_dir()?,
+            read_only: false,
+        };
         Ok(Self {
             pal,
             identity: Arc::new(()),
-            mounts,
+            root,
+            mounts: HashMap::new(),
             hidden: HashSet::new(),
             read_only: HashSet::new(),
             metadata: HashMap::new(),
@@ -194,7 +190,7 @@ impl<P: Pal> Sandbox<P> {
                     target,
                     read_only,
                 } => {
-                    let mut dir = sandbox.pal.root_dir()?;
+                    let mut dir = sandbox.root.dir.clone();
                     for component in source.components() {
                         dir = sandbox.pal.open_dir_at(&dir, component)?;
                     }
@@ -221,9 +217,7 @@ impl<P: Pal> Sandbox<P> {
     }
 
     pub fn metadata_for_object(&self, object_id: ObjectId) -> Option<Metadata> {
-        self.object_metadata
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        lock_unpoisoned(&self.object_metadata)
             .get(&object_id)
             .cloned()
     }
@@ -254,10 +248,13 @@ impl<P: Pal> Sandbox<P> {
         self.quota.check_operation(&self.limits)?;
         if options.write {
             self.check_path_write(path)?;
-            self.authorize(path, Access::Write)?;
         }
+        let metadata = self.lookup(path)?.clone();
         if options.read {
             self.authorize(path, Access::Read)?;
+        }
+        if options.write {
+            self.authorize(path, Access::Write)?;
         }
         self.authorize_parent_search(path)?;
         let (parent, name) = self.resolve_parent(path)?;
@@ -265,18 +262,14 @@ impl<P: Pal> Sandbox<P> {
         let file = self.pal.open_at(&parent, name, options)?;
         let stat = self.pal.stat(&file)?;
         Quota::check_file_size(stat.size, &self.limits)?;
-        let mut metadata = self.metadata.get(path).cloned();
-        if let Some(meta) = &mut metadata {
-            meta.object_id = stat.object_id;
-            self.object_metadata
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(stat.object_id, meta.clone());
-        }
+        let metadata = Metadata {
+            object_id: stat.object_id,
+            ..metadata
+        };
+        lock_unpoisoned(&self.object_metadata).insert(stat.object_id, metadata);
         Ok(SandboxFile {
             inner: file,
             identity: Arc::clone(&self.identity),
-            metadata,
             readable: options.read,
             writable: options.write,
             size: Mutex::new(stat.size),
@@ -297,11 +290,6 @@ impl<P: Pal> Sandbox<P> {
         if !file.readable {
             return Err(denied());
         }
-        check(
-            file.metadata.as_ref().ok_or_else(denied)?,
-            self.credentials,
-            Access::Read,
-        )?;
         self.pal.read(&file.inner, buf)
     }
 
@@ -318,30 +306,27 @@ impl<P: Pal> Sandbox<P> {
         if !file.writable {
             return Err(denied());
         }
-        check(
-            file.metadata.as_ref().ok_or_else(denied)?,
-            self.credentials,
-            Access::Write,
-        )?;
-        let current = *file.size.lock().unwrap_or_else(|e| e.into_inner());
+        let current = *lock_unpoisoned(&file.size);
         Quota::check_file_size(current.saturating_add(buf.len() as u64), &self.limits)?;
         self.quota.charge_written(buf.len() as u64, &self.limits)?;
         let written = self.pal.write(&file.inner, buf)?;
-        *file.size.lock().unwrap_or_else(|e| e.into_inner()) =
-            current.saturating_add(written as u64);
+        *lock_unpoisoned(&file.size) = current.saturating_add(written as u64);
         Ok(written)
     }
 
-    fn authorize(&self, path: &VirtualPath, access: Access) -> io::Result<()> {
+    fn lookup(&self, path: &VirtualPath) -> io::Result<&Metadata> {
         if self.hidden.iter().any(|hidden| path.starts_with(hidden)) {
             return Err(denied());
         }
-        let meta = self.metadata.get(path).ok_or_else(denied)?;
-        check(meta, self.credentials, access)
+        self.metadata.get(path).ok_or_else(denied)
+    }
+    fn authorize(&self, path: &VirtualPath, access: Access) -> io::Result<()> {
+        check(self.lookup(path)?, self.credentials, access)
     }
     fn authorize_parent_search(&self, path: &VirtualPath) -> io::Result<()> {
-        for length in 1..path.components().len() {
-            let parent = path.prefix(length).ok_or_else(denied)?;
+        for parent in std::iter::successors(path.parent(), VirtualPath::parent)
+            .take_while(|parent| !parent.is_root())
+        {
             self.authorize(&parent, Access::Execute)?;
         }
         Ok(())
@@ -362,23 +347,29 @@ impl<P: Pal> Sandbox<P> {
         }
         Ok(())
     }
-    fn resolve_parent<'a>(&self, path: &'a VirtualPath) -> io::Result<(P::Dir, &'a str)> {
-        if path.is_root() || self.hidden.iter().any(|hidden| path.starts_with(hidden)) {
-            return Err(denied());
-        }
-        let (mount_path, mount) = self
-            .mounts
+    /// Returns the innermost mount covering `path` and its depth in components.
+    /// The virtual root is the fallback, so every path has a mount.
+    fn mount_for(&self, path: &VirtualPath) -> (usize, &Mount<P::Dir>) {
+        self.mounts
             .iter()
-            .filter(|(p, _)| path.starts_with(p))
-            .max_by_key(|(p, _)| p.components().len())
-            .ok_or_else(not_found)?;
-        let relative = path.strip_prefix(mount_path).ok_or_else(not_found)?;
-        let name = relative.last().ok_or_else(not_found)?.as_str();
+            .filter(|(mount_path, _)| path.starts_with(mount_path))
+            .max_by_key(|(mount_path, _)| mount_path.components().len())
+            .map_or((0, &self.root), |(mount_path, mount)| {
+                (mount_path.components().len(), mount)
+            })
+    }
+    /// Callers must have passed `lookup` for `path`, which rejects hidden paths.
+    fn resolve_parent<'a>(&self, path: &'a VirtualPath) -> io::Result<(P::Dir, &'a str)> {
+        let (name, parents) = path.components().split_last().ok_or_else(denied)?;
+        let (depth, mount) = self.mount_for(path);
+        if depth == path.components().len() {
+            return Err(not_found());
+        }
         let mut dir = mount.dir.clone();
-        for component in &relative[..relative.len() - 1] {
+        for component in parents.iter().skip(depth) {
             dir = self.pal.open_dir_at(&dir, component)?;
         }
-        Ok((dir, name))
+        Ok((dir, name.as_str()))
     }
 }
 
@@ -404,11 +395,6 @@ pub fn metadata_for(
         gid,
         mode,
         acl: None,
-        kind: match stat.kind {
-            NodeKind::File => NodeKind::File,
-            NodeKind::Directory => NodeKind::Directory,
-            NodeKind::Symlink => NodeKind::Symlink,
-            NodeKind::Other => NodeKind::Other,
-        },
+        kind: stat.kind,
     }
 }
