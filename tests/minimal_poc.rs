@@ -1,11 +1,12 @@
 use std::{
     ffi::OsString,
     fs,
-    process::{Command, Output},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
     time::SystemTime,
 };
 
-fn fixture() -> std::path::PathBuf {
+fn fixture() -> PathBuf {
     let timestamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .expect("test clock should be after the epoch")
@@ -13,9 +14,12 @@ fn fixture() -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!("carcel-poc-{}-{timestamp}", std::process::id()));
     fs::create_dir(&root).expect("test should create a fresh root");
     fs::create_dir(root.join("data")).expect("test should create the bind source");
+    fs::create_dir(root.join("scratch")).expect("test should create the writable bind source");
     fs::create_dir(root.join("secret")).expect("test should create the hidden directory");
     fs::write(root.join("data/message"), b"hello from the sandbox\n")
         .expect("test should create the readable fixture");
+    fs::write(root.join("scratch/output"), b"old output\n")
+        .expect("test should create the writable fixture");
     fs::write(root.join("secret/token"), b"secret\n")
         .expect("test should create the hidden fixture");
     root
@@ -28,7 +32,7 @@ fn run_arguments(arguments: impl IntoIterator<Item = OsString>) -> Output {
         .expect("the PoC binary should start")
 }
 
-fn run(root: &std::path::Path, action: &str, path: &str) -> Output {
+fn run(root: &Path, action: &str, path: &str) -> Output {
     run_arguments([
         root.as_os_str().to_os_string(),
         OsString::from(action),
@@ -36,11 +40,15 @@ fn run(root: &std::path::Path, action: &str, path: &str) -> Output {
     ])
 }
 
+fn remove_fixture(root: &Path) {
+    fs::remove_dir_all(root).expect("test fixture should be removed");
+}
+
 #[test]
 fn reads_files_through_the_read_only_virtual_bind() {
     let root = fixture();
     let output = run(&root, "--read", "/data/message");
-    fs::remove_dir_all(&root).expect("test fixture should be removed");
+    remove_fixture(&root);
 
     assert!(
         output.status.success(),
@@ -56,7 +64,7 @@ fn reads_files_through_the_read_only_virtual_bind() {
 fn hidden_paths_are_denied() {
     let root = fixture();
     let output = run(&root, "--read", "/secret/token");
-    fs::remove_dir_all(&root).expect("test fixture should be removed");
+    remove_fixture(&root);
 
     assert!(
         !output.status.success(),
@@ -72,7 +80,7 @@ fn hidden_paths_are_denied() {
 fn traversal_paths_are_rejected() {
     let root = fixture();
     let output = run(&root, "--read", "/data/../secret/token");
-    fs::remove_dir_all(&root).expect("test fixture should be removed");
+    remove_fixture(&root);
 
     assert!(
         !output.status.success(),
@@ -85,7 +93,7 @@ fn writes_through_read_only_binds_are_denied() {
     let root = fixture();
     let output = run(&root, "--write", "/data/message");
     let contents = fs::read(root.join("data/message")).expect("fixture should remain readable");
-    fs::remove_dir_all(&root).expect("test fixture should be removed");
+    remove_fixture(&root);
 
     assert!(
         !output.status.success(),
@@ -94,6 +102,41 @@ fn writes_through_read_only_binds_are_denied() {
     assert_eq!(
         contents, b"hello from the sandbox\n",
         "a denied write should leave host contents unchanged"
+    );
+}
+
+#[test]
+fn writes_replace_scratch_contents() {
+    let root = fixture();
+    let output = run(&root, "--write", "/scratch/output");
+    let contents =
+        fs::read(root.join("scratch/output")).expect("scratch output should be readable");
+    remove_fixture(&root);
+
+    assert!(
+        output.status.success(),
+        "a write through the read-write bind should succeed"
+    );
+    assert_eq!(
+        contents, b"sandbox write\n",
+        "the write should replace the previous scratch contents"
+    );
+}
+
+#[test]
+fn writes_do_not_create_missing_scratch_files() {
+    let root = fixture();
+    let output = run(&root, "--write", "/scratch/missing");
+    let created = root.join("scratch/missing").exists();
+    remove_fixture(&root);
+
+    assert!(
+        !output.status.success(),
+        "writing a missing file should fail because creation is not supported"
+    );
+    assert!(
+        !created,
+        "a failed write should not create the missing host file"
     );
 }
 
@@ -120,43 +163,52 @@ fn malformed_cli_arguments_return_usage_errors() {
         ],
     ];
 
-    for arguments in cases {
-        let output = run_arguments(arguments);
+    let outputs: Vec<Output> = cases.into_iter().map(run_arguments).collect();
+    remove_fixture(&root);
+
+    for output in outputs {
         assert!(!output.status.success(), "malformed arguments should fail");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("usage: carcel"),
             "malformed arguments should print the public CLI usage message"
         );
     }
-    fs::remove_dir_all(&root).expect("test fixture should be removed");
 }
 
 #[cfg(unix)]
 #[test]
-fn non_unicode_action_and_guest_path_return_usage_errors() {
+fn non_unicode_fields_return_usage_errors() {
     use std::os::unix::ffi::OsStringExt;
 
     let root = fixture();
-    let action_output = run_arguments([
-        root.as_os_str().to_os_string(),
-        OsString::from_vec(vec![0xff]),
-        OsString::from("/data/message"),
-    ]);
-    let path_output = run_arguments([
-        root.as_os_str().to_os_string(),
-        OsString::from("--read"),
-        OsString::from_vec(vec![0xff]),
-    ]);
-    fs::remove_dir_all(&root).expect("test fixture should be removed");
+    let root_arg = root.as_os_str().to_os_string();
+    let invalid = OsString::from_vec(vec![0xff]);
+    let cases = [
+        vec![
+            root_arg.clone(),
+            invalid.clone(),
+            OsString::from("/data/message"),
+        ],
+        vec![root_arg.clone(), OsString::from("--read"), invalid.clone()],
+        vec![
+            root_arg.clone(),
+            OsString::from("--read"),
+            OsString::from("/data/message"),
+            invalid,
+        ],
+    ];
 
-    for output in [action_output, path_output] {
+    let outputs: Vec<Output> = cases.into_iter().map(run_arguments).collect();
+    remove_fixture(&root);
+
+    for output in outputs {
         assert!(
             !output.status.success(),
             "non-Unicode CLI fields should fail"
         );
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("usage: carcel"),
-            "non-Unicode action and path values should print usage"
+            "non-Unicode action, path, and mode values should print usage"
         );
     }
 }
@@ -192,7 +244,7 @@ fn missing_roots_and_invalid_data_layouts_return_errors() {
         OsString::from("--read"),
         OsString::from("/data/message"),
     ]);
-    fs::remove_dir_all(&root).expect("test fixture should be removed");
+    remove_fixture(&root);
 
     for output in [
         missing_root_output,
@@ -221,7 +273,7 @@ fn missing_guest_files_and_invalid_modes_return_errors() {
         OsString::from("/data/message"),
         OsString::from("not-a-mode"),
     ]);
-    fs::remove_dir_all(&root).expect("test fixture should be removed");
+    remove_fixture(&root);
 
     assert!(
         !missing_output.status.success(),
@@ -244,7 +296,7 @@ fn nested_guest_paths_collect_directory_metadata() {
     fs::write(root.join("data/nested/message"), b"nested data\n")
         .expect("nested fixture file should be created");
     let output = run(&root, "--read", "/data/nested/message");
-    fs::remove_dir_all(&root).expect("test fixture should be removed");
+    remove_fixture(&root);
 
     assert!(
         output.status.success(),
@@ -257,10 +309,27 @@ fn nested_guest_paths_collect_directory_metadata() {
 }
 
 #[test]
-fn selecting_the_data_directory_reaches_the_pal_read_error() {
+fn path_through_a_regular_file_is_rejected() {
     let root = fixture();
-    let output = run(&root, "--read", "/data");
-    fs::remove_dir_all(&root).expect("test fixture should be removed");
+    let output = run(&root, "--read", "/data/message/child");
+    remove_fixture(&root);
+
+    assert!(
+        !output.status.success(),
+        "a guest path that descends through a regular file should fail"
+    );
+    assert!(
+        !output.stderr.is_empty(),
+        "the host lookup failure should be reported on stderr"
+    );
+}
+
+#[test]
+fn selecting_a_directory_reaches_the_pal_read_error() {
+    let root = fixture();
+    fs::create_dir(root.join("data/nested")).expect("nested directory should be created");
+    let output = run(&root, "--read", "/data/nested");
+    remove_fixture(&root);
 
     assert!(
         !output.status.success(),
@@ -269,5 +338,50 @@ fn selecting_the_data_directory_reaches_the_pal_read_error() {
     assert!(
         !output.stderr.is_empty(),
         "the PAL directory-read error should be reported"
+    );
+}
+
+#[test]
+fn non_directory_bind_source_fails_sandbox_construction() {
+    let root = fixture();
+    fs::remove_dir_all(root.join("data")).expect("data directory should be removed");
+    fs::write(root.join("data"), b"not a directory").expect("data file should be created");
+    // A path outside the mounts skips metadata collection, so only the bind setup can fail.
+    let output = run(&root, "--read", "/secret/token");
+    remove_fixture(&root);
+
+    assert!(
+        !output.status.success(),
+        "a bind source that is not a directory should fail before any access"
+    );
+    assert!(
+        !output.stderr.is_empty(),
+        "the bind setup failure should be reported on stderr"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_stdout_device_fails_the_read_command() {
+    let root = fixture();
+    let full_device = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full should be writable on Linux");
+    let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+        .arg(&root)
+        .args(["--read", "/data/message"])
+        .stdout(Stdio::from(full_device))
+        .output()
+        .expect("the PoC binary should start");
+    remove_fixture(&root);
+
+    assert!(
+        !output.status.success(),
+        "a stdout write failure should fail the command instead of being dropped"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("carcel:"),
+        "the stdout failure should be reported through the CLI error path"
     );
 }

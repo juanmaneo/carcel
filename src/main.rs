@@ -6,17 +6,55 @@ use sandbox_pal::Pal;
 use sandbox_pal_unix::UnixPal;
 #[cfg(unix)]
 use sandbox_types::{
-    Credentials, Metadata, NodeKind, OpenOptions, VirtualGid, VirtualMode, VirtualPath, VirtualUid,
+    Metadata, NodeKind, OpenOptions, VirtualGid, VirtualMode, VirtualPath, VirtualUid,
 };
 #[cfg(unix)]
 use sandbox_view::{Sandbox, ViewConfig, metadata_for};
 #[cfg(unix)]
 use std::{
     env,
-    error::Error,
+    ffi::OsString,
     io::{self, Write},
     path::PathBuf,
 };
+
+/// Host directories under ROOT, each exposed at the same name under the virtual `/`.
+#[cfg(unix)]
+const MOUNTS: [(&str, MountKind); 2] = [
+    ("data", MountKind::ReadOnly),
+    ("scratch", MountKind::ReadWrite),
+];
+#[cfg(unix)]
+const DEFAULT_FILE_MODE: &str = "0644";
+#[cfg(unix)]
+const DIRECTORY_MODE: u16 = 0o755;
+#[cfg(unix)]
+const WRITE_PAYLOAD: &[u8] = b"sandbox write\n";
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MountKind {
+    ReadOnly,
+    ReadWrite,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action {
+    Read,
+    Write,
+}
+
+#[cfg(unix)]
+impl Action {
+    fn parse(option: &str) -> io::Result<Self> {
+        match option {
+            "--read" => Ok(Self::Read),
+            "--write" => Ok(Self::Write),
+            _ => Err(usage_error()),
+        }
+    }
+}
 
 #[cfg(unix)]
 fn main() {
@@ -33,101 +71,114 @@ fn main() {
 }
 
 #[cfg(unix)]
-fn run() -> Result<(), Box<dyn Error>> {
+fn run() -> io::Result<()> {
     let mut arguments = env::args_os().skip(1);
     let root = arguments
         .next()
         .map(PathBuf::from)
         .ok_or_else(usage_error)?;
-    let action = arguments
-        .next()
-        .and_then(|value| value.into_string().ok())
-        .ok_or_else(usage_error)?;
-    let guest_path = arguments
-        .next()
-        .and_then(|value| value.into_string().ok())
-        .ok_or_else(usage_error)?;
-    let mode_spec = arguments
-        .next()
-        .and_then(|value| value.into_string().ok())
-        .unwrap_or_else(|| "0644".to_owned());
-    if arguments.next().is_some() || !matches!(action.as_str(), "--read" | "--write") {
-        return Err(usage_error().into());
+    let action = Action::parse(&next_utf8(&mut arguments)?)?;
+    let guest_path = next_utf8(&mut arguments)?;
+    let mode_spec = match arguments.next() {
+        Some(value) => utf8(value)?,
+        None => DEFAULT_FILE_MODE.to_owned(),
+    };
+    if arguments.next().is_some() {
+        return Err(usage_error());
     }
 
     let virtual_path = VirtualPath::parse(&guest_path)?;
     let pal = UnixPal::new(root)?;
     let root_dir = pal.root_dir()?;
-    let data_stat = pal.stat_at(&root_dir, "data", false)?;
-    if data_stat.kind != NodeKind::Directory {
-        return Err(io::Error::new(
-            io::ErrorKind::NotADirectory,
-            "host root must contain a data directory",
-        )
-        .into());
-    }
-
     let uid = VirtualUid(1000);
     let gid = VirtualGid(1000);
-    let credentials = Credentials { uid, gid };
-    let mode = sandbox_perm::apply_chmod_spec(
+    let file_mode = sandbox_perm::apply_chmod_spec(
         VirtualMode::from_bits(0o644),
         &mode_spec,
         VirtualMode::NONE,
         false,
-    )?;
-    let mut metadata = vec![(
-        VirtualPath::parse("/data")?,
-        metadata_for(data_stat, uid, gid, VirtualMode::from_bits(0o755)),
-    )];
-    if virtual_path.components().first().map(String::as_str) == Some("data") {
+    )
+    .map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid mode {mode_spec}: {error}"),
+        )
+    })?;
+
+    // Metadata is collected only for mounted paths. Unmounted host paths must stay
+    // without metadata, otherwise the root mount would expose them.
+    let mut metadata = Vec::new();
+    if is_mounted(&virtual_path) {
         collect_guest_metadata(
             &pal,
             &root_dir,
             &virtual_path,
             uid,
             gid,
-            mode,
+            file_mode,
             &mut metadata,
         )?;
     }
 
     let mut config = ViewConfig::default();
-    config
-        .read_only_bind(VirtualPath::parse("data")?, VirtualPath::parse("/data")?)
-        .hide(VirtualPath::parse("/secret")?);
+    for (name, kind) in MOUNTS {
+        let target = format!("/{name}");
+        match kind {
+            MountKind::ReadOnly => config.read_only_bind(name, &target),
+            MountKind::ReadWrite => config.bind(name, &target),
+        };
+    }
+    config.hide("/secret");
+    let credentials = sandbox_types::Credentials { uid, gid };
     let mut sandbox = Sandbox::with_config(pal, credentials, Limits::default(), config)?;
     for (path, entry) in metadata {
         sandbox.set_metadata(path, entry);
     }
 
-    match action.as_str() {
-        "--read" => {
-            let file = sandbox.open(&virtual_path, OpenOptions::read_only())?;
-            let mut buffer = [0_u8; 8192];
-            loop {
-                let read = sandbox.read(&file, &mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                io::stdout().write_all(&buffer[..read])?;
-            }
-        }
-        "--write" => {
-            let file = sandbox.open(
-                &virtual_path,
-                OpenOptions {
-                    write: true,
-                    ..OpenOptions::EMPTY
-                },
-            )?;
-            sandbox.write(&file, b"sandbox write\n")?;
-        }
-        _ => return Err(usage_error().into()),
+    match action {
+        Action::Read => copy_to_stdout(&sandbox, &virtual_path),
+        Action::Write => write_payload(&sandbox, &virtual_path),
     }
-    Ok(())
 }
 
+#[cfg(unix)]
+fn copy_to_stdout(sandbox: &Sandbox<UnixPal>, path: &VirtualPath) -> io::Result<()> {
+    let file = sandbox.open(path, OpenOptions::read_only())?;
+    let mut stdout = io::stdout();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = sandbox.read(&file, &mut buffer)?;
+        if read == 0 {
+            return Ok(());
+        }
+        stdout.write_all(&buffer[..read])?;
+    }
+}
+
+/// Truncates the target and writes the fixed payload. The target must already exist,
+/// because metadata is only collected for existing host entries.
+#[cfg(unix)]
+fn write_payload(sandbox: &Sandbox<UnixPal>, path: &VirtualPath) -> io::Result<()> {
+    let file = sandbox.open(
+        path,
+        OpenOptions {
+            write: true,
+            truncate: true,
+            ..OpenOptions::EMPTY
+        },
+    )?;
+    sandbox.write_all(&file, WRITE_PAYLOAD)
+}
+
+#[cfg(unix)]
+fn is_mounted(path: &VirtualPath) -> bool {
+    path.components()
+        .first()
+        .is_some_and(|first| MOUNTS.iter().any(|(name, _)| *name == first.as_str()))
+}
+
+/// Stats every component of a mounted guest path through the host directories, so each
+/// ancestor that `Sandbox` checks for search permission has metadata.
 #[cfg(unix)]
 fn collect_guest_metadata(
     pal: &UnixPal,
@@ -139,17 +190,12 @@ fn collect_guest_metadata(
     metadata: &mut Vec<(VirtualPath, Metadata)>,
 ) -> io::Result<()> {
     let components = virtual_path.components();
-    if components.len() < 2 {
-        return Ok(());
-    }
-    let mut host_dir = pal.open_dir_at(root_dir, "data")?;
-    let mut guest_components = vec!["data"];
-    for (index, component) in components.iter().enumerate().skip(1) {
+    let guest_paths = (1..=components.len()).filter_map(|count| virtual_path.prefix(count));
+    let mut host_dir = root_dir.clone();
+    for (index, (component, guest_path)) in components.iter().zip(guest_paths).enumerate() {
         let stat = pal.stat_at(&host_dir, component, false)?;
-        guest_components.push(component);
-        let guest_path = VirtualPath::parse(&format!("/{}", guest_components.join("/")))?;
         let mode = if stat.kind == NodeKind::Directory {
-            VirtualMode::from_bits(0o755)
+            VirtualMode::from_bits(DIRECTORY_MODE)
         } else {
             file_mode
         };
@@ -162,9 +208,19 @@ fn collect_guest_metadata(
 }
 
 #[cfg(unix)]
+fn utf8(value: OsString) -> io::Result<String> {
+    value.into_string().map_err(|_| usage_error())
+}
+
+#[cfg(unix)]
+fn next_utf8(arguments: &mut impl Iterator<Item = OsString>) -> io::Result<String> {
+    utf8(arguments.next().ok_or_else(usage_error)?)
+}
+
+#[cfg(unix)]
 fn usage_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: carcel ROOT --read|--write VIRTUAL_PATH [MODE]; ROOT must contain data/",
+        "usage: carcel ROOT --read|--write VIRTUAL_PATH [MODE]; ROOT must contain data/ and scratch/",
     )
 }
