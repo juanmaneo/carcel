@@ -1,5 +1,7 @@
 use sandbox_pal::Pal;
-use sandbox_types::{NodeKind, ObjectId, OpenOptions, PalSeekFrom, Stat, validate_component};
+use sandbox_types::{
+    NodeKind, ObjectId, OpenOptions, PalSeekFrom, Stat, lock_unpoisoned, validate_component,
+};
 use std::{
     collections::BTreeMap,
     io,
@@ -7,6 +9,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// Largest file size the fake stores. Capping at 1 GiB keeps every file offset representable as
+/// `usize` on all supported targets, so the fake needs no fallible conversions on its I/O paths.
+const MAX_FILE_BYTES: u64 = 1 << 30;
+
+/// Deterministic in-memory PAL used to test the layers above the host boundary.
 #[derive(Clone)]
 pub struct FakePal {
     root: Arc<Mutex<Node>>,
@@ -14,70 +21,82 @@ pub struct FakePal {
     calls: Arc<Mutex<u64>>,
     random_state: Arc<Mutex<u64>>,
 }
+
+/// Directory handle issued by [`FakePal`].
 #[derive(Clone)]
 pub struct FakeDir(Arc<Mutex<Node>>);
+
+/// File handle issued by [`FakePal`].
 #[derive(Clone)]
 pub struct FakeFile(Arc<Mutex<Node>>);
+
 struct Node {
     id: ObjectId,
     kind: NodeKind,
     data: Vec<u8>,
     children: BTreeMap<String, Arc<Mutex<Node>>>,
-    cursor: usize,
+    cursor: u64,
+}
+
+impl Node {
+    fn new(id: ObjectId, kind: NodeKind) -> Self {
+        Self {
+            id,
+            kind,
+            data: Vec::new(),
+            children: BTreeMap::new(),
+            cursor: 0,
+        }
+    }
 }
 
 impl FakePal {
+    /// Creates an empty in-memory tree whose root directory has object id `1`.
     pub fn new() -> Self {
         Self {
-            root: Arc::new(Mutex::new(Node {
-                id: ObjectId(1),
-                kind: NodeKind::Directory,
-                data: vec![],
-                children: BTreeMap::new(),
-                cursor: 0,
-            })),
+            root: Arc::new(Mutex::new(Node::new(ObjectId(1), NodeKind::Directory))),
             next_id: Arc::new(Mutex::new(2)),
             calls: Arc::new(Mutex::new(0)),
             random_state: Arc::new(Mutex::new(0x5eed_cafe_d00d_f00d)),
         }
     }
+
+    /// Returns how many PAL operations this fake has executed, for "PAL was never called" checks.
     pub fn call_count(&self) -> u64 {
-        *self.calls.lock().unwrap()
+        *lock_unpoisoned(&self.calls)
     }
+
+    /// Creates a regular file with `data` at a slash-separated path whose parents already exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an empty path, or `NotFound` / `NotADirectory` when a parent
+    /// component is missing or is not a directory.
     pub fn insert_file(&self, path: &str, data: &[u8]) -> io::Result<()> {
-        let mut dir = self.root.clone();
-        let parts: Vec<_> = path.split('/').filter(|p| !p.is_empty()).collect();
-        if parts.is_empty() {
+        let parts: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
+        let Some((file_name, parents)) = parts.split_last() else {
             return Err(invalid());
-        }
-        for part in &parts[..parts.len() - 1] {
+        };
+        let mut dir = self.root.clone();
+        for part in parents {
             dir = self.lookup_dir(&dir, part)?;
         }
-        let mut id = self.next_id.lock().unwrap();
-        let object_id = ObjectId(*id);
-        *id += 1;
-        let node = Arc::new(Mutex::new(Node {
-            id: object_id,
-            kind: NodeKind::File,
-            data: data.to_vec(),
-            children: BTreeMap::new(),
-            cursor: 0,
-        }));
-        dir.lock()
-            .unwrap()
+        let object_id = self.allocate_id();
+        let mut node = Node::new(object_id, NodeKind::File);
+        node.data = data.to_vec();
+        lock_unpoisoned(&dir)
             .children
-            .insert(parts[parts.len() - 1].to_string(), node);
+            .insert((*file_name).to_string(), Arc::new(Mutex::new(node)));
         Ok(())
     }
+
     fn lookup_dir(&self, dir: &Arc<Mutex<Node>>, component: &str) -> io::Result<Arc<Mutex<Node>>> {
-        let child = dir
-            .lock()
-            .unwrap()
+        let child = lock_unpoisoned(dir)
             .children
             .get(component)
             .cloned()
             .ok_or_else(not_found)?;
-        if child.lock().unwrap().kind != NodeKind::Directory {
+        if lock_unpoisoned(&child).kind != NodeKind::Directory {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
                 "not a directory",
@@ -85,22 +104,34 @@ impl FakePal {
         }
         Ok(child)
     }
+
+    fn allocate_id(&self) -> ObjectId {
+        let mut next = lock_unpoisoned(&self.next_id);
+        let id = ObjectId(*next);
+        *next += 1;
+        id
+    }
+
     fn count(&self) {
-        *self.calls.lock().unwrap() += 1;
+        *lock_unpoisoned(&self.calls) += 1;
     }
 }
+
 impl Default for FakePal {
     fn default() -> Self {
         Self::new()
     }
 }
+
 impl Pal for FakePal {
     type File = FakeFile;
     type Dir = FakeDir;
+
     fn root_dir(&self) -> io::Result<Self::Dir> {
         self.count();
         Ok(FakeDir(self.root.clone()))
     }
+
     fn open_at(
         &self,
         dir: &Self::Dir,
@@ -109,152 +140,151 @@ impl Pal for FakePal {
     ) -> io::Result<Self::File> {
         self.count();
         validate_component(component)?;
-        let mut parent = dir.0.lock().unwrap();
-        let node = if let Some(node) = parent.children.get(component) {
-            node.clone()
-        } else if options.create {
-            let mut id = self.next_id.lock().unwrap();
-            let n = Arc::new(Mutex::new(Node {
-                id: ObjectId(*id),
-                kind: NodeKind::File,
-                data: vec![],
-                children: BTreeMap::new(),
-                cursor: 0,
-            }));
-            *id += 1;
-            parent.children.insert(component.to_string(), n.clone());
-            n
-        } else {
-            return Err(not_found());
+        let mut parent = lock_unpoisoned(&dir.0);
+        let existing = parent.children.get(component).cloned();
+        let node = match existing {
+            Some(existing_node) => existing_node,
+            None if options.create => {
+                let created = Arc::new(Mutex::new(Node::new(self.allocate_id(), NodeKind::File)));
+                parent
+                    .children
+                    .insert(component.to_string(), created.clone());
+                created
+            }
+            None => return Err(not_found()),
         };
         drop(parent);
         if options.truncate && options.write {
-            node.lock().unwrap().data.clear();
+            lock_unpoisoned(&node).data.clear();
         }
         Ok(FakeFile(node))
     }
+
     fn open_dir_at(&self, dir: &Self::Dir, component: &str) -> io::Result<Self::Dir> {
         self.count();
         validate_component(component)?;
         Ok(FakeDir(self.lookup_dir(&dir.0, component)?))
     }
+
     fn read(&self, file: &Self::File, buf: &mut [u8]) -> io::Result<usize> {
         self.count();
-        let mut n = file.0.lock().unwrap();
-        if n.kind != NodeKind::File {
+        let mut node = lock_unpoisoned(&file.0);
+        if node.kind != NodeKind::File {
             return Err(invalid());
         }
-        let end = (n.cursor + buf.len()).min(n.data.len());
-        let len = end - n.cursor;
-        buf[..len].copy_from_slice(&n.data[n.cursor..end]);
-        n.cursor = end;
+        let size = node.data.len() as u64;
+        if node.cursor >= size {
+            return Ok(0);
+        }
+        // `cursor < size`, and `size` is a `usize` length, so the cast cannot truncate.
+        let start = node.cursor as usize;
+        let len = buf.len().min(node.data.len() - start);
+        buf[..len].copy_from_slice(&node.data[start..start + len]);
+        node.cursor += len as u64;
         Ok(len)
     }
+
     fn seek(&self, file: &Self::File, position: PalSeekFrom) -> io::Result<u64> {
         self.count();
-        let mut node = file.0.lock().unwrap();
-        let base: i128 = match position {
-            PalSeekFrom::Start(offset) => {
-                node.cursor = usize::try_from(offset).map_err(|_| invalid())?;
-                return Ok(offset);
-            }
-            PalSeekFrom::Current(offset) => node.cursor as i128 + offset as i128,
-            PalSeekFrom::End(offset) => node.data.len() as i128 + offset as i128,
+        let mut node = lock_unpoisoned(&file.0);
+        let base = match position {
+            PalSeekFrom::Start(offset) => i128::from(offset),
+            PalSeekFrom::Current(offset) => i128::from(node.cursor) + i128::from(offset),
+            PalSeekFrom::End(offset) => i128::from(node.data.len() as u64) + i128::from(offset),
         };
-        if base < 0 {
-            return Err(invalid());
-        }
-        node.cursor = usize::try_from(base).map_err(|_| invalid())?;
-        Ok(node.cursor as u64)
+        node.cursor = u64::try_from(base).map_err(|_| invalid())?;
+        Ok(node.cursor)
     }
+
     fn write(&self, file: &Self::File, buf: &[u8]) -> io::Result<usize> {
         self.count();
-        let mut n = file.0.lock().unwrap();
-        if n.kind != NodeKind::File {
+        let mut node = lock_unpoisoned(&file.0);
+        if node.kind != NodeKind::File {
             return Err(invalid());
         }
-        let at = n.cursor;
-        if n.data.len() < at + buf.len() {
-            n.data.resize(at + buf.len(), 0);
+        let end = node
+            .cursor
+            .checked_add(buf.len() as u64)
+            .filter(|end| *end <= MAX_FILE_BYTES)
+            .ok_or_else(file_too_large)?;
+        // `end <= MAX_FILE_BYTES`, so both offsets fit in `usize` on every supported target.
+        let start = node.cursor as usize;
+        let end_index = end as usize;
+        if node.data.len() < end_index {
+            node.data.resize(end_index, 0);
         }
-        n.data[at..at + buf.len()].copy_from_slice(buf);
-        n.cursor += buf.len();
+        node.data[start..end_index].copy_from_slice(buf);
+        node.cursor = end;
         Ok(buf.len())
     }
+
     fn stat(&self, file: &Self::File) -> io::Result<Stat> {
         self.count();
-        let n = file.0.lock().unwrap();
+        let node = lock_unpoisoned(&file.0);
         Ok(Stat {
-            object_id: n.id,
-            kind: n.kind,
-            size: n.data.len() as u64,
+            object_id: node.id,
+            kind: node.kind,
+            size: node.data.len() as u64,
         })
     }
+
     fn stat_at(&self, dir: &Self::Dir, component: &str, _: bool) -> io::Result<Stat> {
         self.count();
         validate_component(component)?;
-        let n = dir
-            .0
-            .lock()
-            .unwrap()
+        let child = lock_unpoisoned(&dir.0)
             .children
             .get(component)
             .cloned()
             .ok_or_else(not_found)?;
-        let n = n.lock().unwrap();
+        let node = lock_unpoisoned(&child);
         Ok(Stat {
-            object_id: n.id,
-            kind: n.kind,
-            size: n.data.len() as u64,
+            object_id: node.id,
+            kind: node.kind,
+            size: node.data.len() as u64,
         })
     }
+
     fn mkdir_at(&self, dir: &Self::Dir, component: &str) -> io::Result<()> {
         self.count();
         validate_component(component)?;
-        let mut parent = dir.0.lock().unwrap();
+        let mut parent = lock_unpoisoned(&dir.0);
         if parent.children.contains_key(component) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "already exists",
             ));
         }
-        let mut id = self.next_id.lock().unwrap();
-        parent.children.insert(
-            component.to_string(),
-            Arc::new(Mutex::new(Node {
-                id: ObjectId(*id),
-                kind: NodeKind::Directory,
-                data: vec![],
-                children: BTreeMap::new(),
-                cursor: 0,
-            })),
-        );
-        *id += 1;
+        let created = Node::new(self.allocate_id(), NodeKind::Directory);
+        parent
+            .children
+            .insert(component.to_string(), Arc::new(Mutex::new(created)));
         Ok(())
     }
+
     fn unlink_at(&self, dir: &Self::Dir, component: &str, directory: bool) -> io::Result<()> {
         self.count();
         validate_component(component)?;
-        let mut parent = dir.0.lock().unwrap();
-        let node = parent
+        let mut parent = lock_unpoisoned(&dir.0);
+        let child = parent
             .children
             .get(component)
             .cloned()
             .ok_or_else(not_found)?;
-        let n = node.lock().unwrap();
-        if (n.kind == NodeKind::Directory) != directory {
+        let node = lock_unpoisoned(&child);
+        if (node.kind == NodeKind::Directory) != directory {
             return Err(invalid());
         }
-        if directory && !n.children.is_empty() {
+        if directory && !node.children.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::DirectoryNotEmpty,
                 "directory not empty",
             ));
         }
-        drop(n);
+        drop(node);
         parent.children.remove(component);
         Ok(())
     }
+
     fn rename_at(
         &self,
         old_dir: &Self::Dir,
@@ -265,45 +295,52 @@ impl Pal for FakePal {
         self.count();
         validate_component(old)?;
         validate_component(new)?;
-        let node = old_dir
-            .0
-            .lock()
-            .unwrap()
+        let node = lock_unpoisoned(&old_dir.0)
             .children
             .remove(old)
             .ok_or_else(not_found)?;
-        new_dir
-            .0
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&new_dir.0)
             .children
             .insert(new.to_string(), node);
         Ok(())
     }
+
     fn read_dir(&self, dir: &Self::Dir) -> io::Result<Vec<String>> {
         self.count();
-        Ok(dir.0.lock().unwrap().children.keys().cloned().collect())
+        Ok(lock_unpoisoned(&dir.0).children.keys().cloned().collect())
     }
+
     fn monotonic_time(&self) -> io::Result<Duration> {
         Ok(Duration::ZERO)
     }
+
     fn wall_time(&self) -> io::Result<SystemTime> {
         Ok(UNIX_EPOCH)
     }
+
     fn random(&self, out: &mut [u8]) -> io::Result<()> {
-        let mut state = self.random_state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.random_state);
         for byte in out {
             *state ^= *state << 13;
             *state ^= *state >> 7;
             *state ^= *state << 17;
-            *byte = *state as u8;
+            *byte = state.to_le_bytes()[0];
         }
         Ok(())
     }
 }
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid operation")
 }
+
 fn not_found() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "not found")
+}
+
+fn file_too_large() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::FileTooLarge,
+        "fake file exceeds its size cap",
+    )
 }

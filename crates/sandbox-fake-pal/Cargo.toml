@@ -6,3 +6,6 @@ edition = "2024"
 [dependencies]
 sandbox-types = { path = "../sandbox-types", version = "0.1.0" }
 sandbox-pal = { path = "../sandbox-pal", version = "0.1.0" }
+
+[lints.rust]
+unsafe_code = "forbid"

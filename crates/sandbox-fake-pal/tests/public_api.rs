@@ -112,14 +112,8 @@ fn files_support_open_read_write_seek_stat_and_truncation() {
         .unwrap();
     assert_eq!(pal.stat(&truncating_handle).unwrap().size, 0);
     assert_eq!(pal.write(&truncating_handle, b"new").unwrap(), 3);
-    let maximum_cursor = u64::try_from(usize::MAX).expect("usize should fit in u64");
-    pal.seek(&truncating_handle, PalSeekFrom::Start(maximum_cursor))
-        .expect("the start seek accepts the maximum platform offset");
-    #[cfg(target_pointer_width = "32")]
-    assert_error(
-        pal.seek(&truncating_handle, PalSeekFrom::Start(u64::MAX)),
-        ErrorKind::InvalidInput,
-    );
+    pal.seek(&truncating_handle, PalSeekFrom::Start(u64::MAX))
+        .expect("the start seek accepts any u64 offset");
     assert_error(
         pal.seek(&truncating_handle, PalSeekFrom::Current(1)),
         ErrorKind::InvalidInput,
@@ -218,4 +212,48 @@ fn clocks_randomness_clones_and_call_counts_are_exposed() {
 
     let _root = clone.root_dir().unwrap();
     assert_eq!(pal.call_count(), 1);
+}
+
+#[test]
+fn reads_past_end_of_file_return_zero_and_seeks_outside_the_range_fail() {
+    let pal = FakePal::new();
+    let root = pal.root_dir().unwrap();
+    pal.insert_file("short", b"ab").unwrap();
+    let file = pal
+        .open_at(&root, "short", OpenOptions::read_only())
+        .expect("the file should open read-only");
+
+    pal.seek(&file, PalSeekFrom::Start(10))
+        .expect("seeking beyond the end is allowed");
+    assert_eq!(
+        pal.read(&file, &mut [0; 4]).unwrap(),
+        0,
+        "a read beyond the end should return zero bytes"
+    );
+    assert_error(
+        pal.seek(&file, PalSeekFrom::End(-3)),
+        ErrorKind::InvalidInput,
+    );
+    pal.seek(&file, PalSeekFrom::Start(u64::MAX))
+        .expect("the start seek accepts any u64 offset");
+    assert_error(
+        pal.seek(&file, PalSeekFrom::Current(1)),
+        ErrorKind::InvalidInput,
+    );
+}
+
+#[test]
+fn writes_are_capped_and_checked_against_cursor_overflow() {
+    let pal = FakePal::new();
+    let root = pal.root_dir().unwrap();
+    let file = pal
+        .open_at(&root, "capped", create_options())
+        .expect("the file should be created");
+
+    pal.seek(&file, PalSeekFrom::Start(1 << 30)).unwrap();
+    assert_error(pal.write(&file, b"x"), ErrorKind::FileTooLarge);
+
+    pal.seek(&file, PalSeekFrom::Start(u64::MAX)).unwrap();
+    assert_error(pal.write(&file, b"x"), ErrorKind::FileTooLarge);
+    assert_eq!(pal.stat(&file).unwrap().size, 0);
 }
