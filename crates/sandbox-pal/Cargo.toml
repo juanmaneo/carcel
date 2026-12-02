@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-sandbox-types = { path = "../sandbox-types" }
+sandbox-types = { path = "../sandbox-types", version = "0.1.0" }

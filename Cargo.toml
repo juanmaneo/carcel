@@ -21,3 +21,9 @@ members = [
 resolver = "3"
 
 [dependencies]
+sandbox-jail = { path = "crates/sandbox-jail", version = "0.1.0" }
+sandbox-pal = { path = "crates/sandbox-pal", version = "0.1.0" }
+sandbox-pal-unix = { path = "crates/sandbox-pal-unix", version = "0.1.0" }
+sandbox-perm = { path = "crates/sandbox-perm", version = "0.1.0" }
+sandbox-types = { path = "crates/sandbox-types", version = "0.1.0" }
+sandbox-view = { path = "crates/sandbox-view", version = "0.1.0" }

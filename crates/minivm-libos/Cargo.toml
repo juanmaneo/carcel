@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-minivm = { path = "../minivm" }
+minivm = { path = "../minivm", version = "0.1.0" }

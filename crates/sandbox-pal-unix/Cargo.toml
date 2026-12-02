@@ -7,6 +7,6 @@ edition = "2024"
 unsafe_code = "forbid"
 
 [dependencies]
-sandbox-types = { path = "../sandbox-types" }
-sandbox-pal = { path = "../sandbox-pal" }
+sandbox-types = { path = "../sandbox-types", version = "0.1.0" }
+sandbox-pal = { path = "../sandbox-pal", version = "0.1.0" }
 rustix = { version = "1.1.6", features = ["fs", "mm", "time", "rand"] }
