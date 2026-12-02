@@ -1,5 +1,4 @@
 #![no_std]
-#![forbid(unsafe_code)]
 
 //! Policy layer built over minivm's exokernel-style resource grants.
 //!

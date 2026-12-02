@@ -1,5 +1,4 @@
 #![no_std]
-#![forbid(unsafe_code)]
 
 //! Small single-application kernel core for a future Firecracker/KVM or Xen guest.
 //!

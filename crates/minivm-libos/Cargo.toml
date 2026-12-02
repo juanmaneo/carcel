@@ -5,3 +5,6 @@ edition = "2024"
 
 [dependencies]
 minivm = { path = "../minivm", version = "0.1.0" }
+
+[lints.rust]
+unsafe_code = "forbid"
