@@ -108,7 +108,7 @@ impl<P: FrameProvider, const N: usize> PageAllocator<P, N> {
         let generation = self.slots[slot_index]
             .generation
             .checked_add(1)
-            .ok_or(PageError::GenerationExhausted)?;
+            .ok_or(PageError::GenerationExhausted)?; // coverage-unreachable: reaching it needs 2^64 activations of one slot
         let grant = self.provider.acquire_frame().map_err(PageError::Provider)?;
         self.slots[slot_index].generation = generation;
         self.slots[slot_index].grant = Some(grant);
