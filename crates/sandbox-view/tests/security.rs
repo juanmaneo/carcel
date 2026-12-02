@@ -546,7 +546,7 @@ fn oversized_files_are_rejected_after_pal_stat() {
         view.open(&path("/file"), OpenOptions::read_only())
             .expect_err("files over the configured size limit should be rejected")
             .kind(),
-        io::ErrorKind::Other,
+        io::ErrorKind::FileTooLarge,
         "oversized files should report a quota error"
     );
     assert!(
@@ -576,7 +576,7 @@ fn byte_write_quota_rejects_writes_before_pal_calls() {
         view.write(&file, b"x")
             .expect_err("writes over the byte quota should be rejected")
             .kind(),
-        io::ErrorKind::Other,
+        io::ErrorKind::StorageFull,
         "write quota exhaustion should be reported"
     );
     assert_eq!(
@@ -607,7 +607,7 @@ fn file_size_quota_rejects_growth_before_pal_calls() {
         view.write(&file, b"x")
             .expect_err("a write growing the file past its limit should fail")
             .kind(),
-        io::ErrorKind::Other,
+        io::ErrorKind::FileTooLarge,
         "file growth over the size quota should be reported"
     );
     assert_eq!(

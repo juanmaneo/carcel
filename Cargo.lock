@@ -432,6 +432,10 @@ dependencies = [
 [[package]]
 name = "sandbox-jail"
 version = "0.1.0"
+dependencies = [
+ "sandbox-types",
+ "thiserror",
+]
 
 [[package]]
 name = "sandbox-pal"
