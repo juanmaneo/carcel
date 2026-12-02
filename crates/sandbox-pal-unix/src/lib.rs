@@ -1,14 +1,16 @@
 //! Unix PAL backed by rustix descriptor-relative filesystem calls.
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use sandbox_pal::Pal;
-use sandbox_types::{NodeKind, ObjectId, OpenOptions, PalSeekFrom, Stat, validate_component};
+use sandbox_types::{
+    NodeKind, ObjectId, OpenOptions, PalSeekFrom, Stat, lock_unpoisoned, validate_component,
+};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom as StdSeekFrom, Write},
     os::fd::{AsFd, OwnedFd},
     path::Path,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 /// Unix implementation of the narrow PAL rooted at an opened directory handle.
@@ -16,16 +18,18 @@ use std::{
 /// This descriptor-relative interface is not a process security boundary and
 /// does not call `chroot`; it does not prevent access to host resources by code
 /// running in the same process.
+#[derive(Debug)]
 pub struct UnixPal {
     root: UnixDir,
     started: std::time::Instant,
 }
 
 /// An opaque, cloneable directory handle owned by [`UnixPal`].
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct UnixDir(Arc<OwnedFd>);
 
 /// An opaque file handle owned by [`UnixPal`].
+#[derive(Debug)]
 pub struct UnixFile(Mutex<File>);
 
 impl UnixPal {
@@ -78,10 +82,9 @@ impl Pal for UnixPal {
         if options.truncate {
             flags |= OFlags::TRUNC;
         }
-        let fd = fs::openat(dir.0.as_fd(), component, flags, Mode::from_raw_mode(0o600))
-            .map_err(io::Error::from)?;
-        let file = File::from(fd);
-        Ok(UnixFile(Mutex::new(file)))
+        fs::openat(dir.0.as_fd(), component, flags, Mode::from_raw_mode(0o600))
+            .map_err(io::Error::from)
+            .map(|fd| UnixFile(Mutex::new(File::from(fd))))
     }
     fn open_dir_at(&self, dir: &Self::Dir, component: &str) -> io::Result<Self::Dir> {
         validate_component(component)?;
@@ -95,7 +98,7 @@ impl Pal for UnixPal {
         .map_err(Into::into)
     }
     fn read(&self, file: &Self::File, buf: &mut [u8]) -> io::Result<usize> {
-        file.0.lock().unwrap_or_else(|e| e.into_inner()).read(buf)
+        lock_unpoisoned(&file.0).read(buf)
     }
     fn seek(&self, file: &Self::File, position: PalSeekFrom) -> io::Result<u64> {
         let position = match position {
@@ -103,18 +106,15 @@ impl Pal for UnixPal {
             PalSeekFrom::Current(offset) => StdSeekFrom::Current(offset),
             PalSeekFrom::End(offset) => StdSeekFrom::End(offset),
         };
-        file.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .seek(position)
+        lock_unpoisoned(&file.0).seek(position)
     }
     fn write(&self, file: &Self::File, buf: &[u8]) -> io::Result<usize> {
-        file.0.lock().unwrap_or_else(|e| e.into_inner()).write(buf)
+        lock_unpoisoned(&file.0).write(buf)
     }
     fn stat(&self, file: &Self::File) -> io::Result<Stat> {
-        let f = file.0.lock().unwrap_or_else(|e| e.into_inner());
-        let s = fs::fstat(&*f).map_err(io::Error::from)?;
-        Ok(convert_stat(s))
+        fs::fstat(&*lock_unpoisoned(&file.0))
+            .map(convert_stat)
+            .map_err(Into::into)
     }
     fn stat_at(&self, dir: &Self::Dir, component: &str, follow: bool) -> io::Result<Stat> {
         validate_component(component)?;
@@ -156,32 +156,20 @@ impl Pal for UnixPal {
         fs::renameat(old_dir.0.as_fd(), old, new_dir.0.as_fd(), new).map_err(Into::into)
     }
     fn read_dir(&self, dir: &Self::Dir) -> io::Result<Vec<String>> {
-        let mut entries = fs::Dir::read_from(dir.0.as_fd()).map_err(io::Error::from)?;
-        let mut names = Vec::new();
-        while let Some(directory_entry) = entries.read() {
-            let directory_entry = directory_entry.map_err(io::Error::from)?;
-            let bytes = directory_entry.file_name().to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
-            }
-            let name = std::str::from_utf8(bytes).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "non-UTF-8 filename is not representable by this PAL",
-                )
-            })?;
-            names.push(name.to_owned());
-        }
-        Ok(names)
+        fs::Dir::read_from(dir.0.as_fd())
+            .map_err(io::Error::from)
+            .and_then(|entries| {
+                entries
+                    .map(|entry| entry.map_err(io::Error::from).and_then(visible_name))
+                    .collect::<io::Result<Vec<Option<String>>>>()
+            })
+            .map(|names| names.into_iter().flatten().collect())
     }
     fn monotonic_time(&self) -> io::Result<Duration> {
         Ok(self.started.elapsed())
     }
     fn wall_time(&self) -> io::Result<SystemTime> {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| UNIX_EPOCH + d)
-            .map_err(io::Error::other)
+        Ok(SystemTime::now())
     }
     fn random(&self, out: &mut [u8]) -> io::Result<()> {
         rustix::rand::getrandom(out, rustix::rand::GetRandomFlags::empty())
@@ -189,6 +177,28 @@ impl Pal for UnixPal {
             .map_err(Into::into)
     }
 }
+
+/// Returns the entry name, or `None` for the `.` and `..` entries that the PAL hides.
+///
+/// Names must be UTF-8 because the PAL interface exposes `String`s; a non-UTF-8
+/// name is reported as an error rather than silently dropped.
+fn visible_name(entry: fs::DirEntry) -> io::Result<Option<String>> {
+    let bytes = entry.file_name().to_bytes();
+    if bytes == b"." || bytes == b".." {
+        return Ok(None);
+    }
+    std::str::from_utf8(bytes)
+        .map(|name| Some(name.to_owned()))
+        .map_err(non_utf8_name)
+}
+
+fn non_utf8_name(_: std::str::Utf8Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "non-UTF-8 filename is not representable by this PAL",
+    )
+}
+
 fn convert_stat(s: fs::Stat) -> Stat {
     let kind = match s.st_mode & 0o170000 {
         0o040000 => NodeKind::Directory,
@@ -197,8 +207,9 @@ fn convert_stat(s: fs::Stat) -> Stat {
         _ => NodeKind::Other,
     };
     Stat {
-        object_id: ObjectId(((s.st_dev as u128) << 64) | (s.st_ino as u128)),
+        object_id: ObjectId((u128::from(s.st_dev) << 64) | u128::from(s.st_ino)),
         kind,
-        size: s.st_size.max(0) as u64,
+        // `max(0)` makes the value non-negative, so `unsigned_abs` is the identity.
+        size: s.st_size.max(0).unsigned_abs(),
     }
 }

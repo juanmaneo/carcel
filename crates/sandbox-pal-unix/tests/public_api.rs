@@ -172,8 +172,7 @@ fn unix_pal_reports_an_invalid_root_without_entering_a_chroot() {
 
     assert_eq!(
         UnixPal::new(missing_root)
-            .err()
-            .expect("an absent root should fail to open")
+            .expect_err("an absent root should fail to open")
             .kind(),
         ErrorKind::NotFound,
         "opening an absent PAL root should return the host error",
@@ -188,29 +187,25 @@ fn unix_pal_exercises_open_seek_rename_and_operation_errors() {
 
     assert_eq!(
         pal.open_at(&root, "../escape", OpenOptions::EMPTY)
-            .err()
-            .expect("unsafe open should fail")
+            .expect_err("unsafe open should fail")
             .kind(),
         ErrorKind::InvalidInput
     );
     assert_eq!(
         pal.open_dir_at(&root, "missing")
-            .err()
-            .expect("opening a missing directory should fail")
+            .expect_err("opening a missing directory should fail")
             .kind(),
         ErrorKind::NotFound
     );
     assert_eq!(
         pal.open_dir_at(&root, "bad/name")
-            .err()
-            .expect("an unsafe directory component should fail")
+            .expect_err("an unsafe directory component should fail")
             .kind(),
         ErrorKind::InvalidInput
     );
     assert_eq!(
         pal.open_at(&root, "missing", OpenOptions::read_only())
-            .err()
-            .expect("opening a missing file should fail")
+            .expect_err("opening a missing file should fail")
             .kind(),
         ErrorKind::NotFound
     );
