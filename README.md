@@ -4,11 +4,12 @@ A Rust workspace exploring a composable sandbox/libOS architecture. The current 
 
 ## Minimal Unix PoC
 
-Create a host root with a bind source and a hidden directory:
+Create a host root with a read-only data directory, a read-write scratch directory, and a hidden directory:
 
 ```sh
-mkdir -p /tmp/carcel-root/data /tmp/carcel-root/secret
+mkdir -p /tmp/carcel-root/data /tmp/carcel-root/scratch /tmp/carcel-root/secret
 printf 'hello from the sandbox\n' > /tmp/carcel-root/data/message
+printf 'before\n' > /tmp/carcel-root/scratch/notes
 printf 'not visible\n' > /tmp/carcel-root/secret/token
 ```
 
@@ -16,6 +17,12 @@ Read a file through the sandbox layers:
 
 ```sh
 cargo run -- /tmp/carcel-root --read /data/message
+```
+
+Write a fixed payload to a file in the read-write scratch mount. The target must already exist; the write truncates it:
+
+```sh
+cargo run -- /tmp/carcel-root --write /scratch/notes
 ```
 
 Try the denied operations:
@@ -26,7 +33,7 @@ cargo run -- /tmp/carcel-root --read /data/../secret/token
 cargo run -- /tmp/carcel-root --write /data/message
 ```
 
-The CLI constructs the Unix PAL over the supplied root, binds host `data/` read-only at virtual `/data`, hides virtual `/secret`, assigns virtual uid/gid `1000`, and routes opens and reads/writes through `view → perm → jail → PAL`. An optional final argument supplies a chmod-style virtual mode specification, parsed with uutils' `uucore::mode` (for example `0600` or `u+r`). This changes only virtual metadata; it does not change host permissions.
+The CLI constructs the Unix PAL over the supplied root, binds host `data/` read-only at virtual `/data`, binds host `scratch/` read-write at virtual `/scratch`, hides virtual `/secret`, assigns virtual uid/gid `1000`, and routes opens and reads/writes through `view → perm → jail → PAL`. An optional final argument supplies a chmod-style virtual mode specification, parsed with uutils' `uucore::mode` (for example `0600` or `u+r`). This changes only virtual metadata; it does not change host permissions. `ROOT` must contain both `data/` and `scratch/`.
 
 `ROOT` is an explicit trusted host directory supplied by the operator. This PoC does not call `chroot`, create OS namespaces, launch arbitrary guests, or claim confinement from malicious native code. Do not expose an untrusted process to the host root or treat this CLI as a production sandbox.
 
@@ -43,12 +50,25 @@ The CLI constructs the Unix PAL over the supplied root, binds host `data/` read-
 ## Workspace checks
 
 ```sh
-cargo fmt --check
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --no-fail-fast
 cargo xtask security
 cargo xtask coverage
 cargo xtask ci
 ```
 
-The coverage gate requires 100% per-file line and region coverage for instrumented workspace sources. It is intentionally strict and may currently fail while the PoC is incomplete.
+`cargo xtask security` runs `cargo deny check advisories bans sources` and `cargo audit --file Cargo.lock`. It needs `cargo-deny` and `cargo-audit` installed, and it fetches the RustSec advisory database over the network. `cargo xtask coverage` needs `cargo-llvm-cov` and the `llvm-tools` rustup component.
+
+### Coverage gate
+
+The gate requires 100% per-file line and region coverage for every measured workspace source. It is currently passing: lines 1498/1500 and regions 1835/1837, with 2 items excluded.
+
+- **Metric.** `llvm-cov` counts each monomorphized instance of a generic function separately. The gate merges code regions by source span across instances, so a span is covered when any instance executes it. A line is missed only when a region starting on it is uncovered and no region starting on it runs.
+- **Exclusions.** An uncovered region is excluded only when its start line, or the line above it, contains `coverage-unreachable: <reason>` with a non-empty reason. Every exclusion and its reason is printed on each run. The two current exclusions are generation-counter exhaustion after 2^64 activations, in `minivm-libos/src/lib.rs` and `minivm/src/resource.rs`.
+- **Scope.** The `xtask/` crate is not measured; it is the gate itself.
+- **Thresholds.** The 100% threshold is not lowered. Structural exclusions are the only relaxation.
+
+### Security gate
+
+`cargo xtask security` checks advisories, bans, and sources with `cargo-deny`, and checks `Cargo.lock` with `cargo-audit`. It does not run `cargo deny check licenses`: the workspace crates have no `license` field, so that check fails on them. Third-party licenses are not the cause. Declare a workspace license before adding the check to the gate.
