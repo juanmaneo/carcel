@@ -330,3 +330,31 @@ fn zero_tracking_capacity_is_reported_without_allocating_frames() {
         "a zero-capacity pool should reject allocations explicitly"
     );
 }
+
+#[test]
+fn released_capacity_does_not_hide_physical_exhaustion() {
+    let one_frame = [MemoryRegion {
+        start: 0x1000,
+        length: FRAME_SIZE,
+        kind: RegionKind::Usable,
+    }];
+    let mut pool = FramePool::<2>::new(ResourceDomainId::new(10), &one_frame)
+        .expect("one aligned usable frame should create a pool");
+
+    let grant = pool
+        .allocate()
+        .expect("the only physical frame should be allocated");
+    pool.release(&grant)
+        .expect("the active grant should be returned to the pool");
+    let reused = pool
+        .allocate()
+        .expect("a released tracking slot should be reusable");
+
+    assert_eq!(reused.start(), grant.start());
+    assert_ne!(reused, grant, "reuse should issue a fresh generation");
+    assert_eq!(
+        pool.allocate(),
+        Err(FramePoolError::Exhausted),
+        "an available tracking slot cannot provide another physical frame"
+    );
+}
