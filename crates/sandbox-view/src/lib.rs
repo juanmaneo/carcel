@@ -26,15 +26,17 @@ pub struct ViewConfig {
     directives: Vec<ViewDirective>,
 }
 
+// Paths stay as raw text until `Sandbox::with_config`, so builders and bwrap
+// options share one validation point and builders never need a fallible call.
 #[derive(Clone, Debug)]
 enum ViewDirective {
     Bind {
-        source: VirtualPath,
-        target: VirtualPath,
+        source: String,
+        target: String,
         read_only: bool,
     },
-    Hide(VirtualPath),
-    ReadOnly(VirtualPath),
+    Hide(String),
+    ReadOnly(String),
 }
 
 impl ViewConfig {
@@ -58,11 +60,11 @@ impl ViewConfig {
                         .get(index + 1)
                         .ok_or_else(|| config_error("missing bind target"))?;
                     index += 2;
-                    let source = VirtualPath::parse(source)?;
-                    let target = VirtualPath::parse(target)?;
+                    VirtualPath::parse(source)?;
+                    VirtualPath::parse(target)?;
                     config.directives.push(ViewDirective::Bind {
-                        source,
-                        target,
+                        source: source.to_owned(),
+                        target: target.to_owned(),
                         read_only: option == "--ro-bind",
                     });
                 }
@@ -71,11 +73,11 @@ impl ViewConfig {
                         .get(index)
                         .ok_or_else(|| config_error("missing path argument"))?;
                     index += 1;
-                    let path = VirtualPath::parse(path)?;
+                    VirtualPath::parse(path)?;
                     config.directives.push(if option == "--hide" {
-                        ViewDirective::Hide(path)
+                        ViewDirective::Hide(path.to_owned())
                     } else {
-                        ViewDirective::ReadOnly(path)
+                        ViewDirective::ReadOnly(path.to_owned())
                     });
                 }
                 other => {
@@ -89,31 +91,38 @@ impl ViewConfig {
         Ok(config)
     }
 
-    pub fn bind(&mut self, source: VirtualPath, target: VirtualPath) -> &mut Self {
+    /// Adds a writable bind of `source` (beneath the PAL root) at `target`.
+    /// Paths are validated by [`Sandbox::with_config`].
+    pub fn bind(&mut self, source: &str, target: &str) -> &mut Self {
         self.directives.push(ViewDirective::Bind {
-            source,
-            target,
+            source: source.to_owned(),
+            target: target.to_owned(),
             read_only: false,
         });
         self
     }
 
-    pub fn read_only_bind(&mut self, source: VirtualPath, target: VirtualPath) -> &mut Self {
+    /// Adds a read-only bind of `source` (beneath the PAL root) at `target`.
+    /// Paths are validated by [`Sandbox::with_config`].
+    pub fn read_only_bind(&mut self, source: &str, target: &str) -> &mut Self {
         self.directives.push(ViewDirective::Bind {
-            source,
-            target,
+            source: source.to_owned(),
+            target: target.to_owned(),
             read_only: true,
         });
         self
     }
 
-    pub fn hide(&mut self, path: VirtualPath) -> &mut Self {
-        self.directives.push(ViewDirective::Hide(path));
+    /// Adds a hidden virtual path. Paths are validated by [`Sandbox::with_config`].
+    pub fn hide(&mut self, path: &str) -> &mut Self {
+        self.directives.push(ViewDirective::Hide(path.to_owned()));
         self
     }
 
-    pub fn read_only(&mut self, path: VirtualPath) -> &mut Self {
-        self.directives.push(ViewDirective::ReadOnly(path));
+    /// Adds a read-only virtual path. Paths are validated by [`Sandbox::with_config`].
+    pub fn read_only(&mut self, path: &str) -> &mut Self {
+        self.directives
+            .push(ViewDirective::ReadOnly(path.to_owned()));
         self
     }
 }
@@ -186,18 +195,20 @@ impl<P: Pal> Sandbox<P> {
         for directive in config.directives {
             match directive {
                 ViewDirective::Bind {
-                    source,
-                    target,
+                    source: source_text,
+                    target: target_text,
                     read_only,
                 } => {
+                    let source = VirtualPath::parse(&source_text)?;
+                    let target = VirtualPath::parse(&target_text)?;
                     let mut dir = sandbox.root.dir.clone();
                     for component in source.components() {
                         dir = sandbox.pal.open_dir_at(&dir, component)?;
                     }
                     sandbox.bind(target, dir, read_only);
                 }
-                ViewDirective::Hide(path) => sandbox.hide(path),
-                ViewDirective::ReadOnly(path) => sandbox.set_read_only(path),
+                ViewDirective::Hide(path) => sandbox.hide(VirtualPath::parse(&path)?),
+                ViewDirective::ReadOnly(path) => sandbox.set_read_only(VirtualPath::parse(&path)?),
             }
         }
         Ok(sandbox)
@@ -312,6 +323,25 @@ impl<P: Pal> Sandbox<P> {
         let written = self.pal.write(&file.inner, buf)?;
         *lock_unpoisoned(&file.size) = current.saturating_add(written as u64);
         Ok(written)
+    }
+
+    /// Writes all of `buf` to a file opened by this sandbox, retrying short writes.
+    ///
+    /// # Errors
+    /// Errors from [`Sandbox::write`] are propagated. A PAL that accepts zero bytes
+    /// returns [`io::ErrorKind::WriteZero`] instead of looping forever.
+    pub fn write_all(&self, file: &SandboxFile<P::File>, mut buf: &[u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let written = self.write(file, buf)?;
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "PAL accepted zero bytes for a non-empty write",
+                ));
+            }
+            buf = &buf[written..];
+        }
+        Ok(())
     }
 
     fn lookup(&self, path: &VirtualPath) -> io::Result<&Metadata> {

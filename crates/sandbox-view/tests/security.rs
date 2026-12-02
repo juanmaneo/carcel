@@ -752,7 +752,7 @@ fn root_paths_are_denied_before_pal_calls() {
 fn opening_a_mount_root_returns_not_found_without_pal_calls() {
     let pal = fake_pal();
     let mut config = ViewConfig::default();
-    config.bind(path("/"), path("/mapped"));
+    config.bind("/", "/mapped");
     let mut view = Sandbox::with_config(
         pal.clone(),
         Credentials {
@@ -784,7 +784,7 @@ fn opening_a_mount_root_returns_not_found_without_pal_calls() {
 fn missing_intermediate_mounted_directories_propagate_pal_errors() {
     let pal = fake_pal();
     let mut config = ViewConfig::default();
-    config.bind(path("/"), path("/mapped"));
+    config.bind("/", "/mapped");
     let mut view = Sandbox::with_config(
         pal.clone(),
         Credentials {

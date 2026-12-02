@@ -15,6 +15,7 @@ use std::{
 enum Fault {
     Stat,
     Write,
+    ZeroWrite,
 }
 
 /// Test-only PAL decorator. It forwards every call to the fake PAL and fails
@@ -72,6 +73,9 @@ impl Pal for FaultyPal {
     }
     fn write(&self, file: &Self::File, buf: &[u8]) -> io::Result<usize> {
         self.check(Fault::Write, "write")?;
+        if self.fault == Some(Fault::ZeroWrite) {
+            return Ok(0);
+        }
         self.inner.write(file, buf)
     }
     fn seek(&self, file: &Self::File, position: PalSeekFrom) -> io::Result<u64> {
@@ -179,5 +183,51 @@ fn write_propagates_pal_write_failure() {
         error.kind(),
         io::ErrorKind::TimedOut,
         "the PAL write error kind should reach the caller unchanged"
+    );
+}
+
+#[test]
+fn write_all_propagates_pal_write_failure() {
+    let view = faulty_sandbox(Fault::Write);
+    let file = view
+        .open(
+            &path("/file"),
+            OpenOptions {
+                read: true,
+                write: true,
+                ..OpenOptions::EMPTY
+            },
+        )
+        .expect("open should succeed because the injected fault only affects write");
+    let error = view
+        .write_all(&file, b"new")
+        .expect_err("write_all should fail when the PAL write fails");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::TimedOut,
+        "the PAL write error kind should reach the write_all caller unchanged"
+    );
+}
+
+#[test]
+fn write_all_rejects_zero_progress_from_the_pal() {
+    let view = faulty_sandbox(Fault::ZeroWrite);
+    let file = view
+        .open(
+            &path("/file"),
+            OpenOptions {
+                read: true,
+                write: true,
+                ..OpenOptions::EMPTY
+            },
+        )
+        .expect("open should succeed because the injected fault only affects write");
+    let error = view
+        .write_all(&file, b"new")
+        .expect_err("write_all should not loop when the PAL makes no progress");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::WriteZero,
+        "zero progress should be reported as WriteZero"
     );
 }

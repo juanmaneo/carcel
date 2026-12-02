@@ -256,9 +256,7 @@ fn bwrap_parser_rejects_missing_arguments_and_invalid_targets() {
 fn config_bind_builder_applies_bind_and_read_only_directives() {
     let (pal, _) = fake_fixture();
     let mut config = ViewConfig::default();
-    config
-        .bind(path("data"), path("/mapped"))
-        .read_only(path("/mapped"));
+    config.bind("data", "/mapped").read_only("/mapped");
     let mut sandbox = Sandbox::with_config(pal.clone(), credentials(), Limits::default(), config)
         .expect("valid builder directives should construct a sandbox");
     sandbox.set_metadata(path("/mapped"), metadata(0o711));
@@ -297,7 +295,7 @@ fn config_bind_builder_propagates_missing_and_non_directory_sources() {
         ("/data/allowed", io::ErrorKind::NotADirectory),
     ] {
         let mut config = ViewConfig::default();
-        config.bind(path(source), path("/mapped"));
+        config.bind(source, "/mapped");
         assert_eq!(
             Sandbox::with_config(pal.clone(), credentials(), Limits::default(), config)
                 .err()
@@ -338,9 +336,9 @@ fn read_only_bind_hide_and_read_only_builders_apply() {
     let (pal, _) = fake_fixture();
     let mut config = ViewConfig::default();
     config
-        .read_only_bind(path("data"), path("/mapped"))
-        .hide(path("/secret"))
-        .read_only(path("/mapped"));
+        .read_only_bind("data", "/mapped")
+        .hide("/secret")
+        .read_only("/mapped");
     let mut sandbox = Sandbox::with_config(pal.clone(), credentials(), Limits::default(), config)
         .expect("valid read-only builder directives should construct a sandbox");
     sandbox.set_metadata(path("/mapped"), metadata(0o711));
@@ -409,4 +407,27 @@ fn sandbox_construction_propagates_root_handle_errors() {
         "with_config should propagate the initial root handle error"
     );
     fs::remove_file(root).expect("file root fixture should be removed");
+}
+
+#[test]
+fn config_builders_reject_invalid_paths_at_construction() {
+    let (pal, _) = fake_fixture();
+    let mut bind_source = ViewConfig::default();
+    bind_source.bind("../escape", "/mapped");
+    let mut bind_target = ViewConfig::default();
+    bind_target.read_only_bind("data", "/mapped/../escape");
+    let mut hide = ViewConfig::default();
+    hide.hide("../secret");
+    let mut read_only = ViewConfig::default();
+    read_only.read_only("/data/../secret");
+    for config in [bind_source, bind_target, hide, read_only] {
+        assert_eq!(
+            Sandbox::with_config(pal.clone(), credentials(), Limits::default(), config)
+                .err()
+                .expect("invalid directive paths should fail construction")
+                .kind(),
+            io::ErrorKind::InvalidInput,
+            "invalid directive paths should be rejected with InvalidInput"
+        );
+    }
 }
