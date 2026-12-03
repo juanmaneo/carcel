@@ -17,6 +17,7 @@ members = [
     "crates/sandbox-broker",
     "crates/sandbox-wire",
     "crates/sandbox-run",
+    "crates/sandbox-hal",
     "crates/minivm",
     "crates/minivm-libos",
     "xtask",
@@ -34,3 +35,6 @@ sandbox-view = { path = "crates/sandbox-view", version = "0.1.0" }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sandbox-hal = { path = "crates/sandbox-hal", version = "0.1.0" }

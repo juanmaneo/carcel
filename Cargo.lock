@@ -62,6 +62,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 name = "carcel"
 version = "0.1.0"
 dependencies = [
+ "sandbox-hal",
  "sandbox-jail",
  "sandbox-pal",
  "sandbox-pal-unix",
@@ -440,6 +441,13 @@ version = "0.1.0"
 dependencies = [
  "sandbox-pal",
  "sandbox-types",
+]
+
+[[package]]
+name = "sandbox-hal"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

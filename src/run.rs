@@ -64,6 +64,7 @@ pub fn enter(arguments: impl Iterator<Item = OsString>) -> io::Result<i32> {
     let (directives, program) = parse(arguments)?;
     let plan = build_plan(&directives)?;
     enter_namespace(&plan, &new_root)?;
+    sandbox_hal::close_inherited_descriptors()?;
 
     let mut program = program.into_iter();
     let guest = program.next().ok_or_else(usage)?;
