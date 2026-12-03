@@ -145,6 +145,14 @@ impl<const N: usize> AddressSpace<N> {
         self.length == 0
     }
 
+    /// Iterate over the current mappings in their fixed-slot order.
+    ///
+    /// The iterator copies bounded mapping metadata and allocates no memory. Backends can
+    /// use it to synchronize their hardware page tables with this policy record.
+    pub fn mappings(&self) -> impl Iterator<Item = PageMapping> + '_ {
+        self.mappings.iter().flatten().copied()
+    }
+
     /// Map an exokernel page grant at a virtual page.
     ///
     /// # Errors

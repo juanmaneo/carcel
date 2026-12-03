@@ -46,6 +46,37 @@ fn virtual_pages_require_frame_alignment() {
 }
 
 #[test]
+fn address_space_mapping_iterator_tracks_live_slots_after_unmap() {
+    let (first_page, second_page, _) = allocated_pages();
+    let first_virtual_page = VirtualPage::new(0x4000).expect("first page address is aligned");
+    let second_virtual_page = VirtualPage::new(0x5000).expect("second page address is aligned");
+    let mut address_space = AddressSpace::<2>::new();
+
+    assert_eq!(address_space.mappings().count(), 0);
+    address_space
+        .map(first_virtual_page, first_page, MappingPermissions::ReadOnly)
+        .expect("first mapping should be accepted");
+    address_space
+        .map(
+            second_virtual_page,
+            second_page,
+            MappingPermissions::ReadWrite,
+        )
+        .expect("second mapping should be accepted");
+    let expected_mapping = address_space
+        .mapping(second_virtual_page)
+        .expect("second mapping should be retrievable");
+    assert_eq!(address_space.mappings().count(), 2);
+
+    address_space
+        .unmap(first_virtual_page)
+        .expect("first mapping should be removable");
+    let mut current_mappings = address_space.mappings();
+    assert_eq!(current_mappings.next(), Some(expected_mapping));
+    assert_eq!(current_mappings.next(), None);
+}
+
+#[test]
 fn mappings_enforce_access_permissions_and_preserve_metadata() {
     let (read_only_page, read_write_page, read_execute_page) = allocated_pages();
     let read_only_virtual_page =
