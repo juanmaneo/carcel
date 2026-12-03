@@ -380,6 +380,20 @@ fn unix_pal_rejects_directory_entries_that_are_not_utf8() {
 }
 
 #[test]
+fn unix_pal_fills_a_large_random_buffer() {
+    let test_root = TestRoot::create();
+    let pal = UnixPal::new(test_root.path()).expect("the temporary root should open");
+    let mut bytes = vec![0; 1_048_576];
+
+    pal.random(&mut bytes)
+        .expect("the PAL should fill a large random buffer");
+    assert!(
+        bytes.iter().any(|byte| *byte != 0),
+        "random output should not consist entirely of zero bytes",
+    );
+}
+
+#[test]
 fn unix_pal_object_ids_are_stable_across_stat_and_rename_and_distinct_per_file() {
     let test_root = TestRoot::create();
     let pal = UnixPal::new(test_root.path()).expect("the temporary root should open");

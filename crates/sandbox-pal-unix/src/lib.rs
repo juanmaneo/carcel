@@ -172,9 +172,9 @@ impl Pal for UnixPal {
         Ok(SystemTime::now())
     }
     fn random(&self, out: &mut [u8]) -> io::Result<()> {
-        rustix::rand::getrandom(out, rustix::rand::GetRandomFlags::empty())
-            .map(|_| ())
-            .map_err(Into::into)
+        // Unlike rustix's Linux-only getrandom, the device also works on macOS.
+        // read_exact prevents a short read from being reported as success.
+        File::open("/dev/urandom").and_then(|mut device| device.read_exact(out))
     }
 }
 
