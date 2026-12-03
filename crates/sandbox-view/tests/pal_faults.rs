@@ -107,6 +107,9 @@ impl Pal for FaultyPal {
     fn read_dir(&self, dir: &Self::Dir) -> io::Result<Vec<String>> {
         self.inner.read_dir(dir)
     }
+    fn sleep(&self, duration: Duration) -> io::Result<()> {
+        self.inner.sleep(duration)
+    }
     fn monotonic_time(&self) -> io::Result<Duration> {
         self.inner.monotonic_time()
     }

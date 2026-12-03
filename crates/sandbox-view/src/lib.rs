@@ -1,5 +1,5 @@
 use sandbox_jail::HandlePermit;
-use sandbox_jail::{Limits, Quota};
+use sandbox_jail::{Limits, NetworkPolicy, Quota, SleepPolicy};
 use sandbox_pal::Pal;
 use sandbox_perm::check;
 use sandbox_types::{
@@ -8,7 +8,9 @@ use sandbox_types::{
 use std::{
     collections::{HashMap, HashSet},
     fmt, io,
+    net::SocketAddr,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 #[derive(Clone)]
@@ -161,6 +163,8 @@ pub struct Sandbox<P: Pal> {
     credentials: Credentials,
     limits: Limits,
     quota: Quota,
+    network: NetworkPolicy,
+    sleep_policy: SleepPolicy,
 }
 
 impl<P: Pal> Sandbox<P> {
@@ -181,7 +185,48 @@ impl<P: Pal> Sandbox<P> {
             credentials,
             limits,
             quota: Quota::default(),
+            // Fail closed: a sandbox without explicit policy has no network and no sleeps.
+            network: NetworkPolicy::default(),
+            sleep_policy: SleepPolicy::new(Duration::ZERO),
         })
+    }
+
+    /// Replaces the network allowlist. The default denies every connection.
+    #[must_use]
+    pub fn with_network(mut self, network: NetworkPolicy) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// Replaces the sleep limit. The default permits only zero-length sleeps.
+    #[must_use]
+    pub fn with_sleep(mut self, sleep: SleepPolicy) -> Self {
+        self.sleep_policy = sleep;
+        self
+    }
+
+    /// Checks the network policy for a connection to `addr`. Each check consumes one operation.
+    ///
+    /// Socket I/O is not yet available through the PAL, so a permitted connection only
+    /// records the decision.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::PermissionDenied`] when `addr` is not allowlisted, or the
+    /// operation quota error when the lifetime operation budget is spent.
+    pub fn connect(&self, addr: SocketAddr) -> io::Result<()> {
+        self.quota.check_operation(&self.limits)?;
+        self.network.check_connect(addr).map_err(io::Error::from)
+    }
+
+    /// Sleeps for `duration` through the PAL when the sleep policy permits it.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::PermissionDenied`] when `duration` exceeds the sleep limit, so the
+    /// PAL is never called. Operation quota and PAL failures are propagated.
+    pub fn sleep(&self, duration: Duration) -> io::Result<()> {
+        self.quota.check_operation(&self.limits)?;
+        self.sleep_policy.check_sleep(duration)?;
+        self.pal.sleep(duration)
     }
 
     /// Constructs a sandbox and applies view directives using only PAL handles.

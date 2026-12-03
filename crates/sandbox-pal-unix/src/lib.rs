@@ -165,6 +165,10 @@ impl Pal for UnixPal {
             })
             .map(|names| names.into_iter().flatten().collect())
     }
+    fn sleep(&self, duration: Duration) -> io::Result<()> {
+        std::thread::sleep(duration);
+        Ok(())
+    }
     fn monotonic_time(&self) -> io::Result<Duration> {
         Ok(self.started.elapsed())
     }

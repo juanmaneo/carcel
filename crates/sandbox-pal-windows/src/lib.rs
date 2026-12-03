@@ -32,6 +32,9 @@ impl Pal for WindowsPal {
     fn open_dir_at(&self, _: &Self::Dir, _: &str) -> io::Result<Self::Dir> {
         unsupported()
     }
+    fn sleep(&self, _: Duration) -> io::Result<()> {
+        unsupported()
+    }
     fn read(&self, _: &Self::File, _: &mut [u8]) -> io::Result<usize> {
         unsupported()
     }

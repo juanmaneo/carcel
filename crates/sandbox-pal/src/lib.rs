@@ -32,6 +32,7 @@ pub trait Pal: Send + Sync + 'static {
         new_component: &str,
     ) -> io::Result<()>;
     fn read_dir(&self, dir: &Self::Dir) -> io::Result<Vec<String>>;
+    fn sleep(&self, duration: Duration) -> io::Result<()>;
     fn monotonic_time(&self) -> io::Result<Duration>;
     fn wall_time(&self) -> io::Result<SystemTime>;
     fn random(&self, out: &mut [u8]) -> io::Result<()>;

@@ -310,6 +310,11 @@ impl Pal for FakePal {
         Ok(lock_unpoisoned(&dir.0).children.keys().cloned().collect())
     }
 
+    fn sleep(&self, _duration: Duration) -> io::Result<()> {
+        self.count();
+        Ok(())
+    }
+
     fn monotonic_time(&self) -> io::Result<Duration> {
         Ok(Duration::ZERO)
     }
