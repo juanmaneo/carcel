@@ -206,8 +206,10 @@ fn convert_stat(s: fs::Stat) -> Stat {
         0o120000 => NodeKind::Symlink,
         _ => NodeKind::Other,
     };
+    // Widen signed and unsigned device IDs without losing bits before packing.
+    let device = u128::from_ne_bytes((i128::from(s.st_dev) << 64).to_ne_bytes());
     Stat {
-        object_id: ObjectId((u128::from(s.st_dev) << 64) | u128::from(s.st_ino)),
+        object_id: ObjectId(device | u128::from(s.st_ino)),
         kind,
         // `max(0)` makes the value non-negative, so `unsigned_abs` is the identity.
         size: s.st_size.max(0).unsigned_abs(),

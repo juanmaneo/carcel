@@ -378,3 +378,45 @@ fn unix_pal_rejects_directory_entries_that_are_not_utf8() {
         ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn unix_pal_object_ids_are_stable_across_stat_and_rename_and_distinct_per_file() {
+    let test_root = TestRoot::create();
+    let pal = UnixPal::new(test_root.path()).expect("the temporary root should open");
+    let root = pal.root_dir().expect("the root handle should open");
+    let create = OpenOptions {
+        read: true,
+        write: true,
+        create: true,
+        truncate: false,
+    };
+    let first = pal
+        .open_at(&root, "first", create)
+        .expect("first should be created");
+    let second = pal
+        .open_at(&root, "second", create)
+        .expect("second should be created");
+
+    let first_id = pal.stat(&first).expect("first should stat").object_id;
+    assert_eq!(
+        pal.stat_at(&root, "first", false)
+            .expect("first should stat by name")
+            .object_id,
+        first_id,
+        "stat and stat_at should report the same object id",
+    );
+    assert_ne!(
+        pal.stat(&second).expect("second should stat").object_id,
+        first_id,
+        "distinct files should have distinct object ids",
+    );
+    pal.rename_at(&root, "first", &root, "moved")
+        .expect("rename should succeed");
+    assert_eq!(
+        pal.stat_at(&root, "moved", false)
+            .expect("moved should stat")
+            .object_id,
+        first_id,
+        "rename should preserve the object id",
+    );
+}
