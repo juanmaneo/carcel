@@ -130,6 +130,13 @@ impl<'a> Kernel<'a> {
         self.usable_memory_bytes
     }
 
+    /// Validate `boot_info` and record it as the application's boot information.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BootError::InvalidState`] unless the kernel is in its reset state. Otherwise
+    /// returns the first validation error for the magic, ABI version, or memory map, including
+    /// [`BootError::NoUsableMemory`] when no region is usable.
     pub fn initialize(&mut self, boot_info: BootInfo<'a>) -> Result<(), BootError> {
         if !matches!(self.phase, KernelPhase::Reset) {
             return Err(BootError::InvalidState);
@@ -142,6 +149,11 @@ impl<'a> Kernel<'a> {
 
     /// Initializes the platform, runs one application, then requests shutdown.
     /// Any platform or application error puts the kernel into `Faulted` state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunError::InvalidState`] unless the kernel is ready, and otherwise the
+    /// [`RunError`] variant describing which platform or application step failed.
     pub fn run<P, F>(
         &mut self,
         platform: &mut P,
@@ -201,10 +213,13 @@ fn validate_boot_info(info: &BootInfo<'_>) -> Result<u64, BootError> {
 
     let mut usable_memory_bytes = 0u64;
     for (index, region) in info.memory.iter().enumerate() {
-        if region.length == 0 || region.start.checked_add(region.length).is_none() {
+        if region.length == 0 {
             return Err(BootError::InvalidMemoryRegion);
         }
-        let end = region.start + region.length;
+        let end = region
+            .start
+            .checked_add(region.length)
+            .ok_or(BootError::InvalidMemoryRegion)?;
         for other in &info.memory[index + 1..] {
             if other.length == 0 {
                 return Err(BootError::InvalidMemoryRegion);
@@ -217,10 +232,10 @@ fn validate_boot_info(info: &BootInfo<'_>) -> Result<u64, BootError> {
                 return Err(BootError::OverlappingMemoryRegions);
             }
         }
-        // Every pair of regions up to this index has been checked for overlap, and each
-        // region ends at or below u64::MAX, so the running total cannot exceed u64::MAX.
         if region.kind == RegionKind::Usable {
-            usable_memory_bytes += region.length;
+            usable_memory_bytes = usable_memory_bytes
+                .checked_add(region.length)
+                .ok_or(BootError::InvalidMemoryRegion)?;
         }
     }
     if usable_memory_bytes == 0 {
