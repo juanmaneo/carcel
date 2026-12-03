@@ -175,7 +175,9 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
             .read(handle, offset, output)
             .map_err(DescriptorError::Namespace)?;
         // MountTable guarantees bytes_read <= output.len(), whose maximum offset was checked above.
-        slot.offset = offset + bytes_read as u64;
+        slot.offset = offset
+            .checked_add(bytes_read as u64)
+            .ok_or(DescriptorError::InvalidSeek)?;
         Ok(bytes_read)
     }
 
@@ -213,7 +215,9 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
             .write(handle, offset, input)
             .map_err(DescriptorError::Namespace)?;
         // MountTable guarantees bytes_written <= input.len(), whose maximum offset was checked above.
-        slot.offset = offset + bytes_written as u64;
+        slot.offset = offset
+            .checked_add(bytes_written as u64)
+            .ok_or(DescriptorError::InvalidSeek)?;
         Ok(bytes_written)
     }
 
@@ -238,7 +242,7 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
             SeekFrom::Start(offset) => offset,
             SeekFrom::Current(delta) if delta >= 0 => slot
                 .offset
-                .checked_add(delta as u64)
+                .checked_add(delta.unsigned_abs())
                 .ok_or(DescriptorError::InvalidSeek)?,
             SeekFrom::Current(delta) => slot
                 .offset
