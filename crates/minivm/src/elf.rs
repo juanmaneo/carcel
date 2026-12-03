@@ -73,8 +73,8 @@ pub enum ElfError {
 /// A validated ELF64 x86_64 executable image.
 ///
 /// The parser accepts static `ET_EXEC` images with bounded program headers and
-/// non-overlapping, non-W+X `PT_LOAD` segments. It does not parse Xen PVH notes,
-/// apply relocations, map memory, or enter guest code.
+/// non-overlapping, non-W+X `PT_LOAD` segments. It recognizes the Xen PVH
+/// physical-entry note but does not apply relocations, map memory, or enter guest code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ElfImage<'a> {
     entry: u64,
