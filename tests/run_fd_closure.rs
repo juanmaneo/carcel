@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -58,11 +60,11 @@ fn guest_cannot_read_an_inherited_file_descriptor() {
     let output = run_with_inherited_descriptor(&descriptor_path);
     fs::remove_file(&descriptor_path).expect("test should remove its descriptor fixture");
 
-    if namespace_was_denied(&output) {
-        eprintln!("skipped: unprivileged user namespaces are unavailable");
-        return;
-    }
-
+    assert!(
+        !namespace_was_denied(&output),
+        "unprivileged user namespaces are required to run this test; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(
         output.status.code() == Some(42),
         "the guest's read from the inherited descriptor should fail: {output:?}"

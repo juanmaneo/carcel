@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -11,6 +13,8 @@ const SYSTEM_BINDS: [(&str, &str); 4] = [
     ("/lib", "/lib"),
     ("/lib64", "/lib64"),
 ];
+
+const GUEST_STARTED: &[u8] = b"guest-started\n";
 
 fn fixture() -> PathBuf {
     let timestamp = SystemTime::now()
@@ -35,15 +39,20 @@ fn remove_fixture(root: &Path) {
     fs::remove_dir_all(root).expect("test should remove its fixture root");
 }
 
+/// Prefixes `script` with a marker that is printed only once the guest shell has started, so a
+/// probe that fails cannot be mistaken for a guest that never ran.
+fn after_start(script: &str) -> String {
+    format!("printf 'guest-started\\n'; {script}")
+}
+
 /// Runs `carcel run` with the bind directives, the system directories, and `script` under
-/// `/bin/sh`. Returns `None` when the host denies unprivileged user namespaces, so that the
-/// test skips instead of failing for an environment reason.
-fn run_sh(root: &Path, script: &str) -> Option<Output> {
+/// `/bin/sh`.
+fn run_sh(root: &Path, script: &str) -> Output {
     run_program_with_env(root, "/bin/sh", &["-c", script], None)
 }
 
-fn run_sh_with_env(root: &Path, script: &str, host_env: Option<(&str, &str)>) -> Option<Output> {
-    run_program_with_env(root, "/bin/sh", &["-c", script], host_env)
+fn run_sh_with_env(root: &Path, script: &str, host_env: (&str, &str)) -> Output {
+    run_program_with_env(root, "/bin/sh", &["-c", script], Some(host_env))
 }
 
 fn run_program_with_env(
@@ -51,7 +60,7 @@ fn run_program_with_env(
     guest: &str,
     arguments: &[&str],
     host_env: Option<(&str, &str)>,
-) -> Option<Output> {
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_carcel"));
     if let Some((name, value)) = host_env {
         command.env(name, value);
@@ -76,17 +85,23 @@ fn run_program_with_env(
         .arg(guest)
         .args(arguments)
         .stdin(Stdio::null());
-    let output = command
+    command
         .output()
-        .expect("test should be able to start the carcel binary");
-    if is_namespace_denied(&output) {
-        return None;
-    }
-    Some(output)
+        .expect("test should be able to start the carcel binary")
+}
+
+/// Fails the test when the host denies unprivileged user namespaces. In that case the guest
+/// never runs, so the assertions would pass for the wrong reason.
+fn require_namespaces(output: &Output) {
+    assert!(
+        !is_namespace_denied(output),
+        "unprivileged user namespaces are required to run these tests; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// `unshare(1)` prints this prefix when the kernel refuses the namespace request, before the
-/// guest is ever started. Only this exact failure is treated as an environment skip.
+/// guest is ever started.
 fn is_namespace_denied(output: &Output) -> bool {
     !output.status.success()
         && String::from_utf8_lossy(&output.stderr).contains("unshare: unshare failed")
@@ -95,20 +110,17 @@ fn is_namespace_denied(output: &Output) -> bool {
 #[test]
 fn guest_reads_a_read_only_bind() {
     let root = fixture();
-    let output = run_sh(&root, "cat /data/message");
+    let output = run_sh(&root, &after_start("cat /data/message"));
     remove_fixture(&root);
-    let Some(output) = output else {
-        eprintln!("skipped: unprivileged user namespaces are unavailable");
-        return;
-    };
+    require_namespaces(&output);
     assert!(
         output.status.success(),
         "the guest should read the bound file; stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        output.stdout, b"hello from the sandbox\n",
-        "the guest should read the exact bound file contents"
+        output.stdout, b"guest-started\nhello from the sandbox\n",
+        "the guest should run and read the exact bound file contents"
     );
 }
 
@@ -116,20 +128,16 @@ fn guest_reads_a_read_only_bind() {
 fn guest_cannot_see_host_paths_outside_the_binds() {
     let root = fixture();
     let host_path = root.join("secret/token");
-    let script = format!("cat {}", host_path.display());
-    let output = run_sh(&root, &script);
+    let output = run_sh(&root, &after_start(&format!("cat {}", host_path.display())));
     remove_fixture(&root);
-    let Some(output) = output else {
-        eprintln!("skipped: unprivileged user namespaces are unavailable");
-        return;
-    };
+    require_namespaces(&output);
     assert!(
         !output.status.success(),
         "the guest should not read a host path that was not bound"
     );
-    assert!(
-        output.stdout.is_empty(),
-        "the guest should not receive any bytes from the unbound host path"
+    assert_eq!(
+        output.stdout, GUEST_STARTED,
+        "the guest should run and receive no bytes from the unbound host path"
     );
 }
 
@@ -141,31 +149,33 @@ fn guest_cannot_traverse_above_the_new_root() {
         "cat /../../{}",
         host_path.display().to_string().trim_start_matches('/')
     );
-    let output = run_sh(&root, &script);
+    let output = run_sh(&root, &after_start(&script));
     remove_fixture(&root);
-    let Some(output) = output else {
-        eprintln!("skipped: unprivileged user namespaces are unavailable");
-        return;
-    };
+    require_namespaces(&output);
     assert!(
-        output.stdout.is_empty(),
+        !output.status.success(),
         "traversal with `..` should not reach the host tree"
+    );
+    assert_eq!(
+        output.stdout, GUEST_STARTED,
+        "the guest should run and receive no bytes through `..`"
     );
 }
 
 #[test]
 fn guest_cannot_write_through_a_read_only_bind() {
     let root = fixture();
-    let output = run_sh(&root, "echo changed > /data/message");
+    let output = run_sh(&root, &after_start("echo changed > /data/message"));
     let contents = fs::read(root.join("data/message"));
     remove_fixture(&root);
-    let Some(output) = output else {
-        eprintln!("skipped: unprivileged user namespaces are unavailable");
-        return;
-    };
+    require_namespaces(&output);
     assert!(
         !output.status.success(),
         "a write through a read-only bind should fail"
+    );
+    assert_eq!(
+        output.stdout, GUEST_STARTED,
+        "the guest should run before the write is refused"
     );
     assert_eq!(
         contents
@@ -177,14 +187,31 @@ fn guest_cannot_write_through_a_read_only_bind() {
 }
 
 #[test]
+fn guest_policy_denies_namespace_and_mount_calls() {
+    let root = fixture();
+    // `/data` exists in the new root, so a `mount` that reaches the kernel can succeed there. A
+    // denial therefore comes from the seccomp policy and not from a missing mount point.
+    let script = after_start(
+        "if unshare --user true; then printf 'unshare-allowed\\n'; else printf 'unshare-denied:%s\\n' $?; fi; \
+         if mount -t tmpfs tmpfs /data; then printf 'mount-allowed\\n'; else printf 'mount-denied:%s\\n' $?; fi",
+    );
+    let output = run_sh(&root, &script);
+    remove_fixture(&root);
+    require_namespaces(&output);
+    assert_eq!(
+        output.stdout,
+        b"guest-started\nunshare-denied:1\nmount-denied:32\n",
+        "the guest must run and be denied unshare and mount by the seccomp policy; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn missing_guest_executable_is_reported() {
     let root = fixture();
     let output = run_program_with_env(&root, "/missing/carcel-guest", &[], None);
     remove_fixture(&root);
-    let Some(output) = output else {
-        eprintln!("skipped: unprivileged user namespaces are unavailable");
-        return;
-    };
+    require_namespaces(&output);
     assert!(
         !output.status.success(),
         "the launcher should fail when the guest executable does not exist"
@@ -201,51 +228,45 @@ fn guest_starts_with_clean_environment_and_fixed_path() {
     let root = fixture();
     let output = run_sh_with_env(
         &root,
-        "test -z \"${CARCEL_HOST_MARKER+x}\" && test \"$PATH\" = /usr/bin:/bin",
-        Some(("CARCEL_HOST_MARKER", "host-only-value")),
+        &after_start("test -z \"${CARCEL_HOST_MARKER+x}\" && test \"$PATH\" = /usr/bin:/bin"),
+        ("CARCEL_HOST_MARKER", "host-only-value"),
     );
     remove_fixture(&root);
-    let Some(output) = output else {
-        eprintln!("skipped: unprivileged user namespaces are unavailable");
-        return;
-    };
+    require_namespaces(&output);
     assert!(
         output.status.success(),
         "the guest should not inherit host environment variables and should receive the fixed PATH; stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(output.stdout, GUEST_STARTED, "the guest should run");
 }
 
 #[test]
 fn guest_exit_status_is_returned() {
     let root = fixture();
-    let output = run_sh(&root, "exit 7");
+    let output = run_sh(&root, &after_start("exit 7"));
     remove_fixture(&root);
-    let Some(output) = output else {
-        eprintln!("skipped: unprivileged user namespaces are unavailable");
-        return;
-    };
+    require_namespaces(&output);
     assert_eq!(
         output.status.code(),
         Some(7),
         "carcel run should return the guest's exit status"
     );
+    assert_eq!(output.stdout, GUEST_STARTED, "the guest should run");
 }
 
 #[test]
 fn signaled_guest_returns_shell_status() {
     let root = fixture();
-    let output = run_sh(&root, "kill -KILL $$");
+    let output = run_sh(&root, &after_start("kill -KILL $$"));
     remove_fixture(&root);
-    let Some(output) = output else {
-        eprintln!("skipped: unprivileged user namespaces are unavailable");
-        return;
-    };
+    require_namespaces(&output);
     assert_eq!(
         output.status.code(),
         Some(137),
         "SIGKILL should map to 137: {output:?}"
     );
+    assert_eq!(output.stdout, GUEST_STARTED, "the guest should run");
 }
 
 #[test]
@@ -297,6 +318,61 @@ fn missing_unshare_cleans_up_staging_root() {
 }
 
 #[test]
+fn unresolvable_executable_path_is_reported_before_namespaces() {
+    let root = fixture();
+    // An empty /proc hides /proc/self/exe, so the launcher cannot find its own executable and
+    // fails before it creates any namespace for the guest.
+    let output = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "--", "sh", "-c"])
+        .arg("mount -t tmpfs tmpfs /proc && exec \"$0\" run -- /bin/true")
+        .arg(env!("CARGO_BIN_EXE_carcel"))
+        .env("TMPDIR", &root)
+        .output()
+        .expect("the launcher should start");
+    let staging_count = fs::read_dir(&root)
+        .expect("the staging parent should remain readable")
+        .map(|entry| entry.expect("the directory entry should be readable"))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("carcel-run-")
+        })
+        .count();
+    remove_fixture(&root);
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("no /proc/self/exe available"),
+        "an unresolvable launcher path should fail before namespaces: {output:?}"
+    );
+    assert_eq!(
+        staging_count, 0,
+        "a failed launch should leave no staging root"
+    );
+}
+
+#[test]
+fn enter_outside_a_fresh_mount_namespace_is_refused() {
+    let root = fixture();
+    // Without `--mount` the mount tree is the caller's, so making it private is refused before
+    // anything changes. This runs the entry step only, and the host root is never touched.
+    let output = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--"])
+        .arg(env!("CARGO_BIN_EXE_carcel"))
+        .args(["__enter"])
+        .arg(&root)
+        .args(["--", "/bin/true"])
+        .output()
+        .expect("the launcher should start");
+    remove_fixture(&root);
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("make the mount tree private"),
+        "namespace entry outside a fresh mount tree should be refused: {output:?}"
+    );
+}
+
+#[test]
 fn invalid_bind_targets_are_rejected() {
     for (entry, option) in [("run", "--bind"), ("__enter", "--ro-bind")] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_carcel"));
@@ -316,7 +392,6 @@ fn invalid_bind_targets_are_rejected() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn namespace_entry_without_staging_root_is_rejected() {
     let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
@@ -372,7 +447,6 @@ fn conflicting_bind_targets_are_rejected_before_namespaces() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn malformed_launcher_commands_report_usage_before_namespace_creation() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
