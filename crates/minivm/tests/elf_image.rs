@@ -233,7 +233,8 @@ fn rejects_excessive_program_header_counts() {
 #[test]
 fn rejects_images_without_loadable_segments() {
     let mut bytes = valid_elf();
-    put_u32(&mut bytes, LOAD_HEADER_OFFSET, 4);
+    put_u32(&mut bytes, LOAD_HEADER_OFFSET, 0);
+    put_u32(&mut bytes, NOTE_HEADER_OFFSET, 0);
     assert_elf_error(
         bytes,
         ElfError::NoLoadSegments,
@@ -561,5 +562,93 @@ fn requires_entry_point_to_be_inside_an_executable_segment() {
         outside_segment,
         ElfError::EntryNotExecutable,
         "an entry point outside all executable segments should be rejected",
+    );
+}
+
+const XEN_NOTE_PHYS32_ENTRY: u32 = 18;
+
+fn note(name: &[u8], kind: u32, desc: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&kind.to_le_bytes());
+    for field in [name, desc] {
+        bytes.extend_from_slice(field);
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+    }
+    bytes
+}
+
+fn pvh_note(entry: u32) -> Vec<u8> {
+    note(b"Xen\0", XEN_NOTE_PHYS32_ENTRY, &entry.to_le_bytes())
+}
+
+fn with_notes(notes: &[u8]) -> Vec<u8> {
+    let mut bytes = valid_elf();
+    let note_offset = bytes.len() as u64;
+    put_u64(&mut bytes, NOTE_HEADER_OFFSET + 8, note_offset);
+    put_u64(&mut bytes, NOTE_HEADER_OFFSET + 32, notes.len() as u64);
+    bytes.extend_from_slice(notes);
+    bytes
+}
+
+#[test]
+fn reports_no_pvh_entry_without_notes() {
+    let bytes = valid_elf();
+    let image = ElfImage::parse(&bytes).expect("the valid ELF64 image should parse");
+    assert_eq!(image.pvh_entry(), None, "no note means no PVH entry");
+}
+
+#[test]
+fn extracts_the_xen_phys32_entry_note() {
+    let bytes = with_notes(&pvh_note(0x0010_0020));
+    let image = ElfImage::parse(&bytes).expect("an image with a PVH note should parse");
+    assert_eq!(image.pvh_entry(), Some(0x0010_0020));
+}
+
+#[test]
+fn ignores_notes_with_other_owners_or_types() {
+    let mut notes = note(b"GNU\0", XEN_NOTE_PHYS32_ENTRY, &[1, 2, 3, 4]);
+    notes.extend(note(b"Xen\0", 6, b"minivm\0"));
+    notes.extend(note(b"Xen", XEN_NOTE_PHYS32_ENTRY, &[1, 2, 3, 4]));
+    let bytes = with_notes(&notes);
+    let image = ElfImage::parse(&bytes).expect("foreign notes should be skipped");
+    assert_eq!(image.pvh_entry(), None, "only Xen PHYS32_ENTRY counts");
+}
+
+#[test]
+fn rejects_malformed_notes() {
+    let mut short_desc = note(b"Xen\0", XEN_NOTE_PHYS32_ENTRY, &[1, 2]);
+    short_desc.truncate(short_desc.len());
+    let mut duplicate = pvh_note(1);
+    duplicate.extend(pvh_note(2));
+    let mut oversized = pvh_note(1);
+    oversized[4..8].copy_from_slice(&64_u32.to_le_bytes());
+    for (notes, message) in [
+        (short_desc, "a PHYS32_ENTRY descriptor must be 4 bytes"),
+        (duplicate, "duplicate PHYS32_ENTRY notes are ambiguous"),
+        (oversized, "a note larger than its segment is invalid"),
+        (vec![1, 0, 0, 0, 0], "a truncated note header is invalid"),
+    ] {
+        assert_elf_error(with_notes(&notes), ElfError::InvalidNote, message);
+    }
+}
+
+#[test]
+fn rejects_note_segments_outside_the_image() {
+    let mut out_of_range = valid_elf();
+    put_u64(&mut out_of_range, NOTE_HEADER_OFFSET + 32, 1 << 20);
+    assert_elf_error(
+        out_of_range,
+        ElfError::InvalidNote,
+        "a note segment past the image end is invalid",
+    );
+    let mut overflow = valid_elf();
+    put_u64(&mut overflow, NOTE_HEADER_OFFSET + 8, u64::MAX);
+    put_u64(&mut overflow, NOTE_HEADER_OFFSET + 32, 2);
+    assert_elf_error(
+        overflow,
+        ElfError::InvalidNote,
+        "a note segment range overflowing u64 is invalid",
     );
 }

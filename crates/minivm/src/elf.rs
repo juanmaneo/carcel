@@ -13,6 +13,10 @@ const ET_EXEC: u16 = 2;
 const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
+const PT_NOTE: u32 = 4;
+const XEN_NOTE_OWNER: &[u8] = b"Xen\0";
+const XEN_ELFNOTE_PHYS32_ENTRY: u32 = 18;
+const NOTE_HEADER_SIZE: usize = 12;
 const MAX_LOAD_SEGMENTS: usize = MAX_PROGRAM_HEADERS as usize;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -50,6 +54,8 @@ pub enum ElfError {
     /// The image requests an interpreter, which this loader does not provide.
     UnsupportedProgramHeader,
 
+    /// A `PT_NOTE` segment is out of bounds or holds a malformed or duplicate Xen PVH note.
+    InvalidNote,
     /// The image has no loadable segments.
     NoLoadSegments,
     /// A load segment has an invalid range, size, or alignment.
@@ -72,6 +78,7 @@ pub enum ElfError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ElfImage<'a> {
     entry: u64,
+    pvh_entry: Option<u32>,
     segments: [Option<LoadSegment<'a>>; MAX_LOAD_SEGMENTS],
     segment_count: usize,
 }
@@ -142,11 +149,16 @@ impl<'a> ElfImage<'a> {
         let mut segments = [None; MAX_LOAD_SEGMENTS];
         let mut segment_count = 0_usize;
         let mut entry_is_executable = false;
+        let mut pvh_entry = None;
         let (headers, _) = program_headers.as_chunks::<PROGRAM_HEADER_SIZE>();
         for (index, header) in headers.iter().enumerate() {
             let header_type = read_u32(header, 0);
             if header_type == PT_INTERP {
                 return Err(ElfError::UnsupportedProgramHeader);
+            }
+            if header_type == PT_NOTE {
+                parse_notes(header, image, image_length, &mut pvh_entry)?;
+                continue;
             }
             if header_type != PT_LOAD {
                 continue;
@@ -194,6 +206,7 @@ impl<'a> ElfImage<'a> {
 
         Ok(Self {
             entry,
+            pvh_entry,
             segments,
             segment_count,
         })
@@ -202,6 +215,14 @@ impl<'a> ElfImage<'a> {
     /// Return the ELF entry address.
     pub const fn entry(&self) -> u64 {
         self.entry
+    }
+
+    /// Return the 32-bit protected-mode entry from the `XEN_ELFNOTE_PHYS32_ENTRY` note.
+    ///
+    /// `Some` marks an image that declares the Xen PVH boot ABI; it is a declaration, not proof
+    /// that a backend can boot it.
+    pub const fn pvh_entry(&self) -> Option<u32> {
+        self.pvh_entry
     }
 
     /// Iterate over the validated loadable program segments.
@@ -348,6 +369,54 @@ fn parse_load_segment<'a>(
         },
         file_data,
     })
+}
+
+fn parse_notes(
+    header: &[u8],
+    image: &[u8],
+    image_length: u64,
+    pvh_entry: &mut Option<u32>,
+) -> Result<(), ElfError> {
+    let offset = read_u64(header, 8);
+    let end = offset
+        .checked_add(read_u64(header, 32))
+        .filter(|end| *end <= image_length)
+        .ok_or(ElfError::InvalidNote)?;
+    // `end` is bounded by `image.len()`, so both conversions are lossless.
+    let mut rest = &image[offset as usize..end as usize];
+    while !rest.is_empty() {
+        if rest.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let (fixed, body) = rest
+            .split_first_chunk::<NOTE_HEADER_SIZE>()
+            .ok_or(ElfError::InvalidNote)?;
+        let name_size = u64::from(read_u32(fixed, 0));
+        let desc_size = u64::from(read_u32(fixed, 4));
+        // ELF notes pad the name and descriptor to 4 bytes; u64 cannot overflow from u32 sizes.
+        let desc_start = (name_size + 3) & !3;
+        let desc_end = desc_start + ((desc_size + 3) & !3);
+        if name_size == 0 && desc_size == 0 && fixed.iter().all(|byte| *byte == 0) {
+            if body.iter().all(|byte| *byte == 0) {
+                break;
+            }
+            return Err(ElfError::InvalidNote);
+        }
+        if desc_end > body.len() as u64 {
+            return Err(ElfError::InvalidNote);
+        }
+        // Every bound below is at most `desc_end`, which fits in `body`.
+        let name = &body[..name_size as usize];
+        let desc = &body[desc_start as usize..(desc_start + desc_size) as usize];
+        if name == XEN_NOTE_OWNER && read_u32(fixed, 8) == XEN_ELFNOTE_PHYS32_ENTRY {
+            if desc.len() != 4 || pvh_entry.is_some() {
+                return Err(ElfError::InvalidNote);
+            }
+            *pvh_entry = Some(read_u32(desc, 0));
+        }
+        rest = &body[desc_end as usize..];
+    }
+    Ok(())
 }
 
 fn ranges_overlap(

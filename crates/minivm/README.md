@@ -6,7 +6,7 @@
 - **Firecracker:** treat the microVM device model as a narrow, explicit platform interface; a future KVM backend should use virtio devices rather than host callbacks.
 - **Xen:** model the guest boot environment explicitly; a future Xen backend should enter through PVH and implement Xen-specific device transport separately.
 
-The `minivm` crate provides validated semantic boot information, memory-map checks, a kernel lifecycle, a versioned `GuestAbi` service interface, and an exokernel-style bounded frame-grant pool. The platform trait supplies platform-specific initialization and shutdown; the guest API exposes console output, monotonic time, and entropy. Run results distinguish initialization, application, and shutdown failures, preserving both application and shutdown errors when both occur. The core is `no_std` and forbids unsafe code.
+The `minivm` crate provides validated semantic boot information, memory-map checks, a kernel lifecycle, a versioned `GuestAbi` service interface, an exokernel-style bounded frame-grant pool, and a bounded ELF64 x86_64 `ET_EXEC` parser. The ELF parser validates load segments and extracts Xen's `XEN_ELFNOTE_PHYS32_ENTRY` note when present; this note identifies the legacy 32-bit protected-mode HVM entry ABI, not the requested PVH boot ABI, and does not make the image bootable. The platform trait supplies platform-specific initialization and shutdown; the guest API exposes console output, monotonic time, and entropy. Run results distinguish initialization, application, and shutdown failures, preserving both application and shutdown errors when both occur. The core is `no_std` and forbids unsafe code.
 
 ## Exokernel and LibOS split
 
@@ -24,6 +24,6 @@ Each [`MountTable`] is bound to a [`NamespaceId`] at construction time. When a t
 
 ## Not a bootable image yet
 
-This milestone does not provide architecture entry assembly, a linker script, page tables, an allocator, interrupt handling, a bootloader adapter, a Firecracker virtio-mmio driver, or Xen PV drivers. Frame grants account for guest-physical ranges but do not themselves map memory or guarantee hardware isolation. It is therefore not yet a deployable Firecracker or Xen guest. The `BootInfo` struct is a Rust-level validated representation, not either hypervisor's wire ABI. Those pieces should live in separate platform crates and translate external boot data into this API.
+This milestone does not provide architecture entry assembly, a linker script, page tables, an allocator, interrupt handling, a bootloader adapter, a Firecracker virtio-mmio driver, or Xen PV drivers. ELF parsing and Xen note extraction do not load segments into guest memory or implement Xen's PVH boot contract. Frame grants account for guest-physical ranges but do not themselves map memory or guarantee hardware isolation. It is therefore not yet a deployable Firecracker or Xen guest. The `BootInfo` struct is a Rust-level validated representation, not either hypervisor's wire ABI. Those pieces should live in separate platform crates and translate external boot data into this API.
 
 No filesystem, networking, or host service is exposed by the kernel core. Such services should be added as explicit resources or device interfaces, with the LibOS owning policy rather than embedding application-level abstractions in the exokernel.
