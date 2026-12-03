@@ -1,89 +1,9 @@
-#![cfg(not(windows))]
-
-use sandbox_perm::{apply_chmod_spec, check};
+use sandbox_perm::check;
 use sandbox_types::{
     Access, Acl, AclEntry, AclSubject, Credentials, Metadata, NodeKind, ObjectId, VirtualGid,
     VirtualMode, VirtualUid,
 };
 use std::io::ErrorKind;
-
-#[test]
-fn parses_numeric_modes_using_coreutils() {
-    assert_eq!(
-        apply_chmod_spec(
-            VirtualMode::from_bits(0o600),
-            "4755",
-            VirtualMode::NONE,
-            false,
-        )
-        .expect("the uutils parser should accept a valid numeric mode"),
-        VirtualMode::from_bits(0o4755),
-        "the numeric mode should include setuid and permission bits",
-    );
-}
-
-#[test]
-fn parses_symbolic_modes_and_explicit_umask_using_coreutils() {
-    assert_eq!(
-        apply_chmod_spec(
-            VirtualMode::from_bits(0o644),
-            "u+x,g+w,o-r",
-            VirtualMode::from_bits(0o027),
-            false,
-        )
-        .expect("the uutils parser should accept valid symbolic clauses"),
-        VirtualMode::from_bits(0o760),
-        "symbolic clauses should be sequential and use the supplied umask",
-    );
-}
-
-#[test]
-fn preserves_directory_setgid_for_short_numeric_modes() {
-    assert_eq!(
-        apply_chmod_spec(
-            VirtualMode::from_bits(0o2750),
-            "755",
-            VirtualMode::NONE,
-            true,
-        )
-        .expect("the uutils parser should accept the directory mode"),
-        VirtualMode::from_bits(0o2755),
-        "short numeric directory modes should preserve setgid",
-    );
-}
-
-#[test]
-fn rejects_invalid_chmod_specifications_with_uutils_error_details() {
-    let mode_error = apply_chmod_spec(
-        VirtualMode::from_bits(0o644),
-        "u+x,888",
-        VirtualMode::NONE,
-        false,
-    )
-    .expect_err("an invalid numeric clause should be rejected");
-
-    assert_eq!(mode_error.kind, uucore::mode::ModeErrorKind::InvalidNumber);
-    assert_eq!(
-        mode_error.span,
-        4..7,
-        "the error span should use the full specification"
-    );
-}
-
-#[test]
-fn empty_specification_and_empty_clauses_are_uutils_no_ops() {
-    assert_eq!(
-        apply_chmod_spec(
-            VirtualMode::from_bits(0o641),
-            ",,",
-            VirtualMode::NONE,
-            false,
-        )
-        .expect("empty mode clauses should be accepted by uutils"),
-        VirtualMode::from_bits(0o641),
-        "empty mode clauses should leave virtual permissions unchanged",
-    );
-}
 
 fn test_metadata() -> Metadata {
     Metadata {

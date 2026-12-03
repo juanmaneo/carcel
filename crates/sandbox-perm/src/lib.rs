@@ -1,36 +1,11 @@
-//! Virtual permission checks and mode parsing without host permission changes.
+//! Virtual permission checks and chmod mode parsing without host permission changes.
+
+mod mode;
+
+pub use mode::{ModeError, apply_chmod_spec};
 
 use sandbox_types::{Access, AclSubject, Credentials, Metadata, VirtualMode};
 use std::io;
-
-/// Applies a coreutils-compatible chmod mode specification to virtual mode bits.
-///
-/// This delegates the entire specification to uutils' `uucore::mode::parse_chmod`;
-/// it never reads or changes host filesystem permissions or the host umask.
-/// Pass the sandbox's umask rather than relying on process-global host state.
-/// Empty specifications and empty comma-separated clauses are no-ops, as in
-/// that parser. Directory set-ID preservation also follows that parser.
-///
-/// # Errors
-///
-/// Returns the original uutils mode error, including its kind and byte span
-/// relative to the complete specification, if parsing fails.
-#[cfg(not(windows))]
-pub fn apply_chmod_spec(
-    current: VirtualMode,
-    specification: &str,
-    umask: VirtualMode,
-    is_directory: bool,
-) -> Result<VirtualMode, uucore::mode::ModeError> {
-    let mode = uucore::mode::parse_chmod(
-        u32::from(current.bits()),
-        specification,
-        is_directory,
-        u32::from(umask.bits()),
-    )?;
-    // Only the twelve virtual permission bits are retained, so narrowing is lossless.
-    Ok(VirtualMode::from_bits((mode & 0o7777) as u16))
-}
 
 /// Checks one access against virtual ACL entries or owner/group/other mode bits.
 ///

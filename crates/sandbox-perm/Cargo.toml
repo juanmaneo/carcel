@@ -9,6 +9,4 @@ unsafe_code = "forbid"
 
 [dependencies]
 sandbox-types = { path = "../sandbox-types", version = "0.1.0" }
-
-[target.'cfg(not(windows))'.dependencies]
-uucore = { version = "0.13.0", default-features = false, features = ["fs", "mode"] }
+thiserror = "2"
