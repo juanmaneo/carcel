@@ -21,48 +21,88 @@ const OLD_ROOT: &str = ".carcel-old-root";
 ///
 /// # Errors
 ///
-/// Returns [`RunError::Syscall`] for the first mount, pivot, or unmount that fails. A failure
-/// after `pivot_root` leaves the process in a partially built root, so the caller must exit.
+/// Returns [`RunError::Syscall`] for the first mount, pivot, or unmount that fails, naming the
+/// step in its context. A failure after `pivot_root` leaves the process in a partially built
+/// root, so the caller must exit.
 pub fn enter_namespace(plan: &Plan, new_root: &Path) -> Result<(), RunError> {
-    mount_change(
-        "/",
-        MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
-    )
-    .map_err(|source| syscall("make the mount tree private", source))?;
-    for mount in plan.mounts() {
-        bind_mount(mount, new_root)?;
-    }
     let old_root = new_root.join(OLD_ROOT);
-    fs::create_dir_all(&old_root)
-        .map_err(|source| syscall("create the old-root mount point", source))?;
+    let detached = Path::new("/").join(OLD_ROOT);
+    checked(
+        "make the mount tree private",
+        mount_change(
+            "/",
+            MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
+        )
+        .map_err(io::Error::from),
+    )
+    .and_then(|()| bind_mounts(plan, new_root))
+    .and_then(|()| {
+        checked(
+            "create the old-root mount point",
+            fs::create_dir_all(&old_root),
+        )
+    })
     // Recursive, because a plain bind does not carry the mounts made above onto the root,
     // so the guest would otherwise see empty mount points.
-    mount_bind_recursive(new_root, new_root)
-        .map_err(|source| syscall("bind the new root onto itself", source))?;
-    chdir(new_root).map_err(|source| syscall("chdir to the new root", source))?;
-    pivot_root(".", OLD_ROOT).map_err(|source| syscall("pivot into the new root", source))?;
-    unmount(format!("/{OLD_ROOT}"), UnmountFlags::DETACH)
-        .map_err(|source| syscall("detach the host root", source))?;
-    fs::remove_dir(format!("/{OLD_ROOT}"))
-        .map_err(|source| syscall("remove the detached host root mount point", source))?;
-    chdir("/").map_err(|source| syscall("chdir to the new root", source))
+    .and_then(|()| {
+        checked(
+            "bind the new root onto itself",
+            mount_bind_recursive(new_root, new_root).map_err(io::Error::from),
+        )
+    })
+    .and_then(|()| {
+        checked(
+            "chdir to the new root",
+            chdir(new_root).map_err(io::Error::from),
+        )
+    })
+    .and_then(|()| {
+        checked(
+            "pivot into the new root",
+            pivot_root(".", OLD_ROOT).map_err(io::Error::from),
+        )
+    })
+    .and_then(|()| {
+        checked(
+            "detach the host root",
+            unmount(&detached, UnmountFlags::DETACH).map_err(io::Error::from),
+        )
+    })
+    .and_then(|()| {
+        checked(
+            "remove the detached host root mount point",
+            fs::remove_dir(&detached),
+        )
+    })
+}
+
+fn bind_mounts(plan: &Plan, new_root: &Path) -> Result<(), RunError> {
+    plan.mounts()
+        .iter()
+        .try_for_each(|mount| bind_mount(mount, new_root))
 }
 
 fn bind_mount(mount: &Mount, new_root: &Path) -> Result<(), RunError> {
     let target = new_root.join(mount.target.components().join("/"));
-    fs::create_dir_all(&target).map_err(|source| syscall("create a mount point", source))?;
-    mount_bind(&mount.source, &target)
-        .map_err(|source| syscall("bind a host directory", source))?;
-    if mount.kind == MountKind::ReadOnly {
-        mount_remount(&target, MountFlags::BIND | MountFlags::RDONLY, "")
-            .map_err(|source| syscall("remount a bind read-only", source))?;
-    }
-    Ok(())
+    checked("create a mount point", fs::create_dir_all(&target))
+        .and_then(|()| {
+            checked(
+                "bind a host directory",
+                mount_bind(&mount.source, &target).map_err(io::Error::from),
+            )
+        })
+        .and_then(|()| match mount.kind {
+            MountKind::ReadWrite => Ok(()),
+            MountKind::ReadOnly => checked(
+                "remount a bind read-only",
+                mount_remount(&target, MountFlags::BIND | MountFlags::RDONLY, "")
+                    .map_err(io::Error::from),
+            ),
+        })
 }
 
-fn syscall(context: &'static str, source: impl Into<io::Error>) -> RunError {
-    RunError::Syscall {
-        context,
-        source: source.into(),
-    }
+/// Attaches the context of the step that failed. Every failing step of the namespace setup
+/// goes through this one function, so its error branch is exercised by any failing step.
+fn checked(context: &'static str, result: io::Result<()>) -> Result<(), RunError> {
+    result.map_err(|source| RunError::Syscall { context, source })
 }
