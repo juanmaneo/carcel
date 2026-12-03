@@ -16,6 +16,7 @@ enum Fault {
     Stat,
     Write,
     ZeroWrite,
+    OverReport,
 }
 
 /// Test-only PAL decorator. It forwards every call to the fake PAL and fails
@@ -75,6 +76,9 @@ impl Pal for FaultyPal {
         self.check(Fault::Write, "write")?;
         if self.fault == Some(Fault::ZeroWrite) {
             return Ok(0);
+        }
+        if self.fault == Some(Fault::OverReport) {
+            return Ok(buf.len() + 1);
         }
         self.inner.write(file, buf)
     }
@@ -232,5 +236,51 @@ fn write_all_rejects_zero_progress_from_the_pal() {
         error.kind(),
         io::ErrorKind::WriteZero,
         "zero progress should be reported as WriteZero"
+    );
+}
+
+#[test]
+fn write_rejects_pal_progress_beyond_the_buffer() {
+    let view = faulty_sandbox(Fault::OverReport);
+    let file = view
+        .open(
+            &path("/file"),
+            OpenOptions {
+                read: true,
+                write: true,
+                ..OpenOptions::EMPTY
+            },
+        )
+        .expect("open should succeed because the injected fault only affects write");
+    let error = view
+        .write(&file, b"new")
+        .expect_err("write should reject a PAL count larger than the buffer");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::InvalidData,
+        "a PAL count above the buffer length should be reported as InvalidData"
+    );
+}
+
+#[test]
+fn write_all_rejects_pal_progress_beyond_the_buffer() {
+    let view = faulty_sandbox(Fault::OverReport);
+    let file = view
+        .open(
+            &path("/file"),
+            OpenOptions {
+                read: true,
+                write: true,
+                ..OpenOptions::EMPTY
+            },
+        )
+        .expect("open should succeed because the injected fault only affects write");
+    let error = view
+        .write_all(&file, b"new")
+        .expect_err("write_all should not advance past the end of the buffer");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::InvalidData,
+        "a PAL count above the remaining length should be reported as InvalidData"
     );
 }

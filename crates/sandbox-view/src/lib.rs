@@ -10,6 +10,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt, io,
     net::SocketAddr,
+    num::TryFromIntError,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -48,6 +49,10 @@ impl ViewConfig {
     /// Supported options are `--bind`, `--ro-bind`, `--hide`, and `--ro`.
     /// Bind sources are interpreted beneath the PAL root. All other options,
     /// including process and namespace options, are rejected.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::InvalidInput`] when an option is missing its argument or a path
+    /// is invalid, and [`io::ErrorKind::Unsupported`] for any option outside the supported subset.
     pub fn parse_bwrap_args(args: &[String]) -> io::Result<Self> {
         let mut config = Self::default();
         let mut index = 0;
@@ -169,6 +174,30 @@ pub enum ChrootError {
     Pal(#[source] io::Error),
 }
 
+/// A byte count that cannot be accounted for: it does not fit 64-bit quota arithmetic, or the
+/// PAL claimed progress beyond the buffer it was given.
+#[derive(Debug, thiserror::Error)]
+enum ByteCountError {
+    #[error("byte count does not fit in 64 bits")]
+    TooLarge(#[from] TryFromIntError),
+    #[error("PAL reported {written} bytes written for a {requested}-byte write")]
+    OverReported { requested: usize, written: usize },
+}
+
+impl From<ByteCountError> for io::Error {
+    fn from(error: ByteCountError) -> Self {
+        let kind = match error {
+            ByteCountError::TooLarge(_) => io::ErrorKind::InvalidInput,
+            ByteCountError::OverReported { .. } => io::ErrorKind::InvalidData,
+        };
+        io::Error::new(kind, error)
+    }
+}
+
+/// A policy-enforcing view of the filesystem exposed by a PAL.
+///
+/// Every handle and path goes through the PAL handles held by the view and is checked against
+/// its policy, quotas, and credentials.
 pub struct Sandbox<P: Pal> {
     pal: P,
     // Handles retain this allocation so identity cannot be reused after the owner drops.
@@ -188,6 +217,11 @@ pub struct Sandbox<P: Pal> {
 }
 
 impl<P: Pal> Sandbox<P> {
+    /// Creates a view rooted at the PAL root directory. The empty policy denies every path until
+    /// the view is configured.
+    ///
+    /// # Errors
+    /// Returns the PAL's error when it cannot open its root directory.
     pub fn new(pal: P, credentials: Credentials, limits: Limits) -> io::Result<Self> {
         let root = Mount {
             dir: pal.root_dir()?,
@@ -250,6 +284,11 @@ impl<P: Pal> Sandbox<P> {
     }
 
     /// Constructs a sandbox and applies view directives using only PAL handles.
+    ///
+    /// # Errors
+    /// Returns the error from [`Sandbox::new`] when the root cannot be opened. A bind source that
+    /// the PAL cannot open is propagated, and an invalid directive path returns
+    /// [`io::ErrorKind::InvalidInput`].
     pub fn with_config(
         pal: P,
         credentials: Credentials,
@@ -279,16 +318,24 @@ impl<P: Pal> Sandbox<P> {
         Ok(sandbox)
     }
 
+    /// Mounts `dir` at `path`. Paths beneath `path` resolve through `dir`, and a `read_only`
+    /// mount rejects writes beneath it.
     pub fn bind(&mut self, path: VirtualPath, dir: P::Dir, read_only: bool) {
         self.mounts
             .insert(path.components().to_vec(), Mount { dir, read_only });
     }
+
+    /// Hides `path` and everything beneath it. Access to hidden paths is denied.
     pub fn hide(&mut self, path: VirtualPath) {
         self.hidden.insert(path.components().to_vec());
     }
+
+    /// Marks `path` and everything beneath it read-only.
     pub fn set_read_only(&mut self, path: VirtualPath) {
         self.read_only.insert(path.components().to_vec());
     }
+
+    /// Records the policy metadata for `path`. A path without metadata is denied.
     pub fn set_metadata(&mut self, path: VirtualPath, metadata: Metadata) {
         self.metadata.insert(path.components().to_vec(), metadata);
     }
@@ -337,7 +384,9 @@ impl<P: Pal> Sandbox<P> {
         let metadata: HashMap<Vec<String>, Metadata> = self
             .metadata
             .iter()
-            .filter_map(|(key, value)| rebase(key, components).map(|key| (key, value.clone())))
+            .filter_map(|(key, value)| {
+                rebase(key, components).map(|rebased| (rebased, value.clone()))
+            })
             .collect();
         // A mount exactly at the target becomes the new root, so it is not kept as a child mount.
         let mounts: HashMap<Vec<String>, Mount<P::Dir>> = self
@@ -345,8 +394,8 @@ impl<P: Pal> Sandbox<P> {
             .iter()
             .filter_map(|(key, mount)| {
                 rebase(key, components)
-                    .filter(|key| !key.is_empty())
-                    .map(|key| (key, mount.clone()))
+                    .filter(|rebased| !rebased.is_empty())
+                    .map(|rebased| (rebased, mount.clone()))
             })
             .collect();
         self.root = Mount {
@@ -360,6 +409,8 @@ impl<P: Pal> Sandbox<P> {
         Ok(())
     }
 
+    /// Returns the metadata recorded by the most recent successful [`Sandbox::open`] of
+    /// `object_id`, or `None` when no such object has been opened through this view.
     pub fn metadata_for_object(&self, object_id: ObjectId) -> Option<Metadata> {
         lock_unpoisoned(&self.object_metadata)
             .get(&object_id)
@@ -393,7 +444,7 @@ impl<P: Pal> Sandbox<P> {
         if options.write {
             self.check_path_write(path)?;
         }
-        let metadata = self.lookup(path)?.clone();
+        let looked_up = self.lookup(path)?.clone();
         if options.read {
             self.authorize(path, Access::Read)?;
         }
@@ -408,7 +459,7 @@ impl<P: Pal> Sandbox<P> {
         Quota::check_file_size(stat.size, &self.limits)?;
         let metadata = Metadata {
             object_id: stat.object_id,
-            ..metadata
+            ..looked_up
         };
         lock_unpoisoned(&self.object_metadata).insert(stat.object_id, metadata);
         Ok(SandboxFile {
@@ -441,7 +492,10 @@ impl<P: Pal> Sandbox<P> {
     ///
     /// # Errors
     /// Foreign handles return [`io::ErrorKind::PermissionDenied`] before quota
-    /// accounting or any PAL call. Access, quota, and PAL failures are propagated.
+    /// accounting or any PAL call. Access, quota, and PAL failures are propagated. A PAL that
+    /// reports more bytes than `buf` holds returns [`io::ErrorKind::InvalidData`] and the file size
+    /// is not advanced. A buffer or count that does not fit in 64 bits returns
+    /// [`io::ErrorKind::InvalidInput`].
     pub fn write(&self, file: &SandboxFile<P::File>, buf: &[u8]) -> io::Result<usize> {
         if !Arc::ptr_eq(&self.identity, &file.identity) {
             return Err(denied());
@@ -450,11 +504,21 @@ impl<P: Pal> Sandbox<P> {
         if !file.writable {
             return Err(denied());
         }
+        let requested = u64::try_from(buf.len()).map_err(ByteCountError::from)?;
         let current = *lock_unpoisoned(&file.size);
-        Quota::check_file_size(current.saturating_add(buf.len() as u64), &self.limits)?;
-        self.quota.charge_written(buf.len() as u64, &self.limits)?;
+        Quota::check_file_size(current.saturating_add(requested), &self.limits)?;
+        self.quota.charge_written(requested, &self.limits)?;
         let written = self.pal.write(&file.inner, buf)?;
-        *lock_unpoisoned(&file.size) = current.saturating_add(written as u64);
+        // Checked before the size update, so callers can rely on `written <= buf.len()`.
+        if written > buf.len() {
+            return Err(ByteCountError::OverReported {
+                requested: buf.len(),
+                written,
+            }
+            .into());
+        }
+        let written_bytes = u64::try_from(written).map_err(ByteCountError::from)?;
+        *lock_unpoisoned(&file.size) = current.saturating_add(written_bytes);
         Ok(written)
     }
 
@@ -462,7 +526,8 @@ impl<P: Pal> Sandbox<P> {
     ///
     /// # Errors
     /// Errors from [`Sandbox::write`] are propagated. A PAL that accepts zero bytes
-    /// returns [`io::ErrorKind::WriteZero`] instead of looping forever.
+    /// returns [`io::ErrorKind::WriteZero`] instead of looping forever. A PAL that reports more
+    /// bytes than remain returns [`io::ErrorKind::InvalidData`] instead of advancing past the end.
     pub fn write_all(&self, file: &SandboxFile<P::File>, mut buf: &[u8]) -> io::Result<()> {
         while !buf.is_empty() {
             let written = self.write(file, buf)?;
@@ -472,6 +537,7 @@ impl<P: Pal> Sandbox<P> {
                     "PAL accepted zero bytes for a non-empty write",
                 ));
             }
+            // `write` rejects counts above `buf.len()`, so this slice stays in bounds.
             buf = &buf[written..];
         }
         Ok(())
@@ -562,6 +628,8 @@ fn rebase(components: &[String], target: &[String]) -> Option<Vec<String>> {
     components.strip_prefix(target).map(<[String]>::to_vec)
 }
 
+/// Builds the metadata record for an object from its PAL `stat` and the policy fields.
+/// The ACL is absent, and the object id and kind come from `stat`.
 pub fn metadata_for(
     stat: Stat,
     uid: sandbox_types::VirtualUid,
