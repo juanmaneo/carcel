@@ -2,6 +2,7 @@
 name = "sandbox-wire"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 sandbox-broker = { path = "../sandbox-broker", version = "0.1.0" }

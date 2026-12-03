@@ -60,7 +60,7 @@ cargo xtask coverage
 cargo xtask ci
 ```
 
-`cargo xtask security` runs `cargo deny check advisories bans sources` and `cargo audit --file Cargo.lock`. It needs `cargo-deny` and `cargo-audit` installed, and it fetches the RustSec advisory database over the network. `cargo xtask coverage` needs `cargo-llvm-cov` and the `llvm-tools` rustup component.
+`cargo xtask security` runs `cargo deny check advisories bans licenses sources` and `cargo audit --file Cargo.lock`. It needs `cargo-deny` and `cargo-audit` installed, and it fetches the RustSec advisory database over the network. `cargo xtask coverage` needs `cargo-llvm-cov` and the `llvm-tools` rustup component.
 
 ### Coverage gate
 
@@ -70,4 +70,4 @@ The gate requires 100% line and region coverage for every source file reported b
 
 ### Security gate
 
-`cargo xtask security` checks advisories, bans, and sources with `cargo-deny`, and checks `Cargo.lock` with `cargo-audit`. It does not run `cargo deny check licenses`: the workspace crates have no `license` field, so that check fails on them. Third-party licenses are not the cause. Declare a workspace license before adding the check to the gate.
+`cargo xtask security` checks advisories, bans, licenses, and sources with `cargo-deny`, and checks `Cargo.lock` with `cargo-audit`. The workspace is licensed MIT (`[workspace.package]` in the root `Cargo.toml`, inherited by every member), and `deny.toml` `[licenses]` lists the permitted third-party licenses. Add a license to that allow-list only after reviewing it.

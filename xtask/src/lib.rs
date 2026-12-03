@@ -75,7 +75,10 @@ fn print_help() {
 }
 
 fn security(root: &Path) -> Result<(), XtaskError> {
-    run_cargo(root, &["deny", "check", "advisories", "bans", "sources"])?;
+    run_cargo(
+        root,
+        &["deny", "check", "advisories", "bans", "licenses", "sources"],
+    )?;
     run_cargo(root, &["audit", "--file", "Cargo.lock"])
 }
 

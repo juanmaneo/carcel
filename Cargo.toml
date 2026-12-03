@@ -2,6 +2,7 @@
 name = "carcel"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 [workspace]
 members = [
@@ -23,6 +24,9 @@ members = [
     "xtask",
 ]
 resolver = "3"
+
+[workspace.package]
+license = "MIT"
 
 [dependencies]
 sandbox-jail = { path = "crates/sandbox-jail", version = "0.1.0" }

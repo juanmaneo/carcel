@@ -2,6 +2,7 @@
 name = "minivm-libos"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 minivm = { path = "../minivm", version = "0.1.0" }
