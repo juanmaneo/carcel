@@ -10,6 +10,7 @@ pub mod file_descriptors;
 pub mod memfs;
 pub mod memory;
 pub mod namespace;
+pub mod ramfs;
 
 pub use file_descriptors::{
     DescriptorError, FileAccess, FileDescriptor, FileDescriptorTable, SeekFrom,
@@ -22,6 +23,7 @@ pub use namespace::{
     CreateKind, DirectoryEntry, FilesystemTranslator, FsError, FsHandle, MountTable,
     NamespaceError, NamespaceId, NodeKind, TranslatorId, TranslatorNode, UnlinkKind,
 };
+pub use ramfs::RamFs;
 
 use minivm::{FrameGrant, FramePool, FramePoolError};
 
