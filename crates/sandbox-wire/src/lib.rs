@@ -6,6 +6,9 @@
 //! `4` create, `8` truncate. Statuses: `0` ok, `1` malformed, `2` invalid handle, `3` table full,
 //! `4` too large, `5` denied, `6` not found, `7` other I/O or quota, `8` bad version, `9` bad opcode.
 
+mod client;
+
+pub use client::{Client, ClientError};
 use sandbox_broker::{Broker, BrokerError, HandleId};
 use sandbox_pal::Pal;
 use sandbox_types::OpenOptions;
@@ -19,10 +22,10 @@ pub const MAX_FRAME_BYTES: usize = 12 + 65_535;
 
 const PREFIX_BYTES: usize = 4;
 
-const FLAG_READ: u8 = 1;
-const FLAG_WRITE: u8 = 2;
-const FLAG_CREATE: u8 = 4;
-const FLAG_TRUNCATE: u8 = 8;
+pub(crate) const FLAG_READ: u8 = 1;
+pub(crate) const FLAG_WRITE: u8 = 2;
+pub(crate) const FLAG_CREATE: u8 = 4;
+pub(crate) const FLAG_TRUNCATE: u8 = 8;
 const KNOWN_FLAGS: u8 = FLAG_READ | FLAG_WRITE | FLAG_CREATE | FLAG_TRUNCATE;
 
 /// Stream framing failure.
