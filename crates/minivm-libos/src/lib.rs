@@ -6,10 +6,14 @@
 //! page IDs, and records virtual-page mapping metadata. Those records do not
 //! program hardware page tables; storage and process abstractions remain future work.
 
+pub mod file_descriptors;
 pub mod memfs;
 pub mod memory;
 pub mod namespace;
 
+pub use file_descriptors::{
+    DescriptorError, FileAccess, FileDescriptor, FileDescriptorTable, SeekFrom,
+};
 pub use memfs::MemFs;
 pub use memory::{
     AddressSpace, AddressSpaceError, MappingPermissions, MemoryAccess, PageMapping, VirtualPage,
