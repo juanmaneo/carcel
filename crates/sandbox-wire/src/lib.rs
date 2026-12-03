@@ -9,7 +9,7 @@
 use sandbox_broker::{Broker, BrokerError, HandleId};
 use sandbox_pal::Pal;
 use sandbox_types::OpenOptions;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read, Write};
 
 /// Protocol version carried in every frame.
 pub const VERSION: u8 = 1;
@@ -17,11 +17,82 @@ pub const VERSION: u8 = 1;
 /// full `u16` payload. Other opcodes carry shorter headers or payloads.
 pub const MAX_FRAME_BYTES: usize = 12 + 65_535;
 
+const PREFIX_BYTES: usize = 4;
+
 const FLAG_READ: u8 = 1;
 const FLAG_WRITE: u8 = 2;
 const FLAG_CREATE: u8 = 4;
 const FLAG_TRUNCATE: u8 = 8;
 const KNOWN_FLAGS: u8 = FLAG_READ | FLAG_WRITE | FLAG_CREATE | FLAG_TRUNCATE;
+
+/// Stream framing failure.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FrameError {
+    /// The declared or supplied payload exceeds [`MAX_FRAME_BYTES`].
+    #[error("frame too large")]
+    TooLarge,
+    /// The stream failed or ended inside a frame.
+    #[error("frame stream I/O failed")]
+    Io(#[from] io::Error),
+}
+
+/// Reads one `u32` big-endian length-prefixed frame.
+///
+/// Returns `Ok(None)` on a clean end of stream before any prefix byte. The declared length is
+/// checked against [`MAX_FRAME_BYTES`] before the payload is read or allocated.
+///
+/// # Errors
+/// [`FrameError::TooLarge`] for an oversized prefix; [`FrameError::Io`] for stream failures and
+/// for EOF inside the prefix or payload (`UnexpectedEof`).
+pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, FrameError> {
+    let mut prefix = [0_u8; PREFIX_BYTES];
+    let filled = read_up_to(reader, &mut prefix)?;
+    if filled == 0 {
+        return Ok(None);
+    }
+    if filled < PREFIX_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "stream ended inside a frame length",
+        )
+        .into());
+    }
+    let declared = u32::from_be_bytes(prefix);
+    let len = match usize::try_from(declared) {
+        Ok(len) if len <= MAX_FRAME_BYTES => len,
+        _ => return Err(FrameError::TooLarge),
+    };
+    let mut payload = vec![0; len];
+    reader.read_exact(&mut payload)?;
+    Ok(Some(payload))
+}
+
+/// Writes `payload` as one `u32` big-endian length-prefixed frame.
+///
+/// # Errors
+/// [`FrameError::TooLarge`] before anything is written; [`FrameError::Io`] for write failures.
+pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), FrameError> {
+    let prefix = match u32::try_from(payload.len()) {
+        Ok(len) if payload.len() <= MAX_FRAME_BYTES => len,
+        _ => return Err(FrameError::TooLarge),
+    };
+    writer.write_all(&prefix.to_be_bytes())?;
+    writer.write_all(payload)?;
+    Ok(())
+}
+
+fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
 
 #[derive(Debug, thiserror::Error)]
 enum WireError {
