@@ -170,6 +170,20 @@ fn guest_exit_status_is_returned() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn namespace_entry_without_staging_root_is_rejected() {
+    let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+        .arg("__enter")
+        .output()
+        .expect("the launcher should start");
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("usage: carcel run"),
+        "namespace entry without a staging root should fail with usage: {output:?}"
+    );
+}
+
 #[test]
 fn malformed_run_arguments_are_usage_errors() {
     let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
