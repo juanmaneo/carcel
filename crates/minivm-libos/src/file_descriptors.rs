@@ -81,8 +81,6 @@ pub enum DescriptorError {
     PermissionDenied,
     /// A seek or offset update would leave the representable `u64` range.
     InvalidSeek,
-    /// A slot's generation counter cannot be advanced.
-    GenerationExhausted,
     /// The underlying mount namespace rejected the operation.
     Namespace(NamespaceError),
 }
@@ -114,28 +112,22 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
     ///
     /// # Errors
     ///
-    /// [`DescriptorError::CapacityExceeded`] when no slot is free,
-    /// [`DescriptorError::NotRegularFile`] for unsupported object kinds,
-    /// [`DescriptorError::GenerationExhausted`] when a reusable slot's generation
-    /// cannot advance, or [`DescriptorError::Namespace`] when path lookup fails.
+    /// [`DescriptorError::CapacityExceeded`] when no slot is free or can still advance its
+    /// generation, [`DescriptorError::NotRegularFile`] for unsupported object kinds, or
+    /// [`DescriptorError::Namespace`] when path lookup fails.
     pub fn open<const M: usize>(
         &mut self,
         mounts: &MountTable<'a, M>,
         path: &str,
         access: FileAccess,
     ) -> Result<FileDescriptor, DescriptorError> {
-        let Some(slot_index) = self.slots.iter().position(|slot| slot.handle.is_none()) else {
+        let Some((slot_index, generation)) = self.reusable_slot() else {
             return Err(DescriptorError::CapacityExceeded);
         };
         let handle = mounts.lookup(path).map_err(DescriptorError::Namespace)?;
         if !matches!(handle.kind(), NodeKind::File | NodeKind::Directory) {
             return Err(DescriptorError::NotRegularFile);
         }
-        let generation = self.slots[slot_index]
-            .generation
-            .checked_add(1)
-            // Wrapping could make a stale descriptor valid again, so exhausted slots fail closed.
-            .ok_or(DescriptorError::GenerationExhausted)?;
         let descriptor = FileDescriptor {
             slot: slot_index,
             generation,
@@ -328,6 +320,22 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         Ok(())
     }
 
+    /// Find the first free slot that can still advance its generation.
+    ///
+    /// A slot at `u64::MAX` is never selected again. Its old descriptors therefore cannot
+    /// become valid by wrapping, and the slot is retired without a separate error path.
+    fn reusable_slot(&self) -> Option<(usize, u64)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.handle.is_none())
+            .find_map(|(index, slot)| {
+                slot.generation
+                    .checked_add(1)
+                    .map(|generation| (index, generation))
+            })
+    }
+
     fn slot_mut(
         &mut self,
         descriptor: FileDescriptor,
@@ -364,9 +372,6 @@ impl core::fmt::Display for DescriptorError {
             Self::NotDirectory => formatter.write_str("object is not a directory"),
             Self::PermissionDenied => formatter.write_str("file descriptor access denied"),
             Self::InvalidSeek => formatter.write_str("invalid file offset"),
-            Self::GenerationExhausted => {
-                formatter.write_str("file descriptor generation exhausted")
-            }
             Self::Namespace(error) => write!(formatter, "filesystem namespace error: {error:?}"),
         }
     }

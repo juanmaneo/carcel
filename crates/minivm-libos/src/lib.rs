@@ -57,7 +57,6 @@ pub struct PageId {
 pub enum PageError<E> {
     QuotaExceeded,
     InvalidPageId,
-    GenerationExhausted,
     Provider(E),
 }
 
@@ -106,16 +105,12 @@ impl<P: FrameProvider, const N: usize> PageAllocator<P, N> {
     }
 
     pub fn allocate(&mut self) -> Result<PageId, PageError<P::Error>> {
-        let Some(slot_index) = self.slots.iter().position(|slot| slot.grant.is_none()) else {
+        let Some((slot_index, generation)) = self.reusable_slot() else {
             return Err(PageError::QuotaExceeded);
         };
         if self.live_pages >= self.quota {
             return Err(PageError::QuotaExceeded);
         }
-        let generation = self.slots[slot_index]
-            .generation
-            .checked_add(1)
-            .ok_or(PageError::GenerationExhausted)?; // coverage-unreachable: reaching it needs 2^64 activations of one slot
         let grant = self.provider.acquire_frame().map_err(PageError::Provider)?;
         self.slots[slot_index].generation = generation;
         self.slots[slot_index].grant = Some(grant);
@@ -133,7 +128,8 @@ impl<P: FrameProvider, const N: usize> PageAllocator<P, N> {
     ///
     /// Returns [`PageError::InvalidPageId`] if `page` is foreign, stale, or released.
     pub fn frame_start(&self, page: PageId) -> Result<u64, PageError<P::Error>> {
-        let (_, grant) = Self::valid_grant(&self.slots, self.allocator_id, page)?;
+        let (_, grant) =
+            live_grant(&self.slots, self.allocator_id, page).ok_or(PageError::InvalidPageId)?;
         Ok(grant.start())
     }
 
@@ -146,7 +142,8 @@ impl<P: FrameProvider, const N: usize> PageAllocator<P, N> {
     /// Returns [`PageError::InvalidPageId`] for a foreign, stale, or released page, or
     /// [`PageError::Provider`] if the provider cannot release the frame.
     pub fn release(&mut self, page: PageId) -> Result<(), PageError<P::Error>> {
-        let (slot_index, grant) = Self::valid_grant(&self.slots, self.allocator_id, page)?;
+        let (slot_index, grant) =
+            live_grant(&self.slots, self.allocator_id, page).ok_or(PageError::InvalidPageId)?;
         self.provider
             .release_frame(grant)
             .map_err(PageError::Provider)?;
@@ -163,23 +160,34 @@ impl<P: FrameProvider, const N: usize> PageAllocator<P, N> {
         self.provider
     }
 
-    fn valid_grant(
-        slots: &[PageSlot; N],
-        allocator_id: u64,
-        page: PageId,
-    ) -> Result<(usize, &FrameGrant), PageError<P::Error>> {
-        if page.allocator != allocator_id {
-            return Err(PageError::InvalidPageId);
-        }
-        let Some(slot) = slots.get(page.slot) else {
-            return Err(PageError::InvalidPageId);
-        };
-        if slot.generation != page.generation {
-            return Err(PageError::InvalidPageId);
-        }
-        let Some(grant) = slot.grant.as_ref() else {
-            return Err(PageError::InvalidPageId);
-        };
-        Ok((page.slot, grant))
+    pub(crate) fn is_live(&self, page: PageId) -> bool {
+        live_grant(&self.slots, self.allocator_id, page).is_some()
     }
+
+    /// Find the first unoccupied slot that can still advance its generation.
+    ///
+    /// A slot at `u64::MAX` is never selected again. Its old page IDs therefore can never
+    /// become valid by wrapping, and the slot is retired without a separate error path.
+    fn reusable_slot(&self) -> Option<(usize, u64)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.grant.is_none())
+            .find_map(|(index, slot)| {
+                slot.generation
+                    .checked_add(1)
+                    .map(|generation| (index, generation))
+            })
+    }
+}
+
+fn live_grant(slots: &[PageSlot], allocator_id: u64, page: PageId) -> Option<(usize, &FrameGrant)> {
+    if page.allocator != allocator_id {
+        return None;
+    }
+    let slot = slots.get(page.slot)?;
+    if slot.generation != page.generation {
+        return None;
+    }
+    slot.grant.as_ref().map(|grant| (page.slot, grant))
 }

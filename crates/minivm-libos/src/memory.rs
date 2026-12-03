@@ -3,7 +3,7 @@
 //! This records which exokernel page grants a virtual page uses. It does not
 //! install hardware page tables or establish isolation by itself.
 
-use crate::PageId;
+use crate::{FrameProvider, PageAllocator, PageId};
 use minivm::FRAME_SIZE;
 
 /// A page-aligned guest virtual address.
@@ -108,6 +108,8 @@ pub enum AddressSpaceError {
     AlreadyMapped,
     /// No unused mapping slot is available.
     CapacityExceeded,
+    /// The page ID is stale, released, or not live in the allocator that owns the mapping.
+    InvalidPageId,
     /// No mapping exists at the requested virtual page.
     NotMapped,
     /// The requested access is not allowed by the mapping.
@@ -153,20 +155,28 @@ impl<const N: usize> AddressSpace<N> {
         self.mappings.iter().flatten().copied()
     }
 
-    /// Map an exokernel page grant at a virtual page.
+    /// Map a live exokernel page grant at a virtual page.
+    ///
+    /// `allocator` must be the allocator that issued `page_id`. Its liveness check rejects
+    /// released pages and stale generations, and its allocator ID rejects foreign pages.
     ///
     /// # Errors
     ///
-    /// Returns [`AddressSpaceError::AlreadyMapped`] if the virtual page is occupied,
+    /// Returns [`AddressSpaceError::InvalidPageId`] if `page_id` is not live in `allocator`,
+    /// [`AddressSpaceError::AlreadyMapped`] if the virtual page is occupied,
     /// [`AddressSpaceError::WriteExecuteAlias`] if another mapping of the same grant has
     /// conflicting write/execute permissions, or [`AddressSpaceError::CapacityExceeded`]
     /// if no mapping slot is available.
-    pub fn map(
+    pub fn map<P: FrameProvider, const M: usize>(
         &mut self,
+        allocator: &PageAllocator<P, M>,
         virtual_page: VirtualPage,
         page_id: PageId,
         permissions: MappingPermissions,
     ) -> Result<(), AddressSpaceError> {
+        if !allocator.is_live(page_id) {
+            return Err(AddressSpaceError::InvalidPageId);
+        }
         if self
             .mappings
             .iter()

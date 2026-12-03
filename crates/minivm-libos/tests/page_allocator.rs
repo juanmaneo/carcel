@@ -119,3 +119,52 @@ fn reused_page_id_cannot_access_a_new_generation() {
         "an old generation must not access the newly allocated page"
     );
 }
+
+#[test]
+fn releasing_an_already_released_page_is_rejected() {
+    let mut allocator = make_allocator(23, false, false);
+    let page = allocator
+        .allocate()
+        .expect("the provider should grant the page");
+    allocator
+        .release(page)
+        .expect("the provider should release the page");
+
+    assert_eq!(
+        allocator.release(page),
+        Err(PageError::InvalidPageId),
+        "a released page must not be releasable a second time"
+    );
+    assert_eq!(
+        allocator.live_pages(),
+        0,
+        "a rejected double release must not change the page quota"
+    );
+}
+
+#[test]
+fn repeated_reuse_never_revalidates_an_earlier_page() {
+    let mut allocator = make_allocator(23, false, false);
+    let mut retired = Vec::new();
+    for _ in 0..8 {
+        let page = allocator
+            .allocate()
+            .expect("the released page slot should be reusable");
+        for old in &retired {
+            assert_eq!(
+                allocator.frame_start(*old),
+                Err(PageError::InvalidPageId),
+                "an earlier generation of the reused slot must not access a frame"
+            );
+            assert_eq!(
+                allocator.release(*old),
+                Err(PageError::InvalidPageId),
+                "an earlier generation of the reused slot must not be releasable"
+            );
+        }
+        allocator
+            .release(page)
+            .expect("the current page should be releasable");
+        retired.push(page);
+    }
+}

@@ -407,6 +407,31 @@ fn directory_descriptors_propagate_mount_boundary_errors() {
 }
 
 #[test]
+fn repeated_slot_reuse_never_revalidates_an_earlier_descriptor() {
+    let fs = MemFs::new(TranslatorId(34), "data", b"bytes").expect("valid memfs");
+    let mut mounts = MountTable::<1>::new();
+    mounts.mount("/", &fs).expect("memfs mounts");
+    let mut descriptors = FileDescriptorTable::<1>::new();
+    let mut retired = Vec::new();
+    for _ in 0..8 {
+        let fd = descriptors
+            .open(&mounts, "/data", FileAccess::ReadOnly)
+            .expect("the closed slot should be reusable");
+        for old in &retired {
+            assert_eq!(
+                descriptors.read(&mounts, *old, &mut [0; 1]),
+                Err(DescriptorError::InvalidDescriptor),
+                "an earlier generation of the reused slot must not read"
+            );
+        }
+        descriptors
+            .close(fd)
+            .expect("the current descriptor should close");
+        retired.push(fd);
+    }
+}
+
+#[test]
 fn descriptor_error_display_keeps_typed_failure_context() {
     let errors = [
         DescriptorError::CapacityExceeded,
@@ -416,7 +441,6 @@ fn descriptor_error_display_keeps_typed_failure_context() {
         DescriptorError::NotDirectory,
         DescriptorError::PermissionDenied,
         DescriptorError::InvalidSeek,
-        DescriptorError::GenerationExhausted,
         DescriptorError::Namespace(NamespaceError::InvalidHandle),
     ];
     for error in errors {
