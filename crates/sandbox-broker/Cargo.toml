@@ -1,0 +1,17 @@
+[package]
+name = "sandbox-broker"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sandbox-types = { path = "../sandbox-types", version = "0.1.0" }
+sandbox-pal = { path = "../sandbox-pal", version = "0.1.0" }
+sandbox-view = { path = "../sandbox-view", version = "0.1.0" }
+thiserror = "2"
+
+[dev-dependencies]
+sandbox-fake-pal = { path = "../sandbox-fake-pal", version = "0.1.0" }
+sandbox-jail = { path = "../sandbox-jail", version = "0.1.0" }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -422,6 +422,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox-broker"
+version = "0.1.0"
+dependencies = [
+ "sandbox-fake-pal",
+ "sandbox-jail",
+ "sandbox-pal",
+ "sandbox-types",
+ "sandbox-view",
+ "thiserror",
+]
+
+[[package]]
 name = "sandbox-fake-pal"
 version = "0.1.0"
 dependencies = [

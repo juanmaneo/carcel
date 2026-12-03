@@ -44,7 +44,8 @@ The CLI constructs the Unix PAL over the supplied root, binds host `data/` read-
 - `sandbox-pal-windows` is a fail-closed stub; Windows execution is unavailable.
 - `sandbox-jail` currently accounts for operations, open handles, file size, and bytes written. It does not enforce network, process, hostname, clock, CPU, or guest memory policies.
 - `sandbox-view` parses only the filesystem subset `--bind`, `--ro-bind`, `--hide`, and `--ro`. It is not the bubblewrap launcher and does not create namespaces, tmpfs mounts, or process isolation.
-- `minivm` and `minivm-libos` currently provide policy/resource primitives. There is no bootable unikernel, hypervisor backend, WASI runtime, process model, or Linux-compatible guest ABI yet.
+- `sandbox-broker` provides an in-process session with bounded handles and I/O requests through the policy stack. It has no transport and is not yet an untrusted-guest security boundary.
+- `minivm` and `minivm-libos` currently provide policy/resource primitives. There is no bootable unikernel, hypervisor backend, process model, or Linux-compatible guest ABI yet.
 - Rust coreutils mode parsing is used for virtual chmod semantics. A host `chmod` or `chroot` command is not used as a substitute for virtual permissions or isolation; a safe integration with uutils' command crates remains to be assessed.
 
 ## Workspace checks
