@@ -9,11 +9,25 @@ use sandbox_view::{Sandbox, SandboxFile};
 use std::{collections::HashMap, io};
 
 /// Largest payload accepted by a single read or write request.
-pub const MAX_IO_BYTES: usize = 64 * 1024;
+pub const MAX_IO_BYTES: usize = 32 * 1024;
 
 /// Session-local handle. IDs are issued once and never reused within a session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct HandleId(u64);
+
+impl HandleId {
+    /// Builds an ID from its wire form; validity is checked on use.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the wire form.
+    #[must_use]
+    pub const fn as_raw(self) -> u64 {
+        self.0
+    }
+}
 
 /// Broker failure; the policy or PAL cause is preserved in [`BrokerError::Io`].
 #[derive(Debug, thiserror::Error)]

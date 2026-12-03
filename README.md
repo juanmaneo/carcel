@@ -45,6 +45,7 @@ The CLI constructs the Unix PAL over the supplied root, binds host `data/` read-
 - `sandbox-jail` currently accounts for operations, open handles, file size, and bytes written. It does not enforce network, process, hostname, clock, CPU, or guest memory policies.
 - `sandbox-view` parses only the filesystem subset `--bind`, `--ro-bind`, `--hide`, and `--ro`. It is not the bubblewrap launcher and does not create namespaces, tmpfs mounts, or process isolation.
 - `sandbox-broker` provides an in-process session with bounded handles and I/O requests through the policy stack. It has no transport and is not yet an untrusted-guest security boundary.
+- `sandbox-wire` decodes bounded, versioned binary frames (open/read/write/close; big-endian, `u16` lengths, `u64` session handles) into broker calls and maps every failure to a status byte. Reads and writes are capped at 32 KiB by the broker. It has no stream framing, guest client, or vsock transport yet.
 - `minivm` and `minivm-libos` currently provide policy/resource primitives. There is no bootable unikernel, hypervisor backend, process model, or Linux-compatible guest ABI yet.
 - Rust coreutils mode parsing is used for virtual chmod semantics. A host `chmod` or `chroot` command is not used as a substitute for virtual permissions or isolation; a safe integration with uutils' command crates remains to be assessed.
 
@@ -63,10 +64,10 @@ cargo xtask ci
 
 ### Coverage gate
 
-The gate requires 100% per-file line and region coverage for every measured workspace source. It is currently passing: lines 1498/1500 and regions 1837/1839, with 2 items excluded.
+The gate requires 100% per-file line and region coverage for every measured workspace source. It is currently passing: lines 1627/1632 and regions 2019/2024, with 5 items excluded.
 
 - **Metric.** `llvm-cov` counts each monomorphized instance of a generic function separately. The gate merges code regions by source span across instances, so a span is covered when any instance executes it. A line is missed only when a region starting on it is uncovered and no region starting on it runs.
-- **Exclusions.** An uncovered region is excluded only when its start line, or the line above it, contains `coverage-unreachable: <reason>` with a non-empty reason. Every exclusion and its reason is printed on each run. The two current exclusions are generation-counter exhaustion after 2^64 activations, in `minivm-libos/src/lib.rs` and `minivm/src/resource.rs`.
+- **Exclusions.** An uncovered region is excluded only when its start line, or the line above it, contains `coverage-unreachable: <reason>` with a non-empty reason. Every exclusion and its reason is printed on each run. The current exclusions are ID or generation-counter exhaustion after 2^64 activations (in `minivm-libos`, `minivm`, `sandbox-broker`, and `sandbox-wire`), and a wire `u16` conversion that a request length cannot exceed.
 - **Scope.** The `xtask/` crate is not measured; it is the gate itself.
 - **Thresholds.** The 100% threshold is not lowered. Structural exclusions are the only relaxation.
 

@@ -498,6 +498,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox-wire"
+version = "0.1.0"
+dependencies = [
+ "sandbox-broker",
+ "sandbox-fake-pal",
+ "sandbox-jail",
+ "sandbox-pal",
+ "sandbox-types",
+ "sandbox-view",
+ "thiserror",
+]
+
+[[package]]
 name = "self_cell"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

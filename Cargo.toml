@@ -15,6 +15,7 @@ members = [
     "crates/sandbox-perm",
     "crates/sandbox-view",
     "crates/sandbox-broker",
+    "crates/sandbox-wire",
     "crates/minivm",
     "crates/minivm-libos",
     "xtask",
