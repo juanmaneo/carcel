@@ -40,8 +40,16 @@ fn memfs_rejects_invalid_names_and_non_root_directory_operations() {
         Some(FsError::Io)
     );
     let fs = MemFs::new(TranslatorId(3), "f", b"data").expect("valid filesystem");
+    assert_eq!(fs.lookup("f").expect("file lookup").kind, NodeKind::File);
+    assert_eq!(fs.lookup("missing"), Err(FsError::NotFound));
+    assert_eq!(
+        fs.lookup_at(0, "f").expect("child lookup").kind,
+        NodeKind::File
+    );
+    assert_eq!(fs.lookup_at(0, "missing"), Err(FsError::NotFound));
     assert_eq!(fs.lookup_at(1, "f"), Err(FsError::NotDirectory));
     assert_eq!(fs.read_dir(1, 0), Err(FsError::NotDirectory));
+    assert_eq!(fs.read_dir(0, 2), Err(FsError::Io));
     assert_eq!(fs.read(2, 0, &mut []), Err(FsError::NotFound));
     assert_eq!(fs.read(1, u64::MAX, &mut []), Ok(0));
     assert_eq!(fs.read(1, u64::MAX, &mut [0; 1]), Ok(0));

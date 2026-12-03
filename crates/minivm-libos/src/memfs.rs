@@ -4,6 +4,8 @@ use crate::namespace::{
     DirectoryEntry, FilesystemTranslator, FsError, NodeKind, TranslatorId, TranslatorNode,
 };
 
+const _: () = assert!(usize::BITS <= u64::BITS);
+
 /// A read-only in-memory filesystem containing one file at its root.
 ///
 /// Names and file bytes are borrowed from the caller, so construction allocates no
@@ -72,10 +74,12 @@ impl FilesystemTranslator for MemFs {
                 if output.is_empty() {
                     return Ok(0);
                 }
-                let offset = usize::try_from(offset).map_err(|_| FsError::Io)?;
-                let Some(remaining) = self.contents.get(offset..) else {
+                if offset >= self.contents.len() as u64 {
                     return Ok(0);
-                };
+                }
+                // The checked bound proves this index is in range and fits `usize`.
+                let offset = offset as usize;
+                let remaining = &self.contents[offset..];
                 let count = core::cmp::min(remaining.len(), output.len());
                 output[..count].copy_from_slice(&remaining[..count]);
                 Ok(count)
