@@ -1,0 +1,272 @@
+//! Linux seccomp filters that deny a list of system calls with a chosen errno.
+//!
+//! The filter is a classic BPF program. It kills the process when the system call arrived under
+//! an architecture other than the one it was built for, and it denies x32 system calls on
+//! x86_64, so a denied call cannot be reached through another ABI. rustix has no seccomp API,
+//! so the filter is installed with `prctl(2)`, which is the only unsafe call in this module.
+
+#![allow(unsafe_code)] // Installs the filter with prctl(2), which rustix does not wrap; see the SAFETY comment in `install`.
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("the seccomp filter is only built for x86_64 and aarch64");
+
+use std::io;
+use std::num::NonZeroU16;
+
+/// System calls that [`deny_syscalls`] can block. Each variant is the call named after it in
+/// `syscalls(2)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Syscall {
+    /// `mount(2)`.
+    Mount,
+    /// `umount2(2)`.
+    Umount2,
+    /// `pivot_root(2)`.
+    PivotRoot,
+    /// `chroot(2)`.
+    Chroot,
+    /// `move_mount(2)`.
+    MoveMount,
+    /// `open_tree(2)`.
+    OpenTree,
+    /// `mount_setattr(2)`.
+    MountSetattr,
+    /// `fsopen(2)`.
+    Fsopen,
+    /// `fsconfig(2)`.
+    Fsconfig,
+    /// `fsmount(2)`.
+    Fsmount,
+    /// `fspick(2)`.
+    Fspick,
+    /// `open_by_handle_at(2)`.
+    OpenByHandleAt,
+    /// `unshare(2)`.
+    Unshare,
+    /// `setns(2)`.
+    Setns,
+    /// `bpf(2)`.
+    Bpf,
+    /// `perf_event_open(2)`.
+    PerfEventOpen,
+    /// `userfaultfd(2)`.
+    Userfaultfd,
+    /// `ptrace(2)`.
+    Ptrace,
+    /// `process_vm_readv(2)`.
+    ProcessVmReadv,
+    /// `process_vm_writev(2)`.
+    ProcessVmWritev,
+    /// `keyctl(2)`.
+    Keyctl,
+    /// `add_key(2)`.
+    AddKey,
+    /// `request_key(2)`.
+    RequestKey,
+    /// `kexec_load(2)`.
+    KexecLoad,
+    /// `kexec_file_load(2)`.
+    KexecFileLoad,
+    /// `init_module(2)`.
+    InitModule,
+    /// `finit_module(2)`.
+    FinitModule,
+    /// `delete_module(2)`.
+    DeleteModule,
+    /// `reboot(2)`.
+    Reboot,
+    /// `syslog(2)`.
+    Syslog,
+    /// `io_uring_setup(2)`.
+    IoUringSetup,
+    /// `io_uring_enter(2)`.
+    IoUringEnter,
+    /// `io_uring_register(2)`.
+    IoUringRegister,
+    /// `settimeofday(2)`.
+    Settimeofday,
+    /// `clock_settime(2)`.
+    ClockSettime,
+    /// `clock_adjtime(2)`.
+    ClockAdjtime,
+    /// `adjtimex(2)`.
+    Adjtimex,
+    /// `sethostname(2)`.
+    Sethostname,
+    /// `setdomainname(2)`.
+    Setdomainname,
+    /// `acct(2)`.
+    Acct,
+    /// `swapon(2)`.
+    Swapon,
+    /// `swapoff(2)`.
+    Swapoff,
+    /// `quotactl(2)`.
+    Quotactl,
+    /// `close_range(2)`.
+    CloseRange,
+    /// `prctl(2)`.
+    Prctl,
+}
+
+impl Syscall {
+    /// The system call number for the architecture this crate is built for.
+    fn number(self) -> u32 {
+        // Linux system call numbers are small non-negative constants, so the cast is lossless.
+        match self {
+            Self::Mount => libc::SYS_mount as u32,
+            Self::Umount2 => libc::SYS_umount2 as u32,
+            Self::PivotRoot => libc::SYS_pivot_root as u32,
+            Self::Chroot => libc::SYS_chroot as u32,
+            Self::MoveMount => libc::SYS_move_mount as u32,
+            Self::OpenTree => libc::SYS_open_tree as u32,
+            Self::MountSetattr => libc::SYS_mount_setattr as u32,
+            Self::Fsopen => libc::SYS_fsopen as u32,
+            Self::Fsconfig => libc::SYS_fsconfig as u32,
+            Self::Fsmount => libc::SYS_fsmount as u32,
+            Self::Fspick => libc::SYS_fspick as u32,
+            Self::OpenByHandleAt => libc::SYS_open_by_handle_at as u32,
+            Self::Unshare => libc::SYS_unshare as u32,
+            Self::Setns => libc::SYS_setns as u32,
+            Self::Bpf => libc::SYS_bpf as u32,
+            Self::PerfEventOpen => libc::SYS_perf_event_open as u32,
+            Self::Userfaultfd => libc::SYS_userfaultfd as u32,
+            Self::Ptrace => libc::SYS_ptrace as u32,
+            Self::ProcessVmReadv => libc::SYS_process_vm_readv as u32,
+            Self::ProcessVmWritev => libc::SYS_process_vm_writev as u32,
+            Self::Keyctl => libc::SYS_keyctl as u32,
+            Self::AddKey => libc::SYS_add_key as u32,
+            Self::RequestKey => libc::SYS_request_key as u32,
+            Self::KexecLoad => libc::SYS_kexec_load as u32,
+            Self::KexecFileLoad => KEXEC_FILE_LOAD,
+            Self::InitModule => libc::SYS_init_module as u32,
+            Self::FinitModule => libc::SYS_finit_module as u32,
+            Self::DeleteModule => libc::SYS_delete_module as u32,
+            Self::Reboot => libc::SYS_reboot as u32,
+            Self::Syslog => libc::SYS_syslog as u32,
+            Self::IoUringSetup => libc::SYS_io_uring_setup as u32,
+            Self::IoUringEnter => libc::SYS_io_uring_enter as u32,
+            Self::IoUringRegister => libc::SYS_io_uring_register as u32,
+            Self::Settimeofday => libc::SYS_settimeofday as u32,
+            Self::ClockSettime => libc::SYS_clock_settime as u32,
+            Self::ClockAdjtime => libc::SYS_clock_adjtime as u32,
+            Self::Adjtimex => libc::SYS_adjtimex as u32,
+            Self::Sethostname => libc::SYS_sethostname as u32,
+            Self::Setdomainname => libc::SYS_setdomainname as u32,
+            Self::Acct => libc::SYS_acct as u32,
+            Self::Swapon => libc::SYS_swapon as u32,
+            Self::Swapoff => libc::SYS_swapoff as u32,
+            Self::Quotactl => libc::SYS_quotactl as u32,
+            Self::CloseRange => libc::SYS_close_range as u32,
+            Self::Prctl => libc::SYS_prctl as u32,
+        }
+    }
+}
+
+/// Denies `syscalls` for the calling thread and for every process it starts later.
+///
+/// A denied call returns `errno` without running. Every other call is allowed. The filter
+/// cannot be removed, so the denial lasts as long as the thread and its descendants. The call
+/// first sets `no_new_privs`, which the kernel requires before an unprivileged thread may
+/// install a filter; that setting is also permanent.
+///
+/// # Errors
+///
+/// Returns the OS error when `no_new_privs` cannot be set, and when the kernel rejects the
+/// filter. The kernel rejects a filter with more than 4096 instructions with `EINVAL`. Returns
+/// an [`io::ErrorKind::InvalidInput`] error, whose source is the length conversion error, when
+/// the filter has more than `u16::MAX` instructions. Nothing is denied after an error.
+pub fn deny_syscalls(syscalls: &[Syscall], errno: NonZeroU16) -> io::Result<()> {
+    rustix::thread::set_no_new_privs(true)
+        .map_err(io::Error::from)
+        .and_then(|()| install(&mut filter_program(syscalls, errno)))
+}
+
+/// Builds the BPF program. Its instructions are checked in order, so the architecture and
+/// system call number are loaded once and each denied call costs two instructions.
+fn filter_program(syscalls: &[Syscall], errno: NonZeroU16) -> Vec<libc::sock_filter> {
+    let deny = libc::SECCOMP_RET_ERRNO | u32::from(errno.get());
+    let mut program = vec![
+        statement(BPF_LD_W_ABS, ARCH_OFFSET),
+        jump(BPF_JEQ_K, AUDIT_ARCH, 1, 0),
+        statement(BPF_RET_K, libc::SECCOMP_RET_KILL_PROCESS),
+        statement(BPF_LD_W_ABS, NR_OFFSET),
+    ];
+    #[cfg(target_arch = "x86_64")]
+    program.extend([
+        jump(BPF_JGE_K, X32_SYSCALL_BIT, 0, 1),
+        statement(BPF_RET_K, deny),
+    ]);
+    for syscall in syscalls {
+        program.push(jump(BPF_JEQ_K, syscall.number(), 0, 1));
+        program.push(statement(BPF_RET_K, deny));
+    }
+    program.push(statement(BPF_RET_K, libc::SECCOMP_RET_ALLOW));
+    program
+}
+
+/// Installs `program` as the calling thread's filter.
+fn install(program: &mut [libc::sock_filter]) -> io::Result<()> {
+    let len = u16::try_from(program.len())
+        .map_err(|source| io::Error::new(io::ErrorKind::InvalidInput, source))?;
+    let filter = libc::sock_fprog {
+        len,
+        filter: program.as_mut_ptr(),
+    };
+    // SAFETY: `PR_SET_SECCOMP` with `SECCOMP_MODE_FILTER` reads one `sock_fprog` through the
+    // third argument. `filter` lives on this stack frame until `prctl` returns, and its `filter`
+    // pointer addresses `len` instructions in `program`, which is borrowed for the same span.
+    // The kernel copies the program before returning, so nothing it reads outlives the call. The
+    // remaining arguments are integers, and no memory is written through them.
+    let result = unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::c_ulong::from(libc::SECCOMP_MODE_FILTER),
+            std::ptr::from_ref(&filter),
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+const KEXEC_FILE_LOAD: u32 = libc::SYS_kexec_file_load as u32;
+// libc leaves this constant out for the musl aarch64 target. 294 is the asm-generic number that
+// aarch64 uses, and the same value libc defines for the gnu target.
+#[cfg(target_arch = "aarch64")]
+const KEXEC_FILE_LOAD: u32 = 294;
+
+const BPF_LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+const BPF_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+#[cfg(target_arch = "x86_64")]
+const BPF_JGE_K: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
+const BPF_RET_K: u16 = 0x06; // BPF_RET | BPF_K
+
+/// Offset of `seccomp_data.nr`, the system call number.
+const NR_OFFSET: u32 = 0;
+/// Offset of `seccomp_data.arch`.
+const ARCH_OFFSET: u32 = 4;
+/// Set in the number of every x32 system call on x86_64.
+#[cfg(target_arch = "x86_64")]
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+#[cfg(target_arch = "x86_64")]
+const AUDIT_ARCH: u32 = 0xC000_003E; // AUDIT_ARCH_X86_64
+#[cfg(target_arch = "aarch64")]
+const AUDIT_ARCH: u32 = 0xC000_00B7; // AUDIT_ARCH_AARCH64
+
+const fn statement(code: u16, k: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+const fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter { code, jt, jf, k }
+}
