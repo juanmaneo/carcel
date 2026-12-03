@@ -1,4 +1,52 @@
-use minivm::{ElfError, ElfImage};
+use minivm::{ElfError, ElfImage, ElfLoadError, GuestMemory};
+
+#[derive(Debug, Eq, PartialEq)]
+enum MemoryOperation {
+    Write { address: u64, bytes: Vec<u8> },
+    Zero { address: u64, length: u64 },
+}
+
+struct FakeGuestMemory {
+    operations: Vec<MemoryOperation>,
+    fail_write: bool,
+    fail_zero: bool,
+}
+
+impl FakeGuestMemory {
+    fn new() -> Self {
+        Self {
+            operations: Vec::new(),
+            fail_write: false,
+            fail_zero: false,
+        }
+    }
+}
+
+impl GuestMemory for FakeGuestMemory {
+    type Error = &'static str;
+
+    fn write_physical(&mut self, address: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.operations.push(MemoryOperation::Write {
+            address,
+            bytes: bytes.to_vec(),
+        });
+        if self.fail_write {
+            Err("write denied")
+        } else {
+            Ok(())
+        }
+    }
+
+    fn zero_physical(&mut self, address: u64, length: u64) -> Result<(), Self::Error> {
+        self.operations
+            .push(MemoryOperation::Zero { address, length });
+        if self.fail_zero {
+            Err("zero denied")
+        } else {
+            Ok(())
+        }
+    }
+}
 
 const ELF_HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
@@ -72,6 +120,79 @@ fn parses_load_segments_and_exposes_their_file_bytes() {
     assert!(!segments[0].flags().writable());
     assert!(segments[0].flags().executable());
     assert_eq!(segments[0].file_data(), b"code");
+}
+
+#[test]
+fn loads_segment_bytes_and_zero_fills_the_bss_tail() {
+    let bytes = valid_elf();
+    let image = ElfImage::parse(&bytes).expect("the valid ELF64 image should parse");
+    let mut memory = FakeGuestMemory::new();
+
+    assert_eq!(image.load_into(&mut memory), Ok(()));
+    assert_eq!(
+        memory.operations,
+        [
+            MemoryOperation::Write {
+                address: 0x100000,
+                bytes: b"code".to_vec(),
+            },
+            MemoryOperation::Zero {
+                address: 0x100004,
+                length: 4,
+            },
+        ]
+    );
+}
+
+#[test]
+fn elf_loading_skips_zero_fill_when_file_data_covers_the_segment() {
+    let mut bytes = valid_elf();
+    put_u64(&mut bytes, LOAD_HEADER_OFFSET + 40, 4);
+    let image = ElfImage::parse(&bytes).expect("a fully file-backed segment should parse");
+    let mut memory = FakeGuestMemory::new();
+
+    assert_eq!(image.load_into(&mut memory), Ok(()));
+    assert_eq!(
+        memory.operations,
+        [MemoryOperation::Write {
+            address: 0x100000,
+            bytes: b"code".to_vec(),
+        }]
+    );
+}
+
+#[test]
+fn elf_loading_preserves_write_failure_and_stops_before_zeroing() {
+    let bytes = valid_elf();
+    let image = ElfImage::parse(&bytes).expect("the valid ELF64 image should parse");
+    let mut memory = FakeGuestMemory::new();
+    memory.fail_write = true;
+
+    assert_eq!(
+        image.load_into(&mut memory),
+        Err(ElfLoadError::Write {
+            address: 0x100000,
+            error: "write denied",
+        })
+    );
+    assert_eq!(memory.operations.len(), 1);
+}
+
+#[test]
+fn elf_loading_preserves_zero_fill_failure_after_copying_file_bytes() {
+    let bytes = valid_elf();
+    let image = ElfImage::parse(&bytes).expect("the valid ELF64 image should parse");
+    let mut memory = FakeGuestMemory::new();
+    memory.fail_zero = true;
+
+    assert_eq!(
+        image.load_into(&mut memory),
+        Err(ElfLoadError::Zero {
+            address: 0x100004,
+            error: "zero denied",
+        })
+    );
+    assert_eq!(memory.operations.len(), 2);
 }
 
 #[test]

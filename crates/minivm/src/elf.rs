@@ -70,6 +70,36 @@ pub enum ElfError {
     EntryNotExecutable,
 }
 
+/// Failure returned while copying a validated ELF image into guest physical memory.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ElfLoadError<E> {
+    /// The memory backend rejected the segment's file-backed bytes.
+    Write { address: u64, error: E },
+    /// The memory backend rejected zero-initialization of a segment's trailing bytes.
+    Zero { address: u64, error: E },
+}
+
+/// Bounded physical-memory operations used by [`ElfImage::load_into`].
+pub trait GuestMemory {
+    /// Error returned by the platform memory implementation.
+    type Error;
+
+    /// Copy bytes into guest physical memory at `address`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend error when the requested address range cannot be written.
+    fn write_physical(&mut self, address: u64, bytes: &[u8]) -> Result<(), Self::Error>;
+
+    /// Initialize a guest physical memory range to zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend error when the requested address range cannot be initialized.
+    fn zero_physical(&mut self, address: u64, length: u64) -> Result<(), Self::Error>;
+}
+
 /// A validated ELF64 x86_64 executable image.
 ///
 /// The parser accepts static `ET_EXEC` images with bounded program headers and
@@ -229,6 +259,38 @@ impl<'a> ElfImage<'a> {
         LoadSegments {
             segments: &self.segments[..self.segment_count],
         }
+    }
+
+    /// Copy file-backed bytes and zero-fill each validated segment in guest physical memory.
+    ///
+    /// This performs writes in segment order and is not transactional: if the backend rejects
+    /// an operation, earlier segment writes remain in place. It does not create mappings or
+    /// transfer control to the entry point.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElfLoadError::Write`] or [`ElfLoadError::Zero`] with the failing guest
+    /// physical address and the backend's original error.
+    pub fn load_into<M: GuestMemory>(&self, memory: &mut M) -> Result<(), ElfLoadError<M::Error>> {
+        for segment in self.segments() {
+            let address = segment.physical_address();
+            memory
+                .write_physical(address, segment.file_data())
+                .map_err(|error| ElfLoadError::Write { address, error })?;
+
+            let zero_length = segment.memory_size() - segment.file_size();
+            if zero_length > 0 {
+                // The parser proved the entire memory range fits in u64 and file_size <= memory_size.
+                let zero_address = address + segment.file_size();
+                memory
+                    .zero_physical(zero_address, zero_length)
+                    .map_err(|error| ElfLoadError::Zero {
+                        address: zero_address,
+                        error,
+                    })?;
+            }
+        }
+        Ok(())
     }
 }
 
