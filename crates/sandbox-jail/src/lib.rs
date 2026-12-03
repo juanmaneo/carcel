@@ -1,4 +1,8 @@
-//! Resource quotas enforced between the permission layer and the PAL.
+//! Resource quotas and network/timing policy enforced between the permission layer and the PAL.
+
+mod policy;
+
+pub use policy::{NetworkPolicy, PolicyError, SleepPolicy};
 
 use sandbox_types::lock_unpoisoned;
 use std::{
