@@ -103,6 +103,31 @@ fn a_default_sandbox_refuses_any_nonzero_sleep() {
 }
 
 #[test]
+fn exhausted_operation_quota_denies_sleep_before_the_pal() {
+    let pal = FakePal::new();
+    let limits = Limits {
+        max_operations: 0,
+        ..Limits::default()
+    };
+    let sandbox = Sandbox::new(pal.clone(), credentials(), limits).expect("sandbox root");
+    let before = pal.call_count();
+
+    let error = sandbox
+        .sleep(Duration::ZERO)
+        .expect_err("sleep should fail when the operation quota is exhausted");
+    assert_eq!(
+        error.kind(),
+        ErrorKind::Other,
+        "the quota error should propagate"
+    );
+    assert_eq!(
+        pal.call_count(),
+        before,
+        "quota denial must not call the PAL"
+    );
+}
+
+#[test]
 fn network_checks_consume_the_operation_quota() {
     let limits = Limits {
         max_operations: 1,
