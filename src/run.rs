@@ -1,9 +1,8 @@
 use sandbox_run::{PlanBuilder, enter_namespace, launch_command};
 use std::{
-    convert::Infallible,
     ffi::OsString,
     fs, io,
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -52,14 +51,14 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<i32> {
 }
 
 /// Runs inside the namespaces: builds the root under the staging directory named by the first
-/// argument, pivots into it, and execs the guest. A successful `exec` replaces the process, so
-/// this function only ever returns an error.
+/// argument, pivots into it, runs the guest as a child and returns its exit status. The guest is
+/// not exec'd in place so that this process exits normally.
 ///
 /// # Errors
 ///
 /// Returns an I/O error for malformed arguments, invalid directives, a failed mount or pivot,
-/// or a failed `exec` of the guest.
-pub fn enter(arguments: impl Iterator<Item = OsString>) -> io::Result<Infallible> {
+/// or a guest that cannot be started.
+pub fn enter(arguments: impl Iterator<Item = OsString>) -> io::Result<i32> {
     let mut arguments = arguments.peekable();
     let new_root = PathBuf::from(arguments.next().ok_or_else(usage)?);
     let (directives, program) = parse(arguments)?;
@@ -68,7 +67,8 @@ pub fn enter(arguments: impl Iterator<Item = OsString>) -> io::Result<Infallible
 
     let mut program = program.into_iter();
     let guest = program.next().ok_or_else(usage)?;
-    Err(Command::new(guest).args(program).exec())
+    let status = Command::new(guest).args(program).status()?;
+    Ok(exit_code(&status))
 }
 
 /// A staging directory that is removed when the run finishes.

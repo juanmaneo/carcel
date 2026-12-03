@@ -45,6 +45,13 @@ fn run_sh(root: &Path, script: &str) -> Option<Output> {
         .arg("--ro-bind")
         .arg(root.join("data"))
         .arg("/data");
+    // Under coverage the launcher process writes its profile at exit, after the host root is
+    // detached, so the profile directory must stay reachable at the same path.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE")
+        && let Some(dir) = Path::new(&profile).parent()
+    {
+        command.arg("--bind").arg(dir).arg(dir);
+    }
     for (source, target) in SYSTEM_BINDS {
         command.arg("--ro-bind").arg(source).arg(target);
     }

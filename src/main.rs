@@ -73,7 +73,7 @@ fn main() {
         Some(run::ENTER_SUBCOMMAND) => {
             arguments.next();
             match run::enter(arguments) {
-                Ok(never) => match never {},
+                Ok(code) => std::process::exit(code),
                 Err(error) => exit_with(&error),
             }
         }
