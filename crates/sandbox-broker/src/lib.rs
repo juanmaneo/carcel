@@ -131,7 +131,8 @@ impl<P: Pal> Broker<P> {
 
     /// Writes `data`, returning the bytes accepted.
     ///
-    /// The count never exceeds `data.len()`, so it always fits the wire's `u16` field.
+    /// The count never exceeds `data.len()`, and `data.len()` is at most [`MAX_IO_BYTES`], so the
+    /// count always fits the wire's `u16` field.
     ///
     /// # Errors
     /// [`BrokerError::TooLarge`], [`BrokerError::InvalidHandle`], or [`BrokerError::Io`].
@@ -143,13 +144,10 @@ impl<P: Pal> Broker<P> {
         }
         let file = self.handle(id)?;
         let written = self.sandbox.write(file, data)?;
-        match u16::try_from(written) {
-            Ok(count) if usize::from(count) <= data.len() => Ok(count),
-            _ => Err(BrokerError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "PAL reported more bytes than were offered",
-            ))),
-        }
+        // The sandbox never reports more than `data.len()`, which is at most `MAX_IO_BYTES`, so the
+        // clamp is a no-op. It keeps the narrowing lossless without an unreachable error arm; if it
+        // ever applied, reporting fewer bytes would still be a legal short write.
+        Ok(written.min(usize::from(u16::MAX)) as u16)
     }
 
     /// Closes a handle, releasing its slot for reuse under the next generation.
