@@ -4,6 +4,7 @@
 #![allow(unsafe_code)] // Foreign calls into Hypervisor.framework; see the SAFETY comments.
 
 use crate::hypervisor::{HvError, Register, check_status};
+use std::io::{self, Write};
 use std::marker::PhantomData;
 
 #[link(name = "Hypervisor", kind = "framework")]
@@ -19,6 +20,18 @@ unsafe extern "C" {
 
 const HV_VM_DEFAULT: u64 = 0;
 const HV_VCPU_DEFAULT: u64 = 0;
+
+/// `Drop` cannot return an error, so a failed teardown call is written to stderr instead of
+/// being discarded. The write is best effort: `eprintln!` would panic if stderr fails, and a
+/// panic during unwinding aborts the process, so the write result is ignored on purpose.
+fn report_drop_failure(call: &str, result: Result<(), HvError>) {
+    if let Err(err) = result {
+        let _ = writeln!(
+            io::stderr(),
+            "sandbox-hal: {call} failed during drop: {err}"
+        );
+    }
+}
 
 /// The process-wide VM (the framework allows one per task). Destroyed on drop.
 #[derive(Debug)]
@@ -41,8 +54,8 @@ impl Vm {
 impl Drop for Vm {
     fn drop(&mut self) {
         // SAFETY: no arguments; `Vcpu` borrows `Vm`, so all vCPUs are already destroyed.
-        // Best-effort cleanup: a destroy failure cannot be handled in drop.
-        let _ = unsafe { hv_vm_destroy() };
+        let status = unsafe { hv_vm_destroy() };
+        report_drop_failure("hv_vm_destroy", check_status(status));
     }
 }
 
@@ -106,7 +119,7 @@ impl<'vm> Vcpu<'vm> {
 impl Drop for Vcpu<'_> {
     fn drop(&mut self) {
         // SAFETY: integer argument; `Vcpu` is `!Send`, so this runs on the owning thread.
-        // Best-effort cleanup: a destroy failure cannot be handled in drop.
-        let _ = unsafe { hv_vcpu_destroy(self.id) };
+        let status = unsafe { hv_vcpu_destroy(self.id) };
+        report_drop_failure("hv_vcpu_destroy", check_status(status));
     }
 }
