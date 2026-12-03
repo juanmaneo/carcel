@@ -5,7 +5,7 @@
 
 const ELF_HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
-const MAX_PROGRAM_HEADERS: u16 = 1024;
+const MAX_PROGRAM_HEADERS: usize = 1024;
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const EV_CURRENT: u8 = 1;
@@ -17,7 +17,7 @@ const PT_NOTE: u32 = 4;
 const XEN_NOTE_OWNER: &[u8] = b"Xen\0";
 const XEN_ELFNOTE_PHYS32_ENTRY: u32 = 18;
 const NOTE_HEADER_SIZE: usize = 12;
-const MAX_LOAD_SEGMENTS: usize = MAX_PROGRAM_HEADERS as usize;
+const MAX_LOAD_SEGMENTS: usize = MAX_PROGRAM_HEADERS;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -180,7 +180,7 @@ impl<'a> ElfImage<'a> {
             return Err(ElfError::InvalidProgramHeaderSize);
         }
 
-        let program_header_count = read_u16(image, 56);
+        let program_header_count = usize::from(read_u16(image, 56));
         if program_header_count == 0 {
             return Err(ElfError::NoProgramHeaders);
         }
@@ -188,22 +188,17 @@ impl<'a> ElfImage<'a> {
             return Err(ElfError::TooManyProgramHeaders);
         }
 
-        let program_header_offset = read_u64(image, 32);
-        // The count is capped at MAX_PROGRAM_HEADERS, so this product cannot overflow u64.
-        let program_header_length = u64::from(program_header_count) * 56;
-        let Some(program_header_end) = program_header_offset.checked_add(program_header_length)
-        else {
-            return Err(ElfError::InvalidProgramHeaderTable);
-        };
-        // A Rust slice length is representable as u64 on every target supported by this crate.
-        let image_length = image.len() as u64;
-        if program_header_end > image_length {
-            return Err(ElfError::InvalidProgramHeaderTable);
-        }
-        // Both offsets are bounded by `image.len()`, so these conversions are lossless.
-        let program_header_start = program_header_offset as usize;
-        let program_header_end = program_header_end as usize;
-        let program_headers = &image[program_header_start..program_header_end];
+        let program_header_start = usize::try_from(read_u64(image, 32))
+            .map_err(|_| ElfError::InvalidProgramHeaderTable)?;
+        let program_header_length = program_header_count
+            .checked_mul(PROGRAM_HEADER_SIZE)
+            .ok_or(ElfError::InvalidProgramHeaderTable)?;
+        let program_header_end = program_header_start
+            .checked_add(program_header_length)
+            .ok_or(ElfError::InvalidProgramHeaderTable)?;
+        let program_headers = image
+            .get(program_header_start..program_header_end)
+            .ok_or(ElfError::InvalidProgramHeaderTable)?;
 
         let entry = read_u64(image, 24);
         let mut segments = [None; MAX_LOAD_SEGMENTS];
@@ -217,17 +212,18 @@ impl<'a> ElfImage<'a> {
                 return Err(ElfError::UnsupportedProgramHeader);
             }
             if header_type == PT_NOTE {
-                parse_notes(header, image, image_length, &mut pvh_entry)?;
+                parse_notes(header, image, &mut pvh_entry)?;
                 continue;
             }
             if header_type != PT_LOAD {
                 continue;
             }
 
-            let segment = parse_load_segment(header, image, image_length)?;
+            let segment = parse_load_segment(header, image)?;
             if segment.flags.executable
-                && entry >= segment.virtual_address
-                && entry < segment.virtual_address + segment.memory_size
+                && entry
+                    .checked_sub(segment.virtual_address)
+                    .is_some_and(|offset| offset < segment.memory_size)
             {
                 entry_is_executable = true;
             }
@@ -253,8 +249,13 @@ impl<'a> ElfImage<'a> {
                     return Err(ElfError::OverlappingLoadSegments);
                 }
             }
-            segments[segment_count] = Some(segment);
-            segment_count += 1;
+            let slot = segments
+                .get_mut(segment_count)
+                .ok_or(ElfError::TooManyProgramHeaders)?;
+            *slot = Some(segment);
+            segment_count = segment_count
+                .checked_add(1)
+                .ok_or(ElfError::TooManyProgramHeaders)?;
         }
 
         if segment_count == 0 {
@@ -309,12 +310,10 @@ impl<'a> ElfImage<'a> {
                 .write_physical(address, segment.file_data())
                 .map_err(|error| ElfLoadError::Write { address, error })?;
 
-            let zero_length = segment.memory_size() - segment.file_size();
-            if zero_length > 0 {
-                // The parser proved the entire memory range fits in u64 and file_size <= memory_size.
-                let zero_address = address + segment.file_size();
+            if segment.zero_length > 0 {
+                let zero_address = segment.zero_address;
                 memory
-                    .zero_physical(zero_address, zero_length)
+                    .zero_physical(zero_address, segment.zero_length)
                     .map_err(|error| ElfLoadError::Zero {
                         address: zero_address,
                         error,
@@ -356,6 +355,9 @@ pub struct LoadSegment<'a> {
     physical_address: u64,
     virtual_address: u64,
     memory_size: u64,
+    file_size: u64,
+    zero_address: u64,
+    zero_length: u64,
     flags: SegmentFlags,
     file_data: &'a [u8],
 }
@@ -373,7 +375,7 @@ impl<'a> LoadSegment<'a> {
 
     /// Return the number of bytes to initialize from the ELF file.
     pub const fn file_size(self) -> u64 {
-        self.file_data.len() as u64
+        self.file_size
     }
 
     /// Return the total memory size, including zero-initialized trailing bytes.
@@ -407,11 +409,7 @@ impl<'image, 'segments> Iterator for LoadSegments<'image, 'segments> {
     }
 }
 
-fn parse_load_segment<'a>(
-    header: &[u8],
-    image: &'a [u8],
-    image_length: u64,
-) -> Result<LoadSegment<'a>, ElfError> {
+fn parse_load_segment<'a>(header: &[u8], image: &'a [u8]) -> Result<LoadSegment<'a>, ElfError> {
     let raw_flags = read_u32(header, 4);
     if raw_flags & !KNOWN_SEGMENT_FLAGS != 0 {
         return Err(ElfError::UnsupportedSegmentFlags);
@@ -426,32 +424,41 @@ fn parse_load_segment<'a>(
     let file_size = read_u64(header, 32);
     let memory_size = read_u64(header, 40);
     let alignment = read_u64(header, 48);
-    let Some(file_end) = file_offset.checked_add(file_size) else {
-        return Err(ElfError::InvalidLoadSegment);
-    };
+    let file_start = usize::try_from(file_offset).map_err(|_| ElfError::InvalidLoadSegment)?;
+    let file_length = usize::try_from(file_size).map_err(|_| ElfError::InvalidLoadSegment)?;
+    let file_end = file_start
+        .checked_add(file_length)
+        .ok_or(ElfError::InvalidLoadSegment)?;
+    let file_data = image
+        .get(file_start..file_end)
+        .ok_or(ElfError::InvalidLoadSegment)?;
     if virtual_address.checked_add(memory_size).is_none()
         || physical_address.checked_add(memory_size).is_none()
     {
         return Err(ElfError::InvalidLoadSegment);
     }
-    if memory_size == 0 || file_size > memory_size || file_end > image_length {
+    if memory_size == 0 {
         return Err(ElfError::InvalidLoadSegment);
     }
+    let zero_length = memory_size
+        .checked_sub(file_size)
+        .ok_or(ElfError::InvalidLoadSegment)?;
+    let zero_address = physical_address
+        .checked_add(file_size)
+        .ok_or(ElfError::InvalidLoadSegment)?;
     if alignment > 1
         && (!alignment.is_power_of_two() || file_offset % alignment != virtual_address % alignment)
     {
         return Err(ElfError::InvalidLoadSegment);
     }
 
-    // The validated end is bounded by `image.len()`, so both conversions are lossless.
-    let file_offset = file_offset as usize;
-    let file_size = file_size as usize;
-    // `file_end` was checked against the image length above, so this sum cannot overflow.
-    let file_data = &image[file_offset..file_offset + file_size];
     Ok(LoadSegment {
         physical_address,
         virtual_address,
         memory_size,
+        file_size,
+        zero_address,
+        zero_length,
         flags: SegmentFlags {
             readable: raw_flags & PF_R != 0,
             writable: raw_flags & PF_W != 0,
@@ -461,19 +468,12 @@ fn parse_load_segment<'a>(
     })
 }
 
-fn parse_notes(
-    header: &[u8],
-    image: &[u8],
-    image_length: u64,
-    pvh_entry: &mut Option<u32>,
-) -> Result<(), ElfError> {
-    let offset = read_u64(header, 8);
-    let end = offset
-        .checked_add(read_u64(header, 32))
-        .filter(|end| *end <= image_length)
+fn parse_notes(header: &[u8], image: &[u8], pvh_entry: &mut Option<u32>) -> Result<(), ElfError> {
+    let start = note_usize(read_u64(header, 8))?;
+    let end = start
+        .checked_add(note_usize(read_u64(header, 32))?)
         .ok_or(ElfError::InvalidNote)?;
-    // `end` is bounded by `image.len()`, so both conversions are lossless.
-    let mut rest = &image[offset as usize..end as usize];
+    let mut rest = image.get(start..end).ok_or(ElfError::InvalidNote)?;
     while !rest.is_empty() {
         if rest.iter().all(|byte| *byte == 0) {
             break;
@@ -481,31 +481,44 @@ fn parse_notes(
         let (fixed, body) = rest
             .split_first_chunk::<NOTE_HEADER_SIZE>()
             .ok_or(ElfError::InvalidNote)?;
-        let name_size = u64::from(read_u32(fixed, 0));
-        let desc_size = u64::from(read_u32(fixed, 4));
-        // ELF notes pad the name and descriptor to 4 bytes; u64 cannot overflow from u32 sizes.
-        let desc_start = (name_size + 3) & !3;
-        let desc_end = desc_start + ((desc_size + 3) & !3);
+        let name_size = note_usize(u64::from(read_u32(fixed, 0)))?;
+        let desc_size = note_usize(u64::from(read_u32(fixed, 4)))?;
+        let desc_start = padded_to_four(name_size).ok_or(ElfError::InvalidNote)?;
+        let desc_end = padded_to_four(desc_size)
+            .and_then(|padded| desc_start.checked_add(padded))
+            .ok_or(ElfError::InvalidNote)?;
         // An all-zero tail is padding and was accepted above; a zero header followed by
         // any nonzero byte is malformed.
         if fixed.iter().all(|byte| *byte == 0) {
             return Err(ElfError::InvalidNote);
         }
-        if desc_end > body.len() as u64 {
+        if desc_end > body.len() {
             return Err(ElfError::InvalidNote);
         }
-        // Every bound below is at most `desc_end`, which fits in `body`.
-        let name = &body[..name_size as usize];
-        let desc = &body[desc_start as usize..(desc_start + desc_size) as usize];
+        let desc_data_end = desc_start
+            .checked_add(desc_size)
+            .ok_or(ElfError::InvalidNote)?;
+        let name = body.get(..name_size).ok_or(ElfError::InvalidNote)?;
+        let desc = body
+            .get(desc_start..desc_data_end)
+            .ok_or(ElfError::InvalidNote)?;
         if name == XEN_NOTE_OWNER && read_u32(fixed, 8) == XEN_ELFNOTE_PHYS32_ENTRY {
             if desc.len() != 4 || pvh_entry.is_some() {
                 return Err(ElfError::InvalidNote);
             }
             *pvh_entry = Some(read_u32(desc, 0));
         }
-        rest = &body[desc_end as usize..];
+        rest = body.get(desc_end..).ok_or(ElfError::InvalidNote)?;
     }
     Ok(())
+}
+
+fn note_usize(value: u64) -> Result<usize, ElfError> {
+    usize::try_from(value).map_err(|_| ElfError::InvalidNote)
+}
+
+fn padded_to_four(size: usize) -> Option<usize> {
+    size.checked_add(3).map(|padded| padded & !3)
 }
 
 fn ranges_overlap(
