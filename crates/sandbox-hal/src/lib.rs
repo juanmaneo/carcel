@@ -3,8 +3,16 @@
 //! This is the only crate in the workspace allowed to contain `unsafe`. Each unsafe block is
 //! confined to one module per host call and documented with a `// SAFETY:` comment.
 
+pub mod hypervisor;
+
 #[cfg(target_os = "linux")]
 mod linux;
 
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+mod macos_x86_64;
+
 #[cfg(target_os = "linux")]
 pub use linux::close_inherited_descriptors;
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub use macos_x86_64::{Vcpu, Vm};
