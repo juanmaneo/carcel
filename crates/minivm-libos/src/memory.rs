@@ -125,7 +125,6 @@ pub enum AddressSpaceError {
 /// W^X alias checks are local to this instance and do not coordinate separate address spaces.
 pub struct AddressSpace<const N: usize> {
     mappings: [Option<PageMapping>; N],
-    length: usize,
 }
 
 impl<const N: usize> AddressSpace<N> {
@@ -133,18 +132,17 @@ impl<const N: usize> AddressSpace<N> {
     pub const fn new() -> Self {
         Self {
             mappings: [None; N],
-            length: 0,
         }
     }
 
     /// Return the number of pages currently mapped.
-    pub const fn len(&self) -> usize {
-        self.length
+    pub fn len(&self) -> usize {
+        self.mappings.iter().flatten().count()
     }
 
     /// Return whether the address space has no mapped pages.
-    pub const fn is_empty(&self) -> bool {
-        self.length == 0
+    pub fn is_empty(&self) -> bool {
+        self.mappings.iter().all(Option::is_none)
     }
 
     /// Iterate over the current mappings in their fixed-slot order.
@@ -193,16 +191,11 @@ impl<const N: usize> AddressSpace<N> {
         let Some(slot) = self.mappings.iter_mut().find(|slot| slot.is_none()) else {
             return Err(AddressSpaceError::CapacityExceeded);
         };
-        let next_length = self
-            .length
-            .checked_add(1)
-            .ok_or(AddressSpaceError::CapacityExceeded)?;
         *slot = Some(PageMapping {
             virtual_page,
             page_id,
             permissions,
         });
-        self.length = next_length;
         Ok(())
     }
 
@@ -221,14 +214,7 @@ impl<const N: usize> AddressSpace<N> {
         }) else {
             return Err(AddressSpaceError::NotMapped);
         };
-        // A found mapping is always counted, so this underflow check is unreachable. It runs
-        // before the slot is cleared so an underflow cannot leave the mapping removed but counted.
-        let next_length = self
-            .length
-            .checked_sub(1)
-            .ok_or(AddressSpaceError::NotMapped)?;
         self.mappings[index] = None;
-        self.length = next_length;
         Ok(mapping)
     }
 

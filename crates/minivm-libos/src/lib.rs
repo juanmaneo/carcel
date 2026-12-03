@@ -27,10 +27,25 @@ pub use ramfs::{RamFile, RamFs};
 
 use minivm::{FrameGrant, FramePool, FramePoolError};
 
+/// Source of physical frame grants for a [`PageAllocator`].
+///
+/// The allocator passes `release_frame` only grants it received from `acquire_frame`.
 pub trait FrameProvider {
+    /// Error reported by the provider, wrapped in [`PageError::Provider`].
     type Error;
 
+    /// Acquire one frame grant for a new page.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider's error when no frame can be granted.
     fn acquire_frame(&mut self) -> Result<FrameGrant, Self::Error>;
+
+    /// Return a frame grant previously obtained from `acquire_frame`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider's error when the grant cannot be released.
     fn release_frame(&mut self, grant: &FrameGrant) -> Result<(), Self::Error>;
 }
 
@@ -84,7 +99,6 @@ impl PageSlot {
 pub struct PageAllocator<P, const N: usize> {
     allocator_id: u64,
     quota: usize,
-    live_pages: usize,
     provider: P,
     slots: [PageSlot; N],
 }
@@ -94,32 +108,36 @@ impl<P: FrameProvider, const N: usize> PageAllocator<P, N> {
         Self {
             allocator_id,
             quota: core::cmp::min(quota, N),
-            live_pages: 0,
             provider,
             slots: core::array::from_fn(|_| PageSlot::empty()),
         }
     }
 
-    pub const fn live_pages(&self) -> usize {
-        self.live_pages
+    /// Return the number of pages that currently hold a provider frame.
+    pub fn live_pages(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.grant.is_some())
+            .count()
     }
 
+    /// Allocate a page and acquire its frame from the provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PageError::QuotaExceeded`] if the quota is reached or no slot can still
+    /// advance its generation, or [`PageError::Provider`] if the provider cannot supply a
+    /// frame. A failed allocation leaves the allocator unchanged.
     pub fn allocate(&mut self) -> Result<PageId, PageError<P::Error>> {
         let Some((slot_index, generation)) = self.reusable_slot() else {
             return Err(PageError::QuotaExceeded);
         };
-        if self.live_pages >= self.quota {
+        if self.live_pages() >= self.quota {
             return Err(PageError::QuotaExceeded);
         }
-        // Counting before acquiring keeps a counter overflow from leaking a provider frame.
-        let next_live_pages = self
-            .live_pages
-            .checked_add(1)
-            .ok_or(PageError::QuotaExceeded)?;
         let grant = self.provider.acquire_frame().map_err(PageError::Provider)?;
         self.slots[slot_index].generation = generation;
         self.slots[slot_index].grant = Some(grant);
-        self.live_pages = next_live_pages;
         Ok(PageId {
             allocator: self.allocator_id,
             slot: slot_index,
@@ -149,17 +167,10 @@ impl<P: FrameProvider, const N: usize> PageAllocator<P, N> {
     pub fn release(&mut self, page: PageId) -> Result<(), PageError<P::Error>> {
         let (slot_index, grant) =
             live_grant(&self.slots, self.allocator_id, page).ok_or(PageError::InvalidPageId)?;
-        // Every live page is counted, so this underflow check is unreachable. It runs before
-        // the provider call so an underflow cannot release a frame and leave the count wrong.
-        let next_live_pages = self
-            .live_pages
-            .checked_sub(1)
-            .ok_or(PageError::InvalidPageId)?;
         self.provider
             .release_frame(grant)
             .map_err(PageError::Provider)?;
         self.slots[slot_index].grant = None;
-        self.live_pages = next_live_pages;
         Ok(())
     }
 
