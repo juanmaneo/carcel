@@ -62,7 +62,7 @@ cargo xtask ci
 
 ### Coverage gate
 
-The gate requires 100% per-file line and region coverage for every measured workspace source. It is currently passing: lines 1498/1500 and regions 1835/1837, with 2 items excluded.
+The gate requires 100% per-file line and region coverage for every measured workspace source. It is currently passing: lines 1498/1500 and regions 1837/1839, with 2 items excluded.
 
 - **Metric.** `llvm-cov` counts each monomorphized instance of a generic function separately. The gate merges code regions by source span across instances, so a span is covered when any instance executes it. A line is missed only when a region starting on it is uncovered and no region starting on it runs.
 - **Exclusions.** An uncovered region is excluded only when its start line, or the line above it, contains `coverage-unreachable: <reason>` with a non-empty reason. Every exclusion and its reason is printed on each run. The two current exclusions are generation-counter exhaustion after 2^64 activations, in `minivm-libos/src/lib.rs` and `minivm/src/resource.rs`.
