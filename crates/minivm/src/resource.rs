@@ -88,6 +88,13 @@ pub struct FramePool<'a, const N: usize> {
 }
 
 impl<'a, const N: usize> FramePool<'a, N> {
+    /// Create a pool over `regions`, which must be exclusively owned by this pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FramePoolError::EmptyMemoryMap`], [`FramePoolError::InvalidMemoryRegion`], or
+    /// [`FramePoolError::OverlappingMemoryRegions`] when the map is malformed, and
+    /// [`FramePoolError::NoUsableFrames`] when no usable region holds a whole aligned frame.
     pub fn new(
         domain: ResourceDomainId,
         regions: &'a [MemoryRegion],
@@ -109,6 +116,12 @@ impl<'a, const N: usize> FramePool<'a, N> {
         })
     }
 
+    /// Allocate one frame grant, reusing a released frame before taking a fresh one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FramePoolError::TrackingCapacityExceeded`] when every slot is allocated or
+    /// retired, and [`FramePoolError::Exhausted`] when no usable frame remains.
     pub fn allocate(&mut self) -> Result<FrameGrant, FramePoolError> {
         if let Some((slot_index, generation)) = self.find_slot(SlotState::Free) {
             return Ok(self.activate_slot(slot_index, generation));
@@ -123,6 +136,11 @@ impl<'a, const N: usize> FramePool<'a, N> {
     }
 
     /// Revoke a grant and make the frame available for later reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FramePoolError::ForeignGrant`] when the grant belongs to another domain, and
+    /// [`FramePoolError::StaleGrant`] when it was already released or no longer matches its slot.
     pub fn release(&mut self, grant: &FrameGrant) -> Result<(), FramePoolError> {
         if grant.domain != self.domain {
             return Err(FramePoolError::ForeignGrant);
@@ -174,23 +192,24 @@ impl<'a, const N: usize> FramePool<'a, N> {
                 return Err(FramePoolError::Exhausted);
             };
             if region.kind != RegionKind::Usable {
-                self.next_region += 1;
-                self.cursor_initialized = false;
+                self.advance_region()?;
                 continue;
             }
             if !self.cursor_initialized {
                 let Some(start) = aligned_frame_start(region) else {
-                    self.next_region += 1;
+                    self.advance_region()?;
                     continue;
                 };
                 self.next_address = start;
                 self.cursor_initialized = true;
             }
 
-            let region_end = region.start + region.length;
+            let region_end = region
+                .start
+                .checked_add(region.length)
+                .ok_or(FramePoolError::InvalidMemoryRegion)?;
             let Some(frame_end) = self.next_address.checked_add(FRAME_SIZE) else {
-                self.next_region += 1;
-                self.cursor_initialized = false;
+                self.advance_region()?;
                 continue;
             };
             if frame_end <= region_end {
@@ -198,16 +217,26 @@ impl<'a, const N: usize> FramePool<'a, N> {
                 self.next_address = frame_end;
                 return Ok(frame_start);
             }
-            self.next_region += 1;
-            self.cursor_initialized = false;
+            self.advance_region()?;
         }
+    }
+
+    /// Move the region cursor to the next region and reset the frame cursor.
+    ///
+    /// The cursor is a slice index, so an overflow means no region is left to try.
+    fn advance_region(&mut self) -> Result<(), FramePoolError> {
+        self.next_region = self
+            .next_region
+            .checked_add(1)
+            .ok_or(FramePoolError::Exhausted)?;
+        self.cursor_initialized = false;
+        Ok(())
     }
 }
 
 fn aligned_frame_start(region: &MemoryRegion) -> Option<u64> {
     let start = region.start.checked_add(FRAME_SIZE - 1)? & !(FRAME_SIZE - 1);
-    // Only called on regions already checked by `validate_regions`, so the end cannot overflow.
-    let end = region.start + region.length;
+    let end = region.start.checked_add(region.length)?;
     (start.checked_add(FRAME_SIZE)? <= end).then_some(start)
 }
 
