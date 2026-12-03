@@ -23,7 +23,7 @@ pub use namespace::{
     CreateKind, DirectoryEntry, FilesystemTranslator, FsError, FsHandle, MountTable,
     NamespaceError, NamespaceId, NodeKind, TranslatorId, TranslatorNode, UnlinkKind,
 };
-pub use ramfs::RamFs;
+pub use ramfs::{RamFile, RamFs};
 
 use minivm::{FrameGrant, FramePool, FramePoolError};
 

@@ -1,6 +1,6 @@
 use minivm_libos::{
-    FileAccess, FileDescriptorTable, FilesystemTranslator, FsError, MountTable, NodeKind, RamFs,
-    SeekFrom, TranslatorId,
+    FileAccess, FileDescriptorTable, FilesystemTranslator, FsError, MountTable, NodeKind, RamFile,
+    RamFs, SeekFrom, TranslatorId,
 };
 
 #[test]
@@ -87,4 +87,120 @@ fn ramfs_rejects_invalid_inputs_and_non_file_operations() {
         fs.lookup("file").expect("file is visible").kind,
         NodeKind::File
     );
+}
+
+#[test]
+fn ramfs_supports_multiple_caller_backed_root_files() {
+    let mut alpha_storage = [0xff; 8];
+    let mut beta_storage = [0xff; 8];
+    let files = [
+        RamFile::new("alpha", &mut alpha_storage, b"A")
+            .expect("first root file descriptor is valid"),
+        RamFile::new("beta", &mut beta_storage, b"B")
+            .expect("second root file descriptor is valid"),
+    ];
+    let fs = RamFs::from_files(TranslatorId(5), files)
+        .expect("unique root file names construct a filesystem");
+
+    assert_eq!(fs.lookup("alpha").expect("alpha is visible").object_id, 1);
+    assert_eq!(fs.lookup("beta").expect("beta is visible").object_id, 2);
+    let mut alpha = [0; 1];
+    assert_eq!(fs.read(1, 0, &mut alpha), Ok(1));
+    assert_eq!(alpha, *b"A");
+    assert_eq!(fs.write(2, 3, b"Z"), Ok(1));
+    let mut beta = [0; 4];
+    assert_eq!(fs.read(2, 0, &mut beta), Ok(4));
+    assert_eq!(&beta, b"B\0\0Z");
+    fs.set_len(2, 1).expect("file shrinks to requested length");
+    fs.set_len(2, 4).expect("file grows to requested length");
+    assert_eq!(fs.read(2, 0, &mut beta), Ok(4));
+    assert_eq!(&beta, b"B\0\0\0");
+    assert_eq!(fs.set_len(2, 9), Err(FsError::Io));
+
+    let first = fs
+        .read_dir(0, 0)
+        .expect("first directory entry is readable")
+        .expect("alpha is enumerated");
+    let second = fs
+        .read_dir(0, first.next_cursor)
+        .expect("second directory entry is readable")
+        .expect("beta is enumerated");
+    assert_eq!((first.name, first.object_id), ("alpha", 1));
+    assert_eq!((second.name, second.object_id), ("beta", 2));
+    assert_eq!(fs.read_dir(0, second.next_cursor), Ok(None));
+}
+
+#[test]
+fn ramfs_rejects_duplicate_names_without_changing_backing_storage() {
+    let mut first_storage = [0xa5; 4];
+    let mut second_storage = [0x5a; 4];
+    let result = RamFs::from_files(
+        TranslatorId(6),
+        [
+            RamFile::new("same", &mut first_storage, b"one")
+                .expect("first file descriptor is valid"),
+            RamFile::new("same", &mut second_storage, b"two")
+                .expect("second file descriptor is valid"),
+        ],
+    );
+
+    assert_eq!(result.err(), Some(FsError::Io));
+    assert_eq!(first_storage, [0xa5; 4]);
+    assert_eq!(second_storage, [0x5a; 4]);
+}
+
+#[test]
+fn ramfs_validates_file_descriptors_and_supports_an_empty_root() {
+    let mut storage = [0; 4];
+    let valid_file =
+        RamFile::new("file", &mut storage, b"ok").expect("valid file descriptor is constructed");
+    assert_eq!(
+        format!("{valid_file:?}"),
+        "RamFile { name: \"file\", capacity: 4, initial_length: 2 }"
+    );
+    assert_eq!(
+        RamFile::new("../bad", &mut storage, b"ok").err(),
+        Some(FsError::Io)
+    );
+    assert_eq!(
+        RamFile::new("bad/name", &mut storage, b"ok").err(),
+        Some(FsError::Io)
+    );
+    assert_eq!(
+        RamFile::new("bad\\\\name", &mut storage, b"ok").err(),
+        Some(FsError::Io)
+    );
+    assert_eq!(
+        RamFile::new("bad\0name", &mut storage, b"ok").err(),
+        Some(FsError::Io)
+    );
+    assert_eq!(
+        RamFile::new("", &mut storage, b"ok").err(),
+        Some(FsError::Io)
+    );
+    assert_eq!(
+        RamFile::new(".", &mut storage, b"ok").err(),
+        Some(FsError::Io)
+    );
+    assert_eq!(
+        RamFile::new("..", &mut storage, b"ok").err(),
+        Some(FsError::Io)
+    );
+    assert_eq!(
+        RamFile::new("valid", &mut storage, b"too long").err(),
+        Some(FsError::Io)
+    );
+
+    let fs = RamFs::<0>::from_files(TranslatorId(7), [])
+        .expect("empty file array creates an empty root");
+    assert_eq!(
+        fs.lookup("").expect("root lookup succeeds").kind,
+        NodeKind::Directory
+    );
+    assert_eq!(fs.lookup("absent"), Err(FsError::NotFound));
+    assert_eq!(fs.read(1, 0, &mut [0; 1]), Err(FsError::NotFound));
+    assert_eq!(fs.write(1, 0, b"x"), Err(FsError::NotFound));
+    assert_eq!(fs.set_len(1, 0), Err(FsError::NotFound));
+    assert_eq!(fs.read_dir(0, 0), Ok(None));
+    assert_eq!(fs.read_dir(0, 1), Err(FsError::Io));
 }
