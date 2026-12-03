@@ -166,6 +166,14 @@ fn unix_pal_operates_through_its_public_descriptor_relative_api() {
 }
 
 #[test]
+fn unix_pal_accepts_zero_duration_sleep() {
+    let root = TestRoot::create();
+    let pal = UnixPal::new(root.path()).expect("the temporary root should open");
+    pal.sleep(std::time::Duration::ZERO)
+        .expect("a zero-duration sleep should succeed");
+}
+
+#[test]
 fn unix_pal_reports_an_invalid_root_without_entering_a_chroot() {
     let test_root = TestRoot::create();
     let missing_root = test_root.path().join("not-created");

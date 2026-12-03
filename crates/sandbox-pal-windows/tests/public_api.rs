@@ -35,6 +35,7 @@ fn constructor_and_every_pal_operation_fail_closed_as_unsupported() {
     assert_unsupported(pal.unlink_at(&dir, "child", false));
     assert_unsupported(pal.rename_at(&dir, "old", &dir, "new"));
     assert_unsupported(pal.read_dir(&dir));
+    assert_unsupported(pal.sleep(std::time::Duration::ZERO));
     assert_unsupported(pal.monotonic_time());
     assert_unsupported(pal.wall_time());
     assert_unsupported(pal.random(&mut [0; 1]));

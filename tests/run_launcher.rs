@@ -225,3 +225,35 @@ fn conflicting_bind_targets_are_rejected_before_namespaces() {
         "the error should name the conflicting target"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn malformed_launcher_commands_report_usage_before_namespace_creation() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let invalid_target = OsStr::from_bytes(b"/\xff");
+    let cases: &[&[&OsStr]] = &[
+        &[OsStr::new("run")],
+        &[OsStr::new("run"), OsStr::new("--unknown")],
+        &[OsStr::new("run"), OsStr::new("--")],
+        &[OsStr::new("run"), OsStr::new("--bind")],
+        &[
+            OsStr::new("run"),
+            OsStr::new("--ro-bind"),
+            OsStr::new("/tmp"),
+            invalid_target,
+        ],
+        &[OsStr::new("__enter"), OsStr::new("/tmp")],
+    ];
+    for arguments in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+            .args(*arguments)
+            .output()
+            .expect("the launcher should start");
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains("usage: carcel run"),
+            "malformed invocation {arguments:?} should fail with usage: {output:?}"
+        );
+    }
+}
