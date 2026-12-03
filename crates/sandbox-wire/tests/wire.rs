@@ -5,7 +5,8 @@ use sandbox_types::{
     Credentials, Metadata, NodeKind, ObjectId, VirtualGid, VirtualMode, VirtualPath, VirtualUid,
 };
 use sandbox_view::Sandbox;
-use sandbox_wire::{MAX_FRAME_BYTES, VERSION, handle_frame};
+use sandbox_wire::{MAX_FRAME_BYTES, VERSION, handle_frame, read_frame, serve, write_frame};
+use std::io::{self, Cursor, Write};
 
 const OK: u8 = 0;
 const MALFORMED: u8 = 1;
@@ -83,6 +84,67 @@ fn status(broker: &mut Broker<FakePal>, frame: &[u8]) -> u8 {
     let response = handle_frame(broker, frame);
     assert_eq!(response[0], VERSION, "responses carry the version");
     response[1]
+}
+
+#[test]
+fn stream_session_processes_multiple_requests() {
+    let (_, broker) = setup(Limits::default(), 4);
+    let mut requests = Vec::new();
+    write_frame(&mut requests, &open(READ, "/file")).expect("open request should be framed");
+    write_frame(&mut requests, &read(0, 16)).expect("read request should be framed");
+    write_frame(&mut requests, &close(0)).expect("close request should be framed");
+    let mut responses = Vec::new();
+    serve(broker, &mut Cursor::new(requests), &mut responses)
+        .expect("session should finish at EOF");
+    let mut reader = Cursor::new(responses);
+    assert_eq!(
+        read_frame(&mut reader).expect("open response"),
+        Some([&[VERSION, OK][..], &0_u64.to_be_bytes()].concat())
+    );
+    assert_eq!(
+        read_frame(&mut reader).expect("read response"),
+        Some([&[VERSION, OK][..], b"hello"].concat())
+    );
+    assert_eq!(
+        read_frame(&mut reader).expect("close response"),
+        Some(vec![VERSION, OK])
+    );
+    assert_eq!(read_frame(&mut reader).expect("response EOF"), None);
+}
+
+struct BrokenWriter;
+
+impl Write for BrokenWriter {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "disconnected"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn stream_session_propagates_output_error() {
+    let (_, broker) = setup(Limits::default(), 4);
+    let mut requests = Vec::new();
+    write_frame(&mut requests, &open(READ, "/file")).expect("request should be framed");
+    let error = serve(broker, &mut Cursor::new(requests), &mut BrokenWriter)
+        .expect_err("disconnect should fail");
+    assert!(
+        matches!(error, sandbox_wire::FrameError::Io(ref source) if source.kind() == io::ErrorKind::BrokenPipe),
+        "the output error should be preserved"
+    );
+}
+
+#[test]
+fn stream_session_rejects_truncated_input() {
+    let (_, broker) = setup(Limits::default(), 4);
+    let error = serve(broker, &mut Cursor::new([0, 0]), &mut Vec::new())
+        .expect_err("truncated prefix should fail");
+    assert!(
+        matches!(error, sandbox_wire::FrameError::Io(ref source) if source.kind() == io::ErrorKind::UnexpectedEof),
+        "the truncation error should be preserved"
+    );
 }
 
 #[test]

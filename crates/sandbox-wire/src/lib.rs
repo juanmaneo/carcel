@@ -82,6 +82,22 @@ pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), Frame
     Ok(())
 }
 
+/// Serves framed requests until clean EOF, releasing session handles on return.
+///
+/// # Errors
+/// Returns [`FrameError`] for invalid framing or stream I/O failures. Policy failures
+/// are returned to the peer as response status bytes.
+pub fn serve<P: Pal, R: Read, W: Write>(
+    mut broker: Broker<P>,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), FrameError> {
+    while let Some(request) = read_frame(reader)? {
+        write_frame(writer, &handle_frame(&mut broker, &request))?;
+    }
+    Ok(())
+}
+
 fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
