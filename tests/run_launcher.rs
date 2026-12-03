@@ -39,10 +39,19 @@ fn remove_fixture(root: &Path) {
 /// `/bin/sh`. Returns `None` when the host denies unprivileged user namespaces, so that the
 /// test skips instead of failing for an environment reason.
 fn run_sh(root: &Path, script: &str) -> Option<Output> {
-    run_sh_with_env(root, script, None)
+    run_program_with_env(root, "/bin/sh", &["-c", script], None)
 }
 
 fn run_sh_with_env(root: &Path, script: &str, host_env: Option<(&str, &str)>) -> Option<Output> {
+    run_program_with_env(root, "/bin/sh", &["-c", script], host_env)
+}
+
+fn run_program_with_env(
+    root: &Path,
+    guest: &str,
+    arguments: &[&str],
+    host_env: Option<(&str, &str)>,
+) -> Option<Output> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_carcel"));
     if let Some((name, value)) = host_env {
         command.env(name, value);
@@ -64,9 +73,8 @@ fn run_sh_with_env(root: &Path, script: &str, host_env: Option<(&str, &str)>) ->
     }
     command
         .arg("--")
-        .arg("/bin/sh")
-        .arg("-c")
-        .arg(script)
+        .arg(guest)
+        .args(arguments)
         .stdin(Stdio::null());
     let output = command
         .output()
@@ -165,6 +173,26 @@ fn guest_cannot_write_through_a_read_only_bind() {
             .as_slice(),
         b"hello from the sandbox\n",
         "the host file should not change through a read-only bind"
+    );
+}
+
+#[test]
+fn missing_guest_executable_is_reported() {
+    let root = fixture();
+    let output = run_program_with_env(&root, "/missing/carcel-guest", &[], None);
+    remove_fixture(&root);
+    let Some(output) = output else {
+        eprintln!("skipped: unprivileged user namespaces are unavailable");
+        return;
+    };
+    assert!(
+        !output.status.success(),
+        "the launcher should fail when the guest executable does not exist"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("No such file or directory"),
+        "the launcher should report the guest spawn error: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
