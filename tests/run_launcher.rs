@@ -232,6 +232,90 @@ fn guest_exit_status_is_returned() {
     );
 }
 
+#[test]
+fn signaled_guest_returns_shell_status() {
+    let root = fixture();
+    let output = run_sh(&root, "kill -KILL $$");
+    remove_fixture(&root);
+    let Some(output) = output else {
+        eprintln!("skipped: unprivileged user namespaces are unavailable");
+        return;
+    };
+    assert_eq!(
+        output.status.code(),
+        Some(137),
+        "SIGKILL should map to 137: {output:?}"
+    );
+}
+
+#[test]
+fn staging_parent_that_is_a_file_is_reported() {
+    let root = fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+        .args(["run", "--", "/bin/true"])
+        .env("TMPDIR", root.join("data/message"))
+        .env("PATH", &root)
+        .output()
+        .expect("the launcher should start");
+    remove_fixture(&root);
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("Not a directory"),
+        "a staging parent that is a file should fail with ENOTDIR: {output:?}"
+    );
+}
+
+#[test]
+fn missing_unshare_cleans_up_staging_root() {
+    let root = fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+        .args(["run", "--", "/bin/true"])
+        .env("TMPDIR", &root)
+        .env("PATH", &root)
+        .output()
+        .expect("the launcher should start");
+    let staging_count = fs::read_dir(&root)
+        .expect("the staging parent should remain readable")
+        .map(|entry| entry.expect("the directory entry should be readable"))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("carcel-run-")
+        })
+        .count();
+    remove_fixture(&root);
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("No such file or directory"),
+        "a missing unshare should fail: {output:?}"
+    );
+    assert_eq!(
+        staging_count, 0,
+        "a failed launch should leave no staging root"
+    );
+}
+
+#[test]
+fn invalid_bind_targets_are_rejected() {
+    for (entry, option) in [("run", "--bind"), ("__enter", "--ro-bind")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_carcel"));
+        command.arg(entry);
+        if entry == "__enter" {
+            command.arg("/tmp");
+        }
+        let output = command
+            .args([option, "/tmp", "/..", "--", "/bin/true"])
+            .output()
+            .expect("the launcher should start");
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains("invalid mount target"),
+            "{entry} should reject a parent-traversal {option} target: {output:?}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn namespace_entry_without_staging_root_is_rejected() {

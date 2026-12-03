@@ -37,7 +37,7 @@ struct Directive {
 /// Returns an I/O error for malformed arguments, invalid or conflicting directives, a missing
 /// `unshare`, or a failed staging directory.
 pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<i32> {
-    let (directives, program) = parse(arguments)?;
+    let (directives, guest, guest_arguments) = parse(arguments)?;
     build_plan(&directives)?;
 
     let staging = StagingRoot::create()?;
@@ -45,7 +45,8 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<i32> {
     let mut enter_arguments = vec![OsString::from(ENTER_SUBCOMMAND), staging.path().into()];
     enter_arguments.extend(encode(&directives));
     enter_arguments.push(OsString::from("--"));
-    enter_arguments.extend(program);
+    enter_arguments.push(guest);
+    enter_arguments.extend(guest_arguments);
     let status = launch_command(&self_exe, &enter_arguments).status()?;
     Ok(exit_code(&status))
 }
@@ -61,15 +62,13 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<i32> {
 pub fn enter(arguments: impl Iterator<Item = OsString>) -> io::Result<i32> {
     let mut arguments = arguments.peekable();
     let new_root = PathBuf::from(arguments.next().ok_or_else(usage)?);
-    let (directives, program) = parse(arguments)?;
+    let (directives, guest, guest_arguments) = parse(arguments)?;
     let plan = build_plan(&directives)?;
     enter_namespace(&plan, &new_root)?;
     sandbox_hal::close_inherited_descriptors()?;
 
-    let mut program = program.into_iter();
-    let guest = program.next().ok_or_else(usage)?;
     let status = Command::new(guest)
-        .args(program)
+        .args(guest_arguments)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .status()?;
@@ -83,8 +82,7 @@ struct StagingRoot {
 
 impl StagingRoot {
     fn create() -> io::Result<Self> {
-        // The name only has to be unique among concurrent runs, so the clock is enough. A clock
-        // before the Unix epoch is not a state a sandbox launch can meaningfully recover from.
+        // The clock suffix keeps a stale directory left by a reused process id from colliding.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
@@ -145,7 +143,7 @@ fn exit_code(status: &std::process::ExitStatus) -> i32 {
 
 fn parse(
     mut arguments: impl Iterator<Item = OsString>,
-) -> io::Result<(Vec<Directive>, Vec<OsString>)> {
+) -> io::Result<(Vec<Directive>, OsString, Vec<OsString>)> {
     let mut directives = Vec::new();
     loop {
         let option = arguments.next().ok_or_else(usage)?;
@@ -156,11 +154,8 @@ fn parse(
             _ => return Err(usage()),
         }
     }
-    let program: Vec<OsString> = arguments.collect();
-    if program.is_empty() {
-        return Err(usage());
-    }
-    Ok((directives, program))
+    let guest = arguments.next().ok_or_else(usage)?;
+    Ok((directives, guest, arguments.collect()))
 }
 
 fn take_directive(
