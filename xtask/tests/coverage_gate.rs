@@ -99,83 +99,14 @@ fn uncovered_region_is_reported_with_its_line_and_column() {
 }
 
 #[test]
-fn reasoned_marker_on_the_line_excludes_an_uncovered_region() {
+fn legacy_markers_do_not_hide_misses() {
     let path = source_file(
-        "marker_same_line.rs",
-        "fn a() {\n    value.unwrap(); // coverage-unreachable: the value is always Some\n}\n",
+        "legacy.rs",
+        "// coverage-unreachable: above\nwork(); // coverage-unreachable: inline\n",
     );
-    let file = analyze_single_file(&path, vec![code(2, 5, 17, 0)]);
-
-    assert!(
-        file.missed_regions.is_empty(),
-        "a region with a reasoned marker should not be reported as missed"
-    );
-    assert!(
-        file.missed_lines.is_empty(),
-        "a line whose only uncovered region is excluded should not be reported as missed"
-    );
-    assert_eq!(
-        file.excluded_lines, 1,
-        "the excluded line should be counted separately"
-    );
-    assert_eq!(
-        file.exclusions.len(),
-        1,
-        "the exclusion should be kept for the report"
-    );
-    assert_eq!(
-        file.exclusions[0].reason, "the value is always Some",
-        "the exclusion should keep its reason"
-    );
-}
-
-#[test]
-fn reasoned_marker_on_the_line_above_excludes_an_uncovered_region() {
-    let path = source_file(
-        "marker_line_above.rs",
-        "fn a() {\n    // coverage-unreachable: only after 2^64 calls\n    next();\n}\n",
-    );
-    let file = analyze_single_file(&path, vec![code(3, 5, 11, 0)]);
-
-    assert!(
-        file.missed_regions.is_empty(),
-        "a marker on the line above should exclude the region below it"
-    );
-    assert_eq!(
-        file.exclusions[0].reason, "only after 2^64 calls",
-        "the reason from the line above should be kept"
-    );
-}
-
-#[test]
-fn marker_without_a_reason_does_not_exclude_a_region() {
-    let path = source_file(
-        "marker_no_reason.rs",
-        "fn a() {\n    value.unwrap(); // coverage-unreachable:\n}\n",
-    );
-    let file = analyze_single_file(&path, vec![code(2, 5, 17, 0)]);
-
-    assert_eq!(
-        file.missed_regions.len(),
-        1,
-        "a marker without a reason must not hide an uncovered region"
-    );
-    assert!(
-        file.exclusions.is_empty(),
-        "a marker without a reason must not produce an exclusion"
-    );
-}
-
-#[test]
-fn a_region_on_the_first_line_has_no_line_above_to_check() {
-    let path = source_file("first_line.rs", "value.unwrap();\n");
-    let file = analyze_single_file(&path, vec![code(1, 1, 14, 0)]);
-
-    assert_eq!(
-        file.missed_regions.len(),
-        1,
-        "a region on line 1 with no marker should be reported as missed"
-    );
+    let file = analyze_single_file(&path, vec![code(2, 1, 8, 0)]);
+    assert_eq!(file.missed_lines, vec![2], "the marked line must count");
+    assert_eq!(file.missed_regions.len(), 1, "the marked region must count");
 }
 
 #[test]
@@ -302,7 +233,6 @@ fn missed_items_count_lines_and_regions_across_files() {
             path: "src/lib.rs".to_owned(),
             covered_lines: 0,
             missed_lines: vec![2, 3],
-            excluded_lines: 0,
             covered_regions: 0,
             total_regions: 1,
             missed_regions: vec![Span {
@@ -311,7 +241,6 @@ fn missed_items_count_lines_and_regions_across_files() {
                 end_line: 2,
                 end_column: 2,
             }],
-            exclusions: vec![],
         }],
     };
 

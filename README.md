@@ -64,12 +64,9 @@ cargo xtask ci
 
 ### Coverage gate
 
-The gate requires 100% per-file line and region coverage for every measured workspace source. It is currently passing: lines 1627/1632 and regions 2019/2024, with 5 items excluded.
+The gate requires 100% line and region coverage for every source file reported by the workspace coverage run, including `xtask`. Source comments cannot exempt any missed code. A single platform run does not establish coverage for other platforms.
 
 - **Metric.** `llvm-cov` counts each monomorphized instance of a generic function separately. The gate merges code regions by source span across instances, so a span is covered when any instance executes it. A line is missed only when a region starting on it is uncovered and no region starting on it runs.
-- **Exclusions.** An uncovered region is excluded only when its start line, or the line above it, contains `coverage-unreachable: <reason>` with a non-empty reason. Every exclusion and its reason is printed on each run. The current exclusions are ID or generation-counter exhaustion after 2^64 activations (in `minivm-libos`, `minivm`, `sandbox-broker`, and `sandbox-wire`), and a wire `u16` conversion that a request length cannot exceed.
-- **Scope.** The `xtask/` crate is not measured; it is the gate itself.
-- **Thresholds.** The 100% threshold is not lowered. Structural exclusions are the only relaxation.
 
 ### Security gate
 

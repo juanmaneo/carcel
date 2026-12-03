@@ -8,9 +8,6 @@ use std::process::{Command, ExitStatus};
 
 const COVERAGE_DIR: &str = "target/llvm-cov";
 const COVERAGE_REPORT: &str = "coverage.json";
-/// The xtask crate is the gate itself, so it is not measured.
-const COVERAGE_IGNORE: &str = "(^|/)xtask/";
-
 /// Failures of a development task.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -99,8 +96,6 @@ fn coverage(root: &Path) -> Result<(), XtaskError> {
             "--json",
             "--output-path",
             report_arg,
-            "--ignore-filename-regex",
-            COVERAGE_IGNORE,
         ],
     )?;
 
@@ -126,27 +121,17 @@ fn print_coverage(report: &coverage::CoverageReport) {
             eprintln!("  - {}:{span}: region not covered", file.path);
         }
     }
-    for file in &report.files {
-        for exclusion in &file.exclusions {
-            println!(
-                "  excluded {}:{}: {}",
-                file.path, exclusion.span, exclusion.reason
-            );
-        }
-    }
-
     let files = report.files.len();
     let lines: usize = report.files.iter().map(|file| file.covered_lines).sum();
     let line_total: usize = report
         .files
         .iter()
-        .map(|file| file.covered_lines + file.missed_lines.len() + file.excluded_lines)
+        .map(|file| file.covered_lines + file.missed_lines.len())
         .sum();
     let regions: usize = report.files.iter().map(|file| file.covered_regions).sum();
     let region_total: usize = report.files.iter().map(|file| file.total_regions).sum();
-    let excluded: usize = report.files.iter().map(|file| file.exclusions.len()).sum();
     println!(
-        "Coverage over {files} files: lines {lines}/{line_total}, regions {regions}/{region_total}, excluded {excluded} (coverage-unreachable)."
+        "Coverage over {files} files: lines {lines}/{line_total}, regions {regions}/{region_total}."
     );
 }
 
