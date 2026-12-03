@@ -94,6 +94,7 @@ pub fn serve<P: Pal, R: Read, W: Write>(
 ) -> Result<(), FrameError> {
     while let Some(request) = read_frame(reader)? {
         write_frame(writer, &handle_frame(&mut broker, &request))?;
+        writer.flush()?;
     }
     Ok(())
 }

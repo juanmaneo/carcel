@@ -136,6 +136,30 @@ fn stream_session_propagates_output_error() {
     );
 }
 
+struct FlushFails;
+
+impl Write for FlushFails {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "flush failed"))
+    }
+}
+
+#[test]
+fn stream_session_flushes_each_response() {
+    let (_, broker) = setup(Limits::default(), 4);
+    let mut requests = Vec::new();
+    write_frame(&mut requests, &open(READ, "/file")).expect("request should be framed");
+    let error = serve(broker, &mut Cursor::new(requests), &mut FlushFails)
+        .expect_err("a failed flush must end the session");
+    assert!(
+        matches!(error, sandbox_wire::FrameError::Io(ref source) if source.kind() == io::ErrorKind::BrokenPipe),
+        "the flush error should be preserved"
+    );
+}
+
 #[test]
 fn stream_session_rejects_truncated_input() {
     let (_, broker) = setup(Limits::default(), 4);
