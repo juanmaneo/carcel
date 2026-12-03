@@ -153,6 +153,27 @@ fn guest_range_straddling_the_slot_end_is_rejected() {
 }
 
 #[test]
+fn guest_write_far_past_the_slot_end_is_rejected() {
+    let kvm = Kvm::open().expect("opening /dev/kvm should succeed on this host");
+    let mut vm = kvm.create_vm().expect("KVM_CREATE_VM should succeed");
+    vm.add_memory(0, 0x10_0000, 0x1_0000)
+        .expect("a RAM slot at 1 MiB should be accepted");
+    let error = vm
+        .write_memory(0x12_0000, &[1])
+        .expect_err("a write two slot lengths past the slot start should be rejected");
+    assert!(
+        matches!(
+            error,
+            KvmError::GuestRange {
+                start: 0x12_0000,
+                len: 1
+            }
+        ),
+        "a write past the slot end should report its range, got {error:?}"
+    );
+}
+
+#[test]
 fn guest_zero_range_past_the_slot_end_is_rejected() {
     let kvm = Kvm::open().expect("opening /dev/kvm should succeed on this host");
     let mut vm = kvm.create_vm().expect("KVM_CREATE_VM should succeed");

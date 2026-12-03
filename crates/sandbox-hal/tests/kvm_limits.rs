@@ -102,8 +102,13 @@ fn create_vcpu_fails_to_map_run_area_under_an_address_space_limit() {
 #[ignore = "runs only as a child process started by its parent test"]
 fn child_open_without_descriptors() {
     expect_scenario("open");
+    let old = getrlimit(Resource::Nofile);
     set_descriptor_limit(0);
-    let error = Kvm::open().expect_err("opening /dev/kvm with no descriptor limit should fail");
+    let result = Kvm::open();
+    // The coverage runtime writes its profile at exit and needs a descriptor, so the limit comes
+    // back before the result is checked.
+    setrlimit(Resource::Nofile, old).expect("restoring the descriptor limit should succeed");
+    let error = result.expect_err("opening /dev/kvm with no descriptor limit should fail");
     assert!(
         matches!(&error, KvmError::Open(source) if source.raw_os_error() == Some(libc::EMFILE)),
         "opening /dev/kvm with no descriptors should fail with EMFILE, got {error:?}"
