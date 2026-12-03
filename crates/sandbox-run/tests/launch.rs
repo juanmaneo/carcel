@@ -1,8 +1,10 @@
 #![cfg(target_os = "linux")]
 
-use sandbox_run::{UNSHARE_PROGRAM, launch_command};
+use sandbox_run::{RunError, UNSHARE_PROGRAM, launch, launch_command};
+use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
+use std::process::Command;
 
 #[test]
 fn launch_command_unshares_every_namespace_before_the_guest_exec() {
@@ -43,4 +45,32 @@ fn launch_command_without_guest_arguments_ends_at_self_exe() {
         .last()
         .expect("the command should have arguments");
     assert_eq!(last, OsStr::new("/usr/bin/carcel"));
+}
+
+/// `launch` looks up `unshare` on the PATH of the process that calls it, which only a child
+/// process can change without `set_var`. The child runs the ignored `launch_child` test.
+#[test]
+fn launch_without_unshare_on_path_is_a_launch_error() {
+    let output = Command::new(env::current_exe().expect("the test binary path should be known"))
+        .args(["--exact", "launch_child", "--ignored", "--nocapture"])
+        .env("PATH", "/nonexistent")
+        .output()
+        .expect("the test binary should start");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("launch-error-ok"),
+        "launch must return RunError::Launch when unshare cannot be found; stdout: {stdout}; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "re-executed with an empty PATH by launch_without_unshare_on_path_is_a_launch_error"]
+fn launch_child() {
+    let outcome = launch(Path::new("/usr/bin/carcel"), &[]);
+    assert!(
+        matches!(outcome, Err(RunError::Launch { .. })),
+        "launch should fail with RunError::Launch, got {outcome:?}"
+    );
+    println!("launch-error-ok");
 }

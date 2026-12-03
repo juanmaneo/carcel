@@ -1,9 +1,13 @@
-//! Bubblewrap-style native launcher: namespace plan, root construction, and guest exec.
+//! Native launcher: namespace plan, root construction, and guest exec, with one jail backend per
+//! OS.
 //!
-//! The planning types are portable. Namespace creation and root switching are Linux-only and
-//! happen in a child process that `unshare(1)` starts, so this crate contains no `unsafe`.
-//! Confinement comes from the user, mount, PID, UTS, IPC, and network namespaces together with
-//! `pivot_root` and a detached old root. Without namespace support, `run` fails closed.
+//! The planning types are portable. Linux is the only platform with a jail backend. Namespace
+//! creation and root switching happen in a child process that `unshare(1)` starts, so this
+//! crate contains no `unsafe`. Confinement comes from the user, mount, PID, UTS, IPC, and
+//! network namespaces, from `pivot_root` with a detached old root, and from a seccomp policy
+//! that the guest runs under. Every other platform returns [`RunError::Unsupported`] from
+//! [`launch`] and [`enter`], so a command is never run unjailed there. Those platforms are not
+//! verified.
 
 mod error;
 mod plan;
@@ -12,11 +16,16 @@ mod plan;
 mod enter;
 #[cfg(target_os = "linux")]
 mod launch;
+#[cfg(not(target_os = "linux"))]
+mod unsupported;
 
 pub use error::RunError;
 pub use plan::{Mount, MountKind, Plan, PlanBuilder};
 
 #[cfg(target_os = "linux")]
-pub use enter::enter_namespace;
+pub use enter::{enter, enter_namespace};
 #[cfg(target_os = "linux")]
-pub use launch::{UNSHARE_PROGRAM, launch_command};
+pub use launch::{UNSHARE_PROGRAM, launch, launch_command};
+
+#[cfg(not(target_os = "linux"))]
+pub use unsupported::{enter, launch};

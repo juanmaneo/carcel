@@ -1,6 +1,7 @@
+use crate::error::RunError;
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 /// Program that creates the namespaces. Namespace creation needs `unshare(2)` with
 /// `CLONE_NEWUSER` and a uid map, which the launcher reaches through util-linux `unshare`
@@ -13,6 +14,19 @@ pub const UNSHARE_PROGRAM: &str = "unshare";
 ///
 /// `self_exe` is the carcel binary that performs the in-namespace setup. The network namespace
 /// is created empty, so the guest has no interfaces and no route to the host network.
+/// Runs `enter_arguments` under the namespaces of [`launch_command`] and returns the status of
+/// the process that ran them.
+///
+/// # Errors
+///
+/// Returns [`RunError::Launch`] when the launcher program cannot be started. A launched process
+/// that fails is reported through its status, not as an error.
+pub fn launch(self_exe: &Path, enter_arguments: &[OsString]) -> Result<ExitStatus, RunError> {
+    launch_command(self_exe, enter_arguments)
+        .status()
+        .map_err(|source| RunError::Launch { source })
+}
+
 #[must_use]
 pub fn launch_command(self_exe: &Path, enter_arguments: &[OsString]) -> Command {
     let mut command = Command::new(UNSHARE_PROGRAM);

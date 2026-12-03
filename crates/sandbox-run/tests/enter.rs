@@ -5,14 +5,18 @@
 //! `scenario-ok:<name>` only after its checks pass, so a scenario that never ran cannot pass.
 
 use rustix::mount::{MountFlags, mount};
-use sandbox_run::{Plan, PlanBuilder, RunError, UNSHARE_PROGRAM, enter_namespace, launch_command};
+use sandbox_hal::{Syscall, deny_syscalls};
+use sandbox_run::{
+    Plan, PlanBuilder, RunError, UNSHARE_PROGRAM, enter, enter_namespace, launch_command,
+};
 use std::env::{self, VarError};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::num::NonZeroU16;
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static FIXTURE_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -52,6 +56,14 @@ const SCENARIO_ENV: &str = "CARCEL_ENTER_SCENARIO";
 const BASE_ENV: &str = "CARCEL_ENTER_BASE";
 const CHILD_TEST: &str = "child_entry";
 const DONE_PREFIX: &str = "scenario-ok:";
+/// `EPERM` on Linux. It is the errno the guest policy uses, so denied calls read as "Operation
+/// not permitted".
+const EPERM: NonZeroU16 = NonZeroU16::MIN;
+
+/// Guest program for the policy scenario. It reports whether `unshare` and `mount` succeed, and
+/// on failure their exit status: `unshare` exits 1 and `mount` exits 32 when the kernel refuses
+/// the call, while a missing program exits 127 and fails the marker check.
+const GUEST_SCRIPT: &str = r"printf 'guest-started\n'; if unshare --user true; then printf 'unshare-allowed\n'; else printf 'unshare-denied:%s\n' $?; fi; if mount -t tmpfs tmpfs /rw; then printf 'mount-allowed\n'; else printf 'mount-denied:%s\n' $?; fi";
 
 /// Failures of the child entry point. Each one means the scenario did not run as the parent
 /// expects, so the child exits non-zero and the parent test fails.
@@ -74,6 +86,10 @@ enum ChildError {
     Mount(#[from] rustix::io::Errno),
     #[error("the scenario could not build its plan")]
     Plan(#[from] RunError),
+    #[error("the scenario could not run the enter step")]
+    Enter(#[source] RunError),
+    #[error("the guest did not exit successfully: {0}")]
+    GuestFailed(ExitStatus),
     #[error("expected `{expected}`, but enter_namespace returned {outcome}")]
     Unexpected {
         expected: &'static str,
@@ -171,6 +187,70 @@ fn child_expect_failure(
     }
 }
 
+/// Requires `enter` to fail at the step named `expected`, before the guest starts.
+fn child_expect_enter_failure(
+    plan: &Plan,
+    new_root: &Path,
+    guest: Command,
+    expected: &'static str,
+) -> Result<(), ChildError> {
+    match enter(plan, new_root, guest) {
+        Err(RunError::Syscall { context, .. }) if context == expected => Ok(()),
+        other => Err(ChildError::Unexpected {
+            expected,
+            outcome: format!("{other:?}"),
+        }),
+    }
+}
+
+/// Denies `syscall` in this process, then requires `enter` to fail at the step `expected`.
+fn child_deny_then_enter(
+    base: &Path,
+    syscall: Syscall,
+    expected: &'static str,
+) -> Result<(), ChildError> {
+    deny_syscalls(&[syscall], EPERM)?;
+    child_expect_enter_failure(
+        &data_plan(&base.join("ro"))?,
+        &base.join("root"),
+        Command::new("/bin/true"),
+        expected,
+    )
+}
+
+fn child_missing_guest(base: &Path) -> Result<(), ChildError> {
+    let plan = data_plan(&base.join("ro"))?;
+    match enter(&plan, &base.join("root"), Command::new("/no-such-guest")) {
+        Err(RunError::GuestStart { source }) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => Err(ChildError::Unexpected {
+            expected: "a guest that cannot be found",
+            outcome: format!("{other:?}"),
+        }),
+    }
+}
+
+/// Runs the guest script under the policy with the system directories bound, and requires the
+/// guest itself to exit successfully.
+fn child_guest_policy(base: &Path) -> Result<(), ChildError> {
+    let mut builder = PlanBuilder::new();
+    for system_dir in ["/usr", "/bin", "/lib", "/lib64"] {
+        builder.read_only_bind(system_dir, system_dir)?;
+    }
+    builder.bind(base.join("rw"), "/rw")?;
+    add_profile_directory(&mut builder)?;
+    let mut guest = Command::new("/bin/sh");
+    guest
+        .args(["-c", GUEST_SCRIPT])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin");
+    let status = enter(&builder.build()?, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(ChildError::GuestFailed(status))
+    }
+}
+
 #[test]
 fn enters_root_with_binds_and_detaches_host_root() {
     let fixture = run_scenario("success");
@@ -246,6 +326,40 @@ fn child_without_a_scenario_fails_with_a_typed_error() {
 }
 
 #[test]
+fn denied_close_range_fails_the_descriptor_step() {
+    run_scenario("deny_close_range");
+}
+
+#[test]
+fn denied_prctl_fails_the_policy_step() {
+    run_scenario("deny_prctl");
+}
+
+#[test]
+fn missing_guest_is_a_guest_start_error() {
+    run_scenario("missing_guest");
+}
+
+#[test]
+fn guest_runs_under_the_seccomp_policy() {
+    let fixture = prepare_fixture("guest_policy");
+    let output = scenario_output(
+        launch_command(&current_exe(), &child_arguments()),
+        "guest_policy",
+        fixture.path(),
+    );
+    assert_scenario_ran("guest_policy", &output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("guest-started")
+            && stdout.contains("unshare-denied:1")
+            && stdout.contains("mount-denied:32"),
+        "the guest must run and be denied unshare and mount; stdout: {stdout}; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 #[ignore = "re-executed by the scenario tests with CARCEL_ENTER_SCENARIO set"]
 fn child_entry() -> Result<(), ChildError> {
     let scenario = env::var(SCENARIO_ENV).map_err(ChildError::MissingScenario)?;
@@ -310,6 +424,14 @@ fn child_entry() -> Result<(), ChildError> {
                 "remount a bind read-only",
             )?;
         }
+        "deny_close_range" => {
+            child_deny_then_enter(&base, Syscall::CloseRange, "close inherited descriptors")?;
+        }
+        "deny_prctl" => {
+            child_deny_then_enter(&base, Syscall::Prctl, "install the guest seccomp policy")?
+        }
+        "missing_guest" => child_missing_guest(&base)?,
+        "guest_policy" => child_guest_policy(&base)?,
         "outside_mount_namespace" => child_expect_failure(
             &data_plan(&base.join("ro"))?,
             &base.join("root"),

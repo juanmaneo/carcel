@@ -5,13 +5,101 @@ use rustix::mount::{
     mount_change, mount_remount, unmount,
 };
 use rustix::process::{chdir, pivot_root};
+use sandbox_hal::Syscall;
 use std::fs;
 use std::io;
+use std::num::NonZeroU16;
 use std::path::Path;
+use std::process::{Command, ExitStatus};
 
 /// Directory inside the new root that receives the host root during `pivot_root`. It is
 /// detached and removed, so the guest cannot reach the host tree through it.
 const OLD_ROOT: &str = ".carcel-old-root";
+
+/// `EPERM` on every Linux architecture. A denied guest call fails with "Operation not permitted".
+const EPERM: NonZeroU16 = NonZeroU16::MIN;
+
+/// System calls the guest cannot make. `close_range` and `prctl` are left out on purpose: the
+/// guest runtime uses them for ordinary descriptor and process setup, and a filter can only
+/// narrow what is allowed, so they cannot widen the guest's reach.
+const GUEST_DENIED: &[Syscall] = &[
+    Syscall::Mount,
+    Syscall::Umount2,
+    Syscall::PivotRoot,
+    Syscall::Chroot,
+    Syscall::MoveMount,
+    Syscall::OpenTree,
+    Syscall::MountSetattr,
+    Syscall::Fsopen,
+    Syscall::Fsconfig,
+    Syscall::Fsmount,
+    Syscall::Fspick,
+    Syscall::OpenByHandleAt,
+    Syscall::Unshare,
+    Syscall::Setns,
+    Syscall::Bpf,
+    Syscall::PerfEventOpen,
+    Syscall::Userfaultfd,
+    Syscall::Ptrace,
+    Syscall::ProcessVmReadv,
+    Syscall::ProcessVmWritev,
+    Syscall::Keyctl,
+    Syscall::AddKey,
+    Syscall::RequestKey,
+    Syscall::KexecLoad,
+    Syscall::KexecFileLoad,
+    Syscall::InitModule,
+    Syscall::FinitModule,
+    Syscall::DeleteModule,
+    Syscall::Reboot,
+    Syscall::Syslog,
+    Syscall::IoUringSetup,
+    Syscall::IoUringEnter,
+    Syscall::IoUringRegister,
+    Syscall::Settimeofday,
+    Syscall::ClockSettime,
+    Syscall::ClockAdjtime,
+    Syscall::Adjtimex,
+    Syscall::Sethostname,
+    Syscall::Setdomainname,
+    Syscall::Acct,
+    Syscall::Swapon,
+    Syscall::Swapoff,
+    Syscall::Quotactl,
+];
+
+/// Builds the planned root under `new_root`, switches the process into it, and runs `guest`
+/// under the seccomp policy that denies [`GUEST_DENIED`] with `EPERM`.
+///
+/// Must run in fresh user and mount namespaces, like [`enter_namespace`]. The policy is
+/// installed after the namespace setup, because the setup itself needs the denied calls. It is
+/// inherited by `guest` and cannot be removed.
+///
+/// # Errors
+///
+/// Returns [`RunError::Syscall`] for the first namespace step or policy step that fails, naming
+/// it in its context. Returns [`RunError::GuestStart`] when `guest` cannot be started. A failure
+/// after `pivot_root` leaves the process in a partially built root, so the caller must exit.
+pub fn enter(plan: &Plan, new_root: &Path, mut guest: Command) -> Result<ExitStatus, RunError> {
+    enter_namespace(plan, new_root)
+        .and_then(|()| {
+            checked(
+                "close inherited descriptors",
+                sandbox_hal::close_inherited_descriptors(),
+            )
+        })
+        .and_then(|()| {
+            checked(
+                "install the guest seccomp policy",
+                sandbox_hal::deny_syscalls(GUEST_DENIED, EPERM),
+            )
+        })
+        .and_then(|()| {
+            guest
+                .status()
+                .map_err(|source| RunError::GuestStart { source })
+        })
+}
 
 /// Builds the planned root under `new_root` and switches the process into it.
 ///
