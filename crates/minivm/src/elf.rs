@@ -16,12 +16,18 @@ const PT_INTERP: u32 = 3;
 const PT_NOTE: u32 = 4;
 const XEN_NOTE_OWNER: &[u8] = b"Xen\0";
 const XEN_ELFNOTE_PHYS32_ENTRY: u32 = 18;
-const NOTE_HEADER_SIZE: usize = 12;
-const MAX_LOAD_SEGMENTS: usize = MAX_PROGRAM_HEADERS;
+
+// Validated segments are stored in a fixed array. This bound is below MAX_PROGRAM_HEADERS so
+// that exceeding it is a reachable error rather than an arm the header limit makes impossible.
+const MAX_LOAD_SEGMENTS: usize = 16;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
 const KNOWN_SEGMENT_FLAGS: u32 = PF_R | PF_W | PF_X;
+
+// Every file offset and size is converted with `to_usize`, which is lossless only when usize is
+// 64 bits wide.
+const _: () = assert!(usize::BITS == 64);
 
 /// Reasons an ELF image is rejected before it can be considered for loading.
 #[non_exhaustive]
@@ -60,7 +66,8 @@ pub enum ElfError {
     /// The image has no program headers.
     #[error("ELF image has no program headers")]
     NoProgramHeaders,
-    /// The image exceeds the parser's bounded program-header work limit.
+    /// The image has more program headers than the parser accepts, or more than 16 loadable
+    /// segments.
     #[error("ELF image exceeds the program header limit")]
     TooManyProgramHeaders,
     /// The image requests an interpreter, which this loader does not provide.
@@ -133,9 +140,10 @@ pub trait GuestMemory {
 
 /// A validated ELF64 x86_64 executable image.
 ///
-/// The parser accepts static `ET_EXEC` images with bounded program headers and
-/// non-overlapping, non-W+X `PT_LOAD` segments. It recognizes the Xen PVH
-/// physical-entry note but does not apply relocations, map memory, or enter guest code.
+/// The parser accepts static `ET_EXEC` images with at most 1024 program headers and at most 16
+/// `PT_LOAD` segments. Loadable segments must not overlap and must not be both writable and
+/// executable. The parser recognizes the Xen PVH physical-entry note but does not apply
+/// relocations, map memory, or enter guest code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ElfImage<'a> {
     entry: u64,
@@ -152,35 +160,50 @@ impl<'a> ElfImage<'a> {
     /// Returns the corresponding [`ElfError`] when the header or any load segment
     /// is unsupported, malformed, out of bounds, overlapping, or unsafe to map.
     pub fn parse(image: &'a [u8]) -> Result<Self, ElfError> {
-        if image.len() < ELF_HEADER_SIZE {
-            return Err(ElfError::TruncatedHeader);
-        }
-        if image[0..4] != *b"\x7fELF" {
+        let mut elf_header = Reader::new(image, ElfError::TruncatedHeader);
+        let magic = elf_header.take_array::<4>()?;
+        let class = elf_header.read_u8()?;
+        let data = elf_header.read_u8()?;
+        let ident_version = elf_header.read_u8()?;
+        // The OS ABI byte and identification padding are not checked.
+        elf_header.take(9)?;
+        let file_type = elf_header.read_u16()?;
+        let machine = elf_header.read_u16()?;
+        let version = elf_header.read_u32()?;
+        let entry = elf_header.read_u64()?;
+        let program_header_offset = elf_header.read_u64()?;
+        // e_shoff and e_flags are not used.
+        elf_header.take(12)?;
+        let header_size = elf_header.read_u16()?;
+        let program_header_size = elf_header.read_u16()?;
+        let program_header_count = usize::from(elf_header.read_u16()?);
+        // The section header fields are not used.
+        elf_header.take(6)?;
+
+        if magic != *b"\x7fELF" {
             return Err(ElfError::InvalidMagic);
         }
-        if image[4] != ELFCLASS64 {
+        if class != ELFCLASS64 {
             return Err(ElfError::UnsupportedClass);
         }
-        if image[5] != ELFDATA2LSB {
+        if data != ELFDATA2LSB {
             return Err(ElfError::UnsupportedEndianness);
         }
-        if image[6] != EV_CURRENT || read_u32(image, 20) != 1 {
+        if ident_version != EV_CURRENT || version != 1 {
             return Err(ElfError::UnsupportedVersion);
         }
-        if read_u16(image, 16) != ET_EXEC {
+        if file_type != ET_EXEC {
             return Err(ElfError::UnsupportedType);
         }
-        if read_u16(image, 18) != EM_X86_64 {
+        if machine != EM_X86_64 {
             return Err(ElfError::UnsupportedMachine);
         }
-        if usize::from(read_u16(image, 52)) != ELF_HEADER_SIZE {
+        if usize::from(header_size) != ELF_HEADER_SIZE {
             return Err(ElfError::InvalidHeaderSize);
         }
-        if usize::from(read_u16(image, 54)) != PROGRAM_HEADER_SIZE {
+        if usize::from(program_header_size) != PROGRAM_HEADER_SIZE {
             return Err(ElfError::InvalidProgramHeaderSize);
         }
-
-        let program_header_count = usize::from(read_u16(image, 56));
         if program_header_count == 0 {
             return Err(ElfError::NoProgramHeaders);
         }
@@ -188,38 +211,31 @@ impl<'a> ElfImage<'a> {
             return Err(ElfError::TooManyProgramHeaders);
         }
 
-        let program_header_start = usize::try_from(read_u64(image, 32))
-            .map_err(|_| ElfError::InvalidProgramHeaderTable)?;
-        let program_header_length = program_header_count
-            .checked_mul(PROGRAM_HEADER_SIZE)
-            .ok_or(ElfError::InvalidProgramHeaderTable)?;
-        let program_header_end = program_header_start
-            .checked_add(program_header_length)
-            .ok_or(ElfError::InvalidProgramHeaderTable)?;
+        // The table is read one header at a time, so a table that runs past the image fails at
+        // the first header that does not fit.
         let program_headers = image
-            .get(program_header_start..program_header_end)
+            .get(to_usize(program_header_offset)..)
             .ok_or(ElfError::InvalidProgramHeaderTable)?;
+        let mut table = Reader::new(program_headers, ElfError::InvalidProgramHeaderTable);
 
-        let entry = read_u64(image, 24);
-        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        let mut segments: [Option<LoadSegment<'a>>; MAX_LOAD_SEGMENTS] = [None; MAX_LOAD_SEGMENTS];
         let mut segment_count = 0_usize;
         let mut entry_is_executable = false;
         let mut pvh_entry = None;
-        let (headers, _) = program_headers.as_chunks::<PROGRAM_HEADER_SIZE>();
-        for (index, header) in headers.iter().enumerate() {
-            let header_type = read_u32(header, 0);
-            if header_type == PT_INTERP {
+        for _ in 0..program_header_count {
+            let program_header = ProgramHeader::read(&mut table)?;
+            if program_header.kind == PT_INTERP {
                 return Err(ElfError::UnsupportedProgramHeader);
             }
-            if header_type == PT_NOTE {
-                parse_notes(header, image, &mut pvh_entry)?;
+            if program_header.kind == PT_NOTE {
+                parse_notes(&program_header, image, &mut pvh_entry)?;
                 continue;
             }
-            if header_type != PT_LOAD {
+            if program_header.kind != PT_LOAD {
                 continue;
             }
 
-            let segment = parse_load_segment(header, image)?;
+            let segment = parse_load_segment(&program_header, image)?;
             if segment.flags.executable
                 && entry
                     .checked_sub(segment.virtual_address)
@@ -227,35 +243,26 @@ impl<'a> ElfImage<'a> {
             {
                 entry_is_executable = true;
             }
-            for prior_header in headers.iter().take(index) {
-                if read_u32(prior_header, 0) != PT_LOAD {
-                    continue;
-                }
-                // Earlier PT_LOAD headers have already passed full segment validation.
-                let prior_physical_address = read_u64(prior_header, 24);
-                let prior_virtual_address = read_u64(prior_header, 16);
-                let prior_memory_size = read_u64(prior_header, 40);
-                if ranges_overlap(
+            if segments.iter().flatten().any(|prior| {
+                ranges_overlap(
                     segment.physical_address,
                     segment.memory_size,
-                    prior_physical_address,
-                    prior_memory_size,
+                    prior.physical_address,
+                    prior.memory_size,
                 ) || ranges_overlap(
                     segment.virtual_address,
                     segment.memory_size,
-                    prior_virtual_address,
-                    prior_memory_size,
-                ) {
-                    return Err(ElfError::OverlappingLoadSegments);
-                }
+                    prior.virtual_address,
+                    prior.memory_size,
+                )
+            }) {
+                return Err(ElfError::OverlappingLoadSegments);
             }
             let slot = segments
                 .get_mut(segment_count)
                 .ok_or(ElfError::TooManyProgramHeaders)?;
             *slot = Some(segment);
-            segment_count = segment_count
-                .checked_add(1)
-                .ok_or(ElfError::TooManyProgramHeaders)?;
+            segment_count += 1;
         }
 
         if segment_count == 0 {
@@ -409,116 +416,180 @@ impl<'image, 'segments> Iterator for LoadSegments<'image, 'segments> {
     }
 }
 
-fn parse_load_segment<'a>(header: &[u8], image: &'a [u8]) -> Result<LoadSegment<'a>, ElfError> {
-    let raw_flags = read_u32(header, 4);
-    if raw_flags & !KNOWN_SEGMENT_FLAGS != 0 {
+/// Bounds-checked cursor over ELF bytes. Each read consumes exactly the bytes it returns or
+/// fails with `truncated`, so no offset can index past the end of the image.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    truncated: ElfError,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8], truncated: ElfError) -> Self {
+        Self { bytes, truncated }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], ElfError> {
+        let (taken, rest) = self.bytes.split_at_checked(len).ok_or(self.truncated)?;
+        self.bytes = rest;
+        Ok(taken)
+    }
+
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], ElfError> {
+        let (taken, rest) = self.bytes.split_first_chunk::<N>().ok_or(self.truncated)?;
+        self.bytes = rest;
+        Ok(*taken)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, ElfError> {
+        let [byte] = self.take_array::<1>()?;
+        Ok(byte)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, ElfError> {
+        Ok(u16::from_le_bytes(self.take_array()?))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, ElfError> {
+        Ok(u32::from_le_bytes(self.take_array()?))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, ElfError> {
+        Ok(u64::from_le_bytes(self.take_array()?))
+    }
+}
+
+/// The fields of one ELF64 program header that this loader uses.
+struct ProgramHeader {
+    kind: u32,
+    flags: u32,
+    offset: u64,
+    virtual_address: u64,
+    physical_address: u64,
+    file_size: u64,
+    memory_size: u64,
+    alignment: u64,
+}
+
+impl ProgramHeader {
+    fn read(table: &mut Reader<'_>) -> Result<Self, ElfError> {
+        Ok(Self {
+            kind: table.read_u32()?,
+            flags: table.read_u32()?,
+            offset: table.read_u64()?,
+            virtual_address: table.read_u64()?,
+            physical_address: table.read_u64()?,
+            file_size: table.read_u64()?,
+            memory_size: table.read_u64()?,
+            alignment: table.read_u64()?,
+        })
+    }
+}
+
+fn parse_load_segment<'a>(
+    header: &ProgramHeader,
+    image: &'a [u8],
+) -> Result<LoadSegment<'a>, ElfError> {
+    if header.flags & !KNOWN_SEGMENT_FLAGS != 0 {
         return Err(ElfError::UnsupportedSegmentFlags);
     }
-    if raw_flags & (PF_W | PF_X) == (PF_W | PF_X) {
+    if header.flags & (PF_W | PF_X) == (PF_W | PF_X) {
         return Err(ElfError::WritableExecutableSegment);
     }
 
-    let file_offset = read_u64(header, 8);
-    let virtual_address = read_u64(header, 16);
-    let physical_address = read_u64(header, 24);
-    let file_size = read_u64(header, 32);
-    let memory_size = read_u64(header, 40);
-    let alignment = read_u64(header, 48);
-    let file_start = usize::try_from(file_offset).map_err(|_| ElfError::InvalidLoadSegment)?;
-    let file_length = usize::try_from(file_size).map_err(|_| ElfError::InvalidLoadSegment)?;
+    let file_start = to_usize(header.offset);
+    let file_length = to_usize(header.file_size);
     let file_end = file_start
         .checked_add(file_length)
         .ok_or(ElfError::InvalidLoadSegment)?;
     let file_data = image
         .get(file_start..file_end)
         .ok_or(ElfError::InvalidLoadSegment)?;
-    if virtual_address.checked_add(memory_size).is_none()
-        || physical_address.checked_add(memory_size).is_none()
+    if header
+        .virtual_address
+        .checked_add(header.memory_size)
+        .is_none()
+        || header
+            .physical_address
+            .checked_add(header.memory_size)
+            .is_none()
     {
         return Err(ElfError::InvalidLoadSegment);
     }
-    if memory_size == 0 {
+    if header.memory_size == 0 {
         return Err(ElfError::InvalidLoadSegment);
     }
-    let zero_length = memory_size
-        .checked_sub(file_size)
+    let zero_length = header
+        .memory_size
+        .checked_sub(header.file_size)
         .ok_or(ElfError::InvalidLoadSegment)?;
-    let zero_address = physical_address
-        .checked_add(file_size)
-        .ok_or(ElfError::InvalidLoadSegment)?;
-    if alignment > 1
-        && (!alignment.is_power_of_two() || file_offset % alignment != virtual_address % alignment)
+    // file_size <= memory_size and physical_address + memory_size both passed the checks above,
+    // so this sum is in range and saturation is never reached.
+    let zero_address = header.physical_address.saturating_add(header.file_size);
+    if header.alignment > 1
+        && (!header.alignment.is_power_of_two()
+            || header.offset % header.alignment != header.virtual_address % header.alignment)
     {
         return Err(ElfError::InvalidLoadSegment);
     }
 
     Ok(LoadSegment {
-        physical_address,
-        virtual_address,
-        memory_size,
-        file_size,
+        physical_address: header.physical_address,
+        virtual_address: header.virtual_address,
+        memory_size: header.memory_size,
+        file_size: header.file_size,
         zero_address,
         zero_length,
         flags: SegmentFlags {
-            readable: raw_flags & PF_R != 0,
-            writable: raw_flags & PF_W != 0,
-            executable: raw_flags & PF_X != 0,
+            readable: header.flags & PF_R != 0,
+            writable: header.flags & PF_W != 0,
+            executable: header.flags & PF_X != 0,
         },
         file_data,
     })
 }
 
-fn parse_notes(header: &[u8], image: &[u8], pvh_entry: &mut Option<u32>) -> Result<(), ElfError> {
-    let start = note_usize(read_u64(header, 8))?;
+fn parse_notes(
+    header: &ProgramHeader,
+    image: &[u8],
+    pvh_entry: &mut Option<u32>,
+) -> Result<(), ElfError> {
+    let start = to_usize(header.offset);
     let end = start
-        .checked_add(note_usize(read_u64(header, 32))?)
+        .checked_add(to_usize(header.file_size))
         .ok_or(ElfError::InvalidNote)?;
-    let mut rest = image.get(start..end).ok_or(ElfError::InvalidNote)?;
-    while !rest.is_empty() {
-        if rest.iter().all(|byte| *byte == 0) {
-            break;
-        }
-        let (fixed, body) = rest
-            .split_first_chunk::<NOTE_HEADER_SIZE>()
-            .ok_or(ElfError::InvalidNote)?;
-        let name_size = note_usize(u64::from(read_u32(fixed, 0)))?;
-        let desc_size = note_usize(u64::from(read_u32(fixed, 4)))?;
-        let desc_start = padded_to_four(name_size).ok_or(ElfError::InvalidNote)?;
-        let desc_end = padded_to_four(desc_size)
-            .and_then(|padded| desc_start.checked_add(padded))
-            .ok_or(ElfError::InvalidNote)?;
-        // An all-zero tail is padding and was accepted above; a zero header followed by
-        // any nonzero byte is malformed.
-        if fixed.iter().all(|byte| *byte == 0) {
+    let segment = image.get(start..end).ok_or(ElfError::InvalidNote)?;
+    let mut notes = Reader::new(segment, ElfError::InvalidNote);
+    while notes.bytes.iter().any(|byte| *byte != 0) {
+        let name_size = notes.read_u32()?;
+        let desc_size = notes.read_u32()?;
+        let note_type = notes.read_u32()?;
+        // An all-zero tail is padding and is accepted by the loop condition. A zero note header
+        // followed by any nonzero byte is malformed.
+        if name_size == 0 && desc_size == 0 && note_type == 0 {
             return Err(ElfError::InvalidNote);
         }
-        if desc_end > body.len() {
-            return Err(ElfError::InvalidNote);
-        }
-        let desc_data_end = desc_start
-            .checked_add(desc_size)
-            .ok_or(ElfError::InvalidNote)?;
-        let name = body.get(..name_size).ok_or(ElfError::InvalidNote)?;
-        let desc = body
-            .get(desc_start..desc_data_end)
-            .ok_or(ElfError::InvalidNote)?;
-        if name == XEN_NOTE_OWNER && read_u32(fixed, 8) == XEN_ELFNOTE_PHYS32_ENTRY {
-            if desc.len() != 4 || pvh_entry.is_some() {
+        let name_length = to_usize(u64::from(name_size));
+        let desc_length = to_usize(u64::from(desc_size));
+        let name = notes.take(name_length)?;
+        notes.take(padding_to_four(name_length))?;
+        let desc = notes.take(desc_length)?;
+        notes.take(padding_to_four(desc_length))?;
+        if name == XEN_NOTE_OWNER && note_type == XEN_ELFNOTE_PHYS32_ENTRY {
+            let &[b0, b1, b2, b3] = desc else {
+                return Err(ElfError::InvalidNote);
+            };
+            if pvh_entry.is_some() {
                 return Err(ElfError::InvalidNote);
             }
-            *pvh_entry = Some(read_u32(desc, 0));
+            *pvh_entry = Some(u32::from_le_bytes([b0, b1, b2, b3]));
         }
-        rest = body.get(desc_end..).ok_or(ElfError::InvalidNote)?;
     }
     Ok(())
 }
 
-fn note_usize(value: u64) -> Result<usize, ElfError> {
-    usize::try_from(value).map_err(|_| ElfError::InvalidNote)
-}
-
-fn padded_to_four(size: usize) -> Option<usize> {
-    size.checked_add(3).map(|padded| padded & !3)
+/// Number of zero bytes that pad `len` up to the next multiple of four.
+const fn padding_to_four(len: usize) -> usize {
+    (4 - len % 4) % 4
 }
 
 fn ranges_overlap(
@@ -534,28 +605,10 @@ fn ranges_overlap(
     }
 }
 
-fn read_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
-}
-
-fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-        bytes[offset + 4],
-        bytes[offset + 5],
-        bytes[offset + 6],
-        bytes[offset + 7],
-    ])
+/// Convert a 64-bit ELF offset or size to `usize`.
+///
+/// The conversion is lossless because the compile-time assertion above restricts this crate to
+/// 64-bit targets, where `usize` and `u64` have the same width.
+const fn to_usize(value: u64) -> usize {
+    value as usize
 }

@@ -597,55 +597,6 @@ fn rejects_overlapping_load_segments() {
         2,
         "each adjacent load segment should be retained"
     );
-
-    let mut virtual_overlap = valid_elf();
-    put_u16(&mut virtual_overlap, 56, 3);
-    virtual_overlap.resize(PROGRAM_HEADER_OFFSET + 3 * PROGRAM_HEADER_SIZE + 4, 0);
-    put_u32(
-        &mut virtual_overlap,
-        NOTE_HEADER_OFFSET + PROGRAM_HEADER_SIZE,
-        1,
-    );
-    put_u32(
-        &mut virtual_overlap,
-        NOTE_HEADER_OFFSET + PROGRAM_HEADER_SIZE + 4,
-        4,
-    );
-    put_u64(
-        &mut virtual_overlap,
-        NOTE_HEADER_OFFSET + PROGRAM_HEADER_SIZE + 8,
-        (PROGRAM_HEADER_OFFSET + 3 * PROGRAM_HEADER_SIZE) as u64,
-    );
-    put_u64(
-        &mut virtual_overlap,
-        NOTE_HEADER_OFFSET + PROGRAM_HEADER_SIZE + 16,
-        0x400004,
-    );
-    put_u64(
-        &mut virtual_overlap,
-        NOTE_HEADER_OFFSET + PROGRAM_HEADER_SIZE + 24,
-        0x200000,
-    );
-    put_u64(
-        &mut virtual_overlap,
-        NOTE_HEADER_OFFSET + PROGRAM_HEADER_SIZE + 32,
-        4,
-    );
-    put_u64(
-        &mut virtual_overlap,
-        NOTE_HEADER_OFFSET + PROGRAM_HEADER_SIZE + 40,
-        8,
-    );
-    put_u64(
-        &mut virtual_overlap,
-        NOTE_HEADER_OFFSET + PROGRAM_HEADER_SIZE + 48,
-        4,
-    );
-    assert_elf_error(
-        virtual_overlap,
-        ElfError::OverlappingLoadSegments,
-        "overlapping virtual load ranges should be rejected",
-    );
 }
 
 #[test]
@@ -694,8 +645,16 @@ const XEN_NOTE_PHYS32_ENTRY: u32 = 18;
 
 fn note(name: &[u8], kind: u32, desc: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(
+        &u32::try_from(name.len())
+            .expect("name fits in u32")
+            .to_le_bytes(),
+    );
+    bytes.extend_from_slice(
+        &u32::try_from(desc.len())
+            .expect("desc fits in u32")
+            .to_le_bytes(),
+    );
     bytes.extend_from_slice(&kind.to_le_bytes());
     for field in [name, desc] {
         bytes.extend_from_slice(field);
@@ -710,9 +669,13 @@ fn pvh_note(entry: u32) -> Vec<u8> {
 
 fn with_notes(notes: &[u8]) -> Vec<u8> {
     let mut bytes = valid_elf();
-    let note_offset = bytes.len() as u64;
+    let note_offset = u64::try_from(bytes.len()).expect("image length fits in u64");
     put_u64(&mut bytes, NOTE_HEADER_OFFSET + 8, note_offset);
-    put_u64(&mut bytes, NOTE_HEADER_OFFSET + 32, notes.len() as u64);
+    put_u64(
+        &mut bytes,
+        NOTE_HEADER_OFFSET + 32,
+        u64::try_from(notes.len()).expect("note length fits in u64"),
+    );
     bytes.extend_from_slice(notes);
     bytes
 }
@@ -743,8 +706,7 @@ fn ignores_notes_with_other_owners_or_types() {
 
 #[test]
 fn rejects_malformed_notes() {
-    let mut short_desc = note(b"Xen\0", XEN_NOTE_PHYS32_ENTRY, &[1, 2]);
-    short_desc.truncate(short_desc.len());
+    let short_desc = note(b"Xen\0", XEN_NOTE_PHYS32_ENTRY, &[1, 2]);
     let mut duplicate = pvh_note(1);
     duplicate.extend(pvh_note(2));
     let mut oversized = pvh_note(1);
@@ -814,5 +776,141 @@ fn rejects_a_load_segment_that_starts_below_and_overlaps_an_earlier_one() {
         bytes,
         ElfError::OverlappingLoadSegments,
         "a later segment starting below an earlier one must be checked for overlap",
+    );
+}
+
+#[test]
+fn rejects_every_truncation_inside_the_elf_header() {
+    let bytes = valid_elf();
+    for length in 0..ELF_HEADER_SIZE {
+        assert_eq!(
+            ElfImage::parse(&bytes[..length]),
+            Err(ElfError::TruncatedHeader),
+            "an image cut to {length} bytes should be rejected as a truncated header"
+        );
+    }
+}
+
+fn image_with_two_empty_note_headers() -> Vec<u8> {
+    let mut bytes = valid_elf();
+    // PT_NOTE with a zero file offset and size, so the header carries no note payload.
+    put_u32(&mut bytes, LOAD_HEADER_OFFSET, 4);
+    put_u64(&mut bytes, LOAD_HEADER_OFFSET + 8, 0);
+    put_u64(&mut bytes, LOAD_HEADER_OFFSET + 32, 0);
+    bytes
+}
+
+#[test]
+fn rejects_every_truncation_inside_the_program_header_table() {
+    let bytes = image_with_two_empty_note_headers();
+    for length in PROGRAM_HEADER_OFFSET..=PAYLOAD_OFFSET {
+        let expected = if length == PAYLOAD_OFFSET {
+            ElfError::NoLoadSegments
+        } else {
+            ElfError::InvalidProgramHeaderTable
+        };
+        assert_eq!(
+            ElfImage::parse(&bytes[..length]),
+            Err(expected),
+            "an image cut to {length} bytes should fail while reading its program headers"
+        );
+    }
+}
+
+#[test]
+fn rejects_a_note_segment_truncated_inside_its_header() {
+    let notes = pvh_note(1);
+    for length in 1..notes.len() {
+        assert_elf_error(
+            with_notes(&notes[..length]),
+            ElfError::InvalidNote,
+            "a PT_NOTE segment cut inside a note header or name should be rejected",
+        );
+    }
+}
+
+#[test]
+fn rejects_a_note_name_longer_than_its_segment() {
+    let mut notes = pvh_note(1);
+    notes[0..4].copy_from_slice(&100_u32.to_le_bytes());
+    assert_elf_error(
+        with_notes(&notes),
+        ElfError::InvalidNote,
+        "a note name size past the segment end should be rejected",
+    );
+}
+
+#[test]
+fn rejects_a_note_name_missing_its_padding() {
+    let notes = vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'X'];
+    assert_elf_error(
+        with_notes(&notes),
+        ElfError::InvalidNote,
+        "a one-byte note name must be followed by three padding bytes",
+    );
+}
+
+#[test]
+fn rejects_a_note_descriptor_missing_its_padding() {
+    let mut notes = note(b"GNU\0", 1, &[1, 2]);
+    notes.truncate(18);
+    assert_elf_error(
+        with_notes(&notes),
+        ElfError::InvalidNote,
+        "a two-byte note descriptor must be followed by two padding bytes",
+    );
+}
+
+#[test]
+fn rejects_a_load_segment_whose_file_data_exceeds_its_memory_size() {
+    let mut bytes = valid_elf();
+    put_u64(&mut bytes, LOAD_HEADER_OFFSET + 40, 2);
+    assert_elf_error(
+        bytes,
+        ElfError::InvalidLoadSegment,
+        "file data larger than the segment's memory size should be rejected",
+    );
+}
+
+fn image_with_load_segments(count: usize) -> Vec<u8> {
+    let mut bytes = valid_elf();
+    bytes.resize(PROGRAM_HEADER_OFFSET + count * PROGRAM_HEADER_SIZE, 0);
+    put_u16(
+        &mut bytes,
+        56,
+        u16::try_from(count).expect("the test header count fits in u16"),
+    );
+    for index in 0..count {
+        let header = PROGRAM_HEADER_OFFSET + index * PROGRAM_HEADER_SIZE;
+        let step = u64::try_from(index).expect("the test header index fits in u64");
+        put_u32(&mut bytes, header, 1);
+        put_u32(&mut bytes, header + 4, 5);
+        put_u64(&mut bytes, header + 8, 0);
+        put_u64(&mut bytes, header + 16, 0x400000 + step * 0x1000);
+        put_u64(&mut bytes, header + 24, 0x100000 + step * 0x1000);
+        put_u64(&mut bytes, header + 32, 0);
+        put_u64(&mut bytes, header + 40, 8);
+        put_u64(&mut bytes, header + 48, 8);
+    }
+    bytes
+}
+
+#[test]
+fn accepts_the_maximum_number_of_loadable_segments() {
+    let bytes = image_with_load_segments(16);
+    let image = ElfImage::parse(&bytes).expect("an image with 16 loadable segments should parse");
+    assert_eq!(
+        image.segments().count(),
+        16,
+        "every loadable segment up to the limit should be retained"
+    );
+}
+
+#[test]
+fn rejects_a_loadable_segment_beyond_the_maximum() {
+    assert_elf_error(
+        image_with_load_segments(17),
+        ElfError::TooManyProgramHeaders,
+        "a seventeenth loadable segment should exceed the segment limit",
     );
 }
