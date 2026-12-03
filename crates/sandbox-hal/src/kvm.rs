@@ -44,13 +44,11 @@ impl Kvm {
             .open(KVM_DEVICE)
             .map_err(KvmError::Open)?;
         let fd = OwnedFd::from(file);
-        let found = ioctl_result(
+        ioctl_result(
             Request::ApiVersion,
             sys::call_none(fd.as_fd(), abi::GET_API_VERSION, 0),
-        )?;
-        if found != abi::API_VERSION {
-            return Err(KvmError::ApiVersion { found });
-        }
+        )
+        .and_then(check_api_version)?;
         let reported = ioctl_result(
             Request::VcpuMmapSize,
             sys::call_none(fd.as_fd(), abi::GET_VCPU_MMAP_SIZE, 0),
@@ -270,16 +268,7 @@ impl Vcpu {
     ///
     /// Returns [`KvmError::RunAreaOutOfBounds`] when the run area is shorter than its header.
     pub fn set_immediate_exit(&mut self, mode: ImmediateExit) -> Result<(), KvmError> {
-        let header = self
-            .run
-            .bytes_mut()
-            .first_chunk_mut::<{ abi::RUN_HEADER_LEN }>()
-            .ok_or(KvmError::RunAreaOutOfBounds)?;
-        header[abi::RUN_IMMEDIATE_EXIT] = match mode {
-            ImmediateExit::Disabled => 0,
-            ImmediateExit::Enabled => 1,
-        };
-        Ok(())
+        write_immediate_exit(self.run.bytes_mut(), mode)
     }
 
     /// Runs the vCPU until it exits to the host, and decodes the exit.
@@ -318,7 +307,36 @@ pub enum Exit {
     Unknown { reason: u32 },
 }
 
-fn decode_exit(run: &[u8]) -> Result<Exit, KvmError> {
+/// Writes `mode` into the `immediate_exit` field of a `kvm_run` area.
+///
+/// `run` is the mapped run area, or any buffer laid out the same way. Only its header is read or
+/// written, and the other bytes are left alone.
+///
+/// # Errors
+///
+/// Returns [`KvmError::RunAreaOutOfBounds`] when `run` is shorter than the header that holds
+/// the field.
+pub fn write_immediate_exit(run: &mut [u8], mode: ImmediateExit) -> Result<(), KvmError> {
+    let header = run
+        .first_chunk_mut::<{ abi::RUN_HEADER_LEN }>()
+        .ok_or(KvmError::RunAreaOutOfBounds)?;
+    header[abi::RUN_IMMEDIATE_EXIT] = match mode {
+        ImmediateExit::Disabled => 0,
+        ImmediateExit::Enabled => 1,
+    };
+    Ok(())
+}
+
+/// Decodes the exit that `KVM_RUN` left in a `kvm_run` area.
+///
+/// `run` is the mapped run area, or a buffer laid out the same way. The exit fields are read
+/// from the header, and an I/O write copies its data from the offset that the kernel reports.
+///
+/// # Errors
+///
+/// Returns [`KvmError::RunAreaOutOfBounds`] when `run` is shorter than the header, or when an
+/// I/O write's data does not lie inside `run`.
+pub fn decode_exit(run: &[u8]) -> Result<Exit, KvmError> {
     let header = run
         .first_chunk::<{ abi::RUN_HEADER_LEN }>()
         .ok_or(KvmError::RunAreaOutOfBounds)?;
@@ -414,6 +432,19 @@ pub enum KvmError {
     /// The kernel reported a run area or exit data outside the mapped `kvm_run` area.
     #[error("KVM run area is too small for the exit data it reports")]
     RunAreaOutOfBounds,
+}
+
+/// Checks that the API version reported by the kernel is the one this wrapper implements.
+///
+/// # Errors
+///
+/// Returns [`KvmError::ApiVersion`] when `found` is not the supported version.
+pub fn check_api_version(found: c_int) -> Result<(), KvmError> {
+    if found == abi::API_VERSION {
+        Ok(())
+    } else {
+        Err(KvmError::ApiVersion { found })
+    }
 }
 
 fn ioctl_result<T>(request: Request, result: io::Result<T>) -> Result<T, KvmError> {
