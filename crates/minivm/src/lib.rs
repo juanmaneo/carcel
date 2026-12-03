@@ -7,9 +7,11 @@
 //! hypervisor/device drivers belong in platform crates and are not implemented here.
 
 pub mod abi;
+pub mod elf;
 pub mod resource;
 
 pub use abi::{ExitStatus, GUEST_ABI_VERSION, GuestAbi};
+pub use elf::{ElfError, ElfImage, LoadSegment, LoadSegments, SegmentFlags};
 pub use resource::{FRAME_SIZE, FrameGrant, FramePool, FramePoolError, ResourceDomainId};
 
 pub const BOOT_INFO_MAGIC: u64 = 0x4d49_4e49_564d_3031; // "MINIVM01"
