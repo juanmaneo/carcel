@@ -20,6 +20,7 @@ members = [
     "crates/sandbox-run",
     "crates/sandbox-hal",
     "crates/minivm",
+    "crates/minivm-vmm",
     "crates/minivm-libos",
     "xtask",
 ]
