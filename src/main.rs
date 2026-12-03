@@ -131,7 +131,7 @@ fn run_read_write() -> io::Result<()> {
         VirtualMode::from_bits(0o644),
         &mode_spec,
         VirtualMode::NONE,
-        false,
+        NodeKind::File,
     )
     .map_err(|error| {
         io::Error::new(
