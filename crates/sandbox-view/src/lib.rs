@@ -1,9 +1,10 @@
 use sandbox_jail::HandlePermit;
-use sandbox_jail::{Limits, NetworkPolicy, Quota, SleepPolicy};
+use sandbox_jail::{Limits, NetworkPolicy, Quota, QuotaError, SleepPolicy};
 use sandbox_pal::Pal;
 use sandbox_perm::check;
 use sandbox_types::{
-    Access, Credentials, Metadata, ObjectId, OpenOptions, Stat, VirtualPath, lock_unpoisoned,
+    Access, Credentials, Metadata, NodeKind, ObjectId, OpenOptions, Stat, VirtualPath,
+    lock_unpoisoned,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -150,6 +151,24 @@ impl<F> fmt::Debug for SandboxFile<F> {
     }
 }
 
+/// Why [`Sandbox::chroot`] refused to re-root the view. The view is unchanged on error.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ChrootError {
+    /// The target is hidden, has no metadata, or fails the search or execute check.
+    #[error("chroot target is denied by sandbox policy")]
+    Denied(#[source] io::Error),
+    /// The target exists but is not a directory.
+    #[error("chroot target is not a directory")]
+    NotDirectory,
+    /// The operation quota is spent.
+    #[error("chroot exceeded the operation quota")]
+    Quota(#[from] QuotaError),
+    /// The PAL could not open the target directory.
+    #[error("failed to open chroot target directory")]
+    Pal(#[source] io::Error),
+}
+
 pub struct Sandbox<P: Pal> {
     pal: P,
     // Handles retain this allocation so identity cannot be reused after the owner drops.
@@ -272,6 +291,73 @@ impl<P: Pal> Sandbox<P> {
     }
     pub fn set_metadata(&mut self, path: VirtualPath, metadata: Metadata) {
         self.metadata.insert(path.components().to_vec(), metadata);
+    }
+
+    /// Re-roots this view at the directory `path`, the portable analogue of `chroot(2)`.
+    /// No host syscall is made. Paths outside `path` become unreachable. Mounts, hidden
+    /// entries, read-only entries, and metadata beneath `path` move with it. Handles opened
+    /// before the call stay usable.
+    ///
+    /// The target and every ancestor must grant search and execute access, so the view cannot
+    /// re-root into a directory it could not otherwise reach. Unlike `chroot(2)`, no root
+    /// privilege is needed. Each call consumes one operation from the quota.
+    ///
+    /// # Errors
+    /// Returns [`ChrootError::Quota`] when the operation budget is spent,
+    /// [`ChrootError::Denied`] when the target is hidden, lacks metadata, or fails the search or
+    /// execute check, [`ChrootError::NotDirectory`] when the target is not a directory, and
+    /// [`ChrootError::Pal`] when the PAL cannot open the target. The view is unchanged on error.
+    pub fn chroot(&mut self, path: &VirtualPath) -> Result<(), ChrootError> {
+        self.quota.check_operation(&self.limits)?;
+        let kind = self.lookup(path).map_err(ChrootError::Denied)?.kind;
+        self.authorize_parent_search(path)
+            .map_err(ChrootError::Denied)?;
+        self.authorize(path, Access::Execute)
+            .map_err(ChrootError::Denied)?;
+        if kind != NodeKind::Directory {
+            return Err(ChrootError::NotDirectory);
+        }
+        let components = path.components();
+        // Every fallible step runs before any field changes, so an error leaves the view intact.
+        let dir = self.open_dir(components).map_err(ChrootError::Pal)?;
+        let mut read_only: HashSet<Vec<String>> = self
+            .read_only
+            .iter()
+            .filter_map(|entry| rebase(entry, components))
+            .collect();
+        // A read-only ancestor or read-only mount covering the target makes the new root read-only.
+        if self.is_read_only(components) {
+            read_only.insert(Vec::new());
+        }
+        let hidden: HashSet<Vec<String>> = self
+            .hidden
+            .iter()
+            .filter_map(|entry| rebase(entry, components))
+            .collect();
+        let metadata: HashMap<Vec<String>, Metadata> = self
+            .metadata
+            .iter()
+            .filter_map(|(key, value)| rebase(key, components).map(|key| (key, value.clone())))
+            .collect();
+        // A mount exactly at the target becomes the new root, so it is not kept as a child mount.
+        let mounts: HashMap<Vec<String>, Mount<P::Dir>> = self
+            .mounts
+            .iter()
+            .filter_map(|(key, mount)| {
+                rebase(key, components)
+                    .filter(|key| !key.is_empty())
+                    .map(|key| (key, mount.clone()))
+            })
+            .collect();
+        self.root = Mount {
+            dir,
+            read_only: false,
+        };
+        self.mounts = mounts;
+        self.hidden = hidden;
+        self.read_only = read_only;
+        self.metadata = metadata;
+        Ok(())
     }
 
     pub fn metadata_for_object(&self, object_id: ObjectId) -> Option<Metadata> {
@@ -469,6 +555,11 @@ fn denied() -> io::Error {
 }
 fn not_found() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "path is not mounted")
+}
+
+/// Expresses `components` relative to `target`, or returns `None` when it lies outside `target`.
+fn rebase(components: &[String], target: &[String]) -> Option<Vec<String>> {
+    components.strip_prefix(target).map(<[String]>::to_vec)
 }
 
 pub fn metadata_for(
