@@ -27,6 +27,20 @@ pub use ramfs::{RamFile, RamFs};
 
 use minivm::{FrameGrant, FramePool, FramePoolError};
 
+// Offsets, lengths, and counts pass between `usize` and `u64` throughout this crate. A 64-bit
+// `usize` makes both directions lossless, so targets of any other width fail to compile.
+const _: () = assert!(usize::BITS == 64);
+
+/// Widen a `usize` to `u64`. Lossless on the 64-bit targets guaranteed above.
+const fn usize_to_u64(value: usize) -> u64 {
+    value as u64
+}
+
+/// Narrow a `u64` to `usize`. Lossless on the 64-bit targets guaranteed above.
+const fn u64_to_usize(value: u64) -> usize {
+    value as usize
+}
+
 /// Source of physical frame grants for a [`PageAllocator`].
 ///
 /// The allocator passes `release_frame` only grants it received from `acquire_frame`.

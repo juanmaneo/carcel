@@ -3,8 +3,7 @@
 use crate::namespace::{
     DirectoryEntry, FilesystemTranslator, FsError, NodeKind, TranslatorId, TranslatorNode,
 };
-
-const _: () = assert!(usize::BITS <= u64::BITS);
+use crate::{u64_to_usize, usize_to_u64};
 
 /// A read-only in-memory filesystem containing one file at its root.
 ///
@@ -74,11 +73,11 @@ impl FilesystemTranslator for MemFs {
                 if output.is_empty() {
                     return Ok(0);
                 }
-                if offset >= self.contents.len() as u64 {
+                if offset >= usize_to_u64(self.contents.len()) {
                     return Ok(0);
                 }
-                // The bound above keeps `offset` below `contents.len()`, so this conversion cannot fail.
-                let start = usize::try_from(offset).map_err(|_| FsError::Io)?;
+                // The bound above keeps `offset` below `contents.len()`, so the slice is in range.
+                let start = u64_to_usize(offset);
                 let remaining = &self.contents[start..];
                 let count = core::cmp::min(remaining.len(), output.len());
                 output[..count].copy_from_slice(&remaining[..count]);

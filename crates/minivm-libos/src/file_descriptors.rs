@@ -1,8 +1,7 @@
 //! Bounded file-descriptor table for namespace-owned files and directories.
 
 use crate::namespace::{DirectoryEntry, FsHandle, MountTable, NamespaceError, NodeKind};
-
-const _: () = assert!(usize::BITS <= u64::BITS);
+use crate::usize_to_u64;
 
 /// Access rights granted when a file descriptor is opened.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -166,7 +165,7 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         if output.is_empty() {
             return Ok(0);
         }
-        let maximum_count = output.len() as u64;
+        let maximum_count = usize_to_u64(output.len());
         slot.offset
             .checked_add(maximum_count)
             .ok_or(DescriptorError::InvalidSeek)?;
@@ -174,10 +173,9 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         let bytes_read = mounts
             .read(handle, offset, output)
             .map_err(DescriptorError::Namespace)?;
-        // MountTable guarantees bytes_read <= output.len(), whose maximum offset was checked above.
-        slot.offset = offset
-            .checked_add(bytes_read as u64)
-            .ok_or(DescriptorError::InvalidSeek)?;
+        // MountTable rejects counts above `output.len()`, so this sum stays within the bound
+        // checked above. Saturating keeps the update panic-free without an unreachable error path.
+        slot.offset = offset.saturating_add(usize_to_u64(bytes_read));
         Ok(bytes_read)
     }
 
@@ -206,7 +204,7 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         if input.is_empty() {
             return Ok(0);
         }
-        let maximum_count = input.len() as u64;
+        let maximum_count = usize_to_u64(input.len());
         slot.offset
             .checked_add(maximum_count)
             .ok_or(DescriptorError::InvalidSeek)?;
@@ -214,10 +212,9 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         let bytes_written = mounts
             .write(handle, offset, input)
             .map_err(DescriptorError::Namespace)?;
-        // MountTable guarantees bytes_written <= input.len(), whose maximum offset was checked above.
-        slot.offset = offset
-            .checked_add(bytes_written as u64)
-            .ok_or(DescriptorError::InvalidSeek)?;
+        // MountTable rejects counts above `input.len()`, so this sum stays within the bound
+        // checked above. Saturating keeps the update panic-free without an unreachable error path.
+        slot.offset = offset.saturating_add(usize_to_u64(bytes_written));
         Ok(bytes_written)
     }
 

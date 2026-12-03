@@ -5,8 +5,7 @@ use core::{cell::RefCell, fmt};
 use crate::namespace::{
     DirectoryEntry, FilesystemTranslator, FsError, NodeKind, TranslatorId, TranslatorNode,
 };
-
-const _: () = assert!(usize::BITS <= u64::BITS);
+use crate::{u64_to_usize, usize_to_u64};
 
 /// Caller-backed storage for one root file when constructing [`RamFs`].
 ///
@@ -101,9 +100,11 @@ impl<'a, const N: usize> RamFs<'a, N> {
         })
     }
 
+    /// Map an object ID to its file index. Object 0 is the root and is rejected by callers
+    /// first; wrapping maps it to an out-of-range index instead of underflowing.
     fn file_index(object_id: u64) -> Option<usize> {
-        let requested_index = object_id.wrapping_sub(1);
-        (0..N).find(|index| *index as u64 == requested_index)
+        let index = u64_to_usize(object_id.wrapping_sub(1));
+        (index < N).then_some(index)
     }
 }
 
@@ -146,7 +147,7 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
             .find(|(_, file)| file.name == relative_path)
             .ok_or(FsError::NotFound)?;
         Ok(TranslatorNode {
-            object_id: object_id_for_index(index)?,
+            object_id: object_id_for_index(index),
             kind: NodeKind::File,
         })
     }
@@ -170,12 +171,13 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
                 }
                 let files = self.files.borrow();
                 let file = &files[index];
-                if offset >= file.length as u64 {
+                if offset >= usize_to_u64(file.length) {
                     return Ok(0);
                 }
-                // The bound above keeps `offset` below `file.length`, so this conversion cannot fail.
-                let start = usize::try_from(offset).map_err(|_| FsError::Io)?;
-                let stored = file.storage.get(start..file.length).ok_or(FsError::Io)?;
+                // Every update keeps `length` within `storage`, so `start..length` is in range
+                // whenever `offset` is below `length`.
+                let start = u64_to_usize(offset);
+                let stored = &file.storage[start..file.length];
                 let count = core::cmp::min(stored.len(), output.len());
                 output[..count].copy_from_slice(&stored[..count]);
                 Ok(count)
@@ -195,17 +197,18 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
                 }
                 let mut files = self.files.borrow_mut();
                 let file = &mut files[index];
-                if offset >= file.storage.len() as u64 {
+                if offset >= usize_to_u64(file.storage.len()) {
                     return Ok(0);
                 }
-                // The bound above keeps `offset` below `file.storage.len()`, so this conversion cannot fail.
-                let start = usize::try_from(offset).map_err(|_| FsError::Io)?;
-                let room = file.storage.len().checked_sub(start).ok_or(FsError::Io)?;
-                let count = core::cmp::min(input.len(), room);
-                let end = start.checked_add(count).ok_or(FsError::Io)?;
+                // The bound above keeps `start` below `storage.len()`, so the subtraction below
+                // cannot underflow.
+                let start = u64_to_usize(offset);
                 if start > file.length {
                     file.storage[file.length..start].fill(0);
                 }
+                let count = core::cmp::min(input.len(), file.storage.len() - start);
+                // `count` fits in the storage tail, so `end` cannot exceed `storage.len()`.
+                let end = start + count;
                 file.storage[start..end].copy_from_slice(&input[..count]);
                 file.length = core::cmp::max(file.length, end);
                 Ok(count)
@@ -222,7 +225,7 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
                 };
                 let mut files = self.files.borrow_mut();
                 let file = &mut files[index];
-                let new_length = usize::try_from(length).map_err(|_| FsError::Io)?;
+                let new_length = u64_to_usize(length);
                 if new_length > file.storage.len() {
                     return Err(FsError::Io);
                 }
@@ -242,29 +245,27 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
             return Err(FsError::NotDirectory);
         }
         let files = self.files.borrow();
-        if let Some((index, file)) = files
-            .iter()
-            .enumerate()
-            .find(|(index, _)| *index as u64 == cursor)
-        {
-            return Ok(Some(DirectoryEntry {
+        let index = u64_to_usize(cursor);
+        match files.get(index) {
+            Some(file) => Ok(Some(DirectoryEntry {
                 name: file.name,
-                object_id: object_id_for_index(index)?,
+                object_id: object_id_for_index(index),
                 kind: NodeKind::File,
-                next_cursor: cursor.checked_add(1).ok_or(FsError::Io)?,
-            }));
-        }
-        if cursor == N as u64 {
-            Ok(None)
-        } else {
-            Err(FsError::Io)
+                // `index` names an existing file, so `cursor` is below `N` and cannot overflow.
+                next_cursor: cursor + 1,
+            })),
+            None if cursor == usize_to_u64(N) => Ok(None),
+            None => Err(FsError::Io),
         }
     }
 }
 
 /// Object 0 is the root directory, so the file at `index` is object `index + 1`.
-fn object_id_for_index(index: usize) -> Result<u64, FsError> {
-    (index as u64).checked_add(1).ok_or(FsError::Io)
+///
+/// Callers pass an index below `N`. An array of `N` values of a non-zero-sized type occupies
+/// at most `isize::MAX` bytes, so `index + 1` cannot overflow `u64`.
+fn object_id_for_index(index: usize) -> u64 {
+    usize_to_u64(index) + 1
 }
 
 fn is_valid_name(name: &str) -> bool {
