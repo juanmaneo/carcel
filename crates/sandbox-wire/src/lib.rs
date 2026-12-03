@@ -5,6 +5,8 @@
 //! `3` write (`id u64, len u16, data`), `4` close (`id u64`). Open flags: `1` read, `2` write,
 //! `4` create, `8` truncate. Statuses: `0` ok, `1` malformed, `2` invalid handle, `3` table full,
 //! `4` too large, `5` denied, `6` not found, `7` other I/O or quota, `8` bad version, `9` bad opcode.
+//! Success bodies: open returns the handle (`u64`), read returns the data, write returns the
+//! accepted byte count (`u16`), and close returns nothing.
 
 mod client;
 
@@ -143,8 +145,6 @@ impl WireError {
             },
             Self::Version => 8,
             Self::Opcode => 9,
-            // coverage-unreachable: IdsExhausted needs 2^64 successful opens in one session
-            Self::Broker(_) => 7,
         }
     }
 }
@@ -186,11 +186,7 @@ fn dispatch<P: Pal>(broker: &mut Broker<P>, frame: &[u8]) -> Result<Vec<u8>, Wir
             let id = take_id(&mut cursor)?;
             let data = take_bytes(&mut cursor)?;
             finish(cursor)?;
-            let written = broker.write(id, data)?;
-            let count = u16::try_from(written)
-                // coverage-unreachable: the request length is a u16 and a write never exceeds it
-                .map_err(|_| WireError::Malformed)?;
-            count.to_be_bytes().to_vec()
+            broker.write(id, data)?.to_be_bytes().to_vec()
         }
         4 => {
             let id = take_id(&mut cursor)?;

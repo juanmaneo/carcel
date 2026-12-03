@@ -32,7 +32,7 @@ fn meta() -> Metadata {
     }
 }
 
-fn setup(limits: Limits, max_handles: usize) -> (FakePal, Broker<FakePal>) {
+fn setup(limits: Limits, max_handles: u32) -> (FakePal, Broker<FakePal>) {
     let pal = FakePal::new();
     pal.insert_file("file", b"hello").expect("fixture file");
     let mut view = Sandbox::new(
