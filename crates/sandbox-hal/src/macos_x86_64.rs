@@ -1,11 +1,16 @@
 //! macOS x86_64 Hypervisor.framework calls (`hv.h`, MacOSX 10.15 SDK). Design follows the
 //! xhyve/bhyve split of VM object and per-thread vCPU; no code is copied.
+//!
+//! Unverified: the framework linking, the hypervisor entitlement, and runtime behaviour have not
+//! been tested on macOS. This module has only been type-checked for `x86_64-apple-darwin` from a
+//! Linux host.
 
 #![allow(unsafe_code)] // Foreign calls into Hypervisor.framework; see the SAFETY comments.
 
 use crate::hypervisor::{HvError, Register, check_status};
 use std::io::{self, Write};
 use std::marker::PhantomData;
+use std::{fmt, mem};
 
 #[link(name = "Hypervisor", kind = "framework")]
 unsafe extern "C" {
@@ -21,19 +26,42 @@ unsafe extern "C" {
 const HV_VM_DEFAULT: u64 = 0;
 const HV_VCPU_DEFAULT: u64 = 0;
 
-/// `Drop` cannot return an error, so a failed teardown call is written to stderr instead of
-/// being discarded. The write is best effort: `eprintln!` would panic if stderr fails, and a
-/// panic during unwinding aborts the process, so the write result is ignored on purpose.
-fn report_drop_failure(call: &str, result: Result<(), HvError>) {
-    if let Err(err) = result {
-        let _ = writeln!(
-            io::stderr(),
-            "sandbox-hal: {call} failed during drop: {err}"
-        );
+/// A framework teardown call that returned a non-success status.
+#[derive(Debug)]
+pub struct TeardownError {
+    call: &'static str,
+    status: HvError,
+}
+
+impl fmt::Display for TeardownError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} failed", self.call)
     }
 }
 
-/// The process-wide VM (the framework allows one per task). Destroyed on drop.
+impl std::error::Error for TeardownError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.status)
+    }
+}
+
+fn check_teardown(call: &'static str, status: i32) -> Result<(), TeardownError> {
+    check_status(status).map_err(|code| TeardownError { call, status: code })
+}
+
+/// `Drop` cannot return an error, so a failed teardown is written to stderr instead of being
+/// discarded. The write is best effort: `eprintln!` would panic if stderr fails, and a panic
+/// during unwinding aborts the process, so the write result is ignored on purpose.
+fn report_drop_failure(error: &TeardownError) {
+    let _ = writeln!(
+        io::stderr(),
+        "sandbox-hal: {error} during drop: {}",
+        error.status
+    );
+}
+
+/// The process-wide VM (the framework allows one per task). Destroyed by [`Vm::destroy`] or on
+/// drop.
 #[derive(Debug)]
 pub struct Vm(());
 
@@ -49,13 +77,30 @@ impl Vm {
         check_status(unsafe { hv_vm_create(HV_VM_DEFAULT) })?;
         Ok(Self(()))
     }
+
+    /// Destroys the VM and reports a failed `hv_vm_destroy` instead of discarding it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TeardownError`] with the framework status. The VM is consumed either way, so it
+    /// is never destroyed twice.
+    pub fn destroy(self) -> Result<(), TeardownError> {
+        // SAFETY: no arguments; `Vcpu` borrows `Vm`, so all vCPUs are already destroyed.
+        let status = unsafe { hv_vm_destroy() };
+        // `Drop` would call `hv_vm_destroy` a second time.
+        mem::forget(self);
+        check_teardown("hv_vm_destroy", status)
+    }
 }
 
 impl Drop for Vm {
     fn drop(&mut self) {
         // SAFETY: no arguments; `Vcpu` borrows `Vm`, so all vCPUs are already destroyed.
         let status = unsafe { hv_vm_destroy() };
-        report_drop_failure("hv_vm_destroy", check_status(status));
+        // Drop has no return value; `Vm::destroy` is the path that reports the failure.
+        if let Err(error) = check_teardown("hv_vm_destroy", status) {
+            report_drop_failure(&error);
+        }
     }
 }
 
@@ -114,12 +159,29 @@ impl<'vm> Vcpu<'vm> {
         // SAFETY: integer argument only; the vCPU id is valid while `self` lives.
         check_status(unsafe { hv_vcpu_run(self.id) })
     }
+
+    /// Destroys the vCPU and reports a failed `hv_vcpu_destroy` instead of discarding it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TeardownError`] with the framework status. The vCPU is consumed either way, so
+    /// it is never destroyed twice.
+    pub fn destroy(self) -> Result<(), TeardownError> {
+        // SAFETY: integer argument; `Vcpu` is `!Send`, so this runs on the owning thread.
+        let status = unsafe { hv_vcpu_destroy(self.id) };
+        // `Drop` would call `hv_vcpu_destroy` a second time.
+        mem::forget(self);
+        check_teardown("hv_vcpu_destroy", status)
+    }
 }
 
 impl Drop for Vcpu<'_> {
     fn drop(&mut self) {
         // SAFETY: integer argument; `Vcpu` is `!Send`, so this runs on the owning thread.
         let status = unsafe { hv_vcpu_destroy(self.id) };
-        report_drop_failure("hv_vcpu_destroy", check_status(status));
+        // Drop has no return value; `Vcpu::destroy` is the path that reports the failure.
+        if let Err(error) = check_teardown("hv_vcpu_destroy", status) {
+            report_drop_failure(&error);
+        }
     }
 }

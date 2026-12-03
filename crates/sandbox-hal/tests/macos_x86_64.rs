@@ -18,9 +18,10 @@ fn create_first_vm() -> Option<Vm> {
 }
 
 // One test function: the framework allows one VM per process, and parallel tests in this
-// binary would race for the slot and observe spurious `Busy` results.
+// binary would race for the slot and observe spurious `Busy` results. It covers both teardown
+// paths: dropping the VM and calling `destroy`.
 #[test]
-fn vm_releases_its_process_slot_on_drop() {
+fn vm_teardown_releases_the_process_slot() {
     let Some(vm) = create_first_vm() else {
         return;
     };
@@ -43,5 +44,18 @@ fn vm_releases_its_process_slot_on_drop() {
             .expect("the unmapped instruction fetch should cause a VM exit");
     }
     drop(vm);
-    Vm::create().expect("dropping the VM should release the process slot");
+
+    let reopened = Vm::create().expect("dropping the VM should release the process slot");
+    let second_vcpu = Vcpu::create(&reopened).expect("the reopened VM should create a vCPU");
+    second_vcpu
+        .destroy()
+        .expect("hv_vcpu_destroy should accept a live vCPU");
+    reopened
+        .destroy()
+        .expect("hv_vm_destroy should accept a VM with no vCPUs left");
+
+    Vm::create()
+        .expect("destroying the VM should release the process slot")
+        .destroy()
+        .expect("hv_vm_destroy should accept a freshly created VM");
 }

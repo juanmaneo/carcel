@@ -15,4 +15,4 @@ mod macos_x86_64;
 pub use linux::close_inherited_descriptors;
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-pub use macos_x86_64::{Vcpu, Vm};
+pub use macos_x86_64::{TeardownError, Vcpu, Vm};
