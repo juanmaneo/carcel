@@ -25,6 +25,10 @@ impl FilesystemTranslator for WritableTranslator {
                 object_id: 1,
                 kind: NodeKind::File,
             }),
+            "device" => Ok(TranslatorNode {
+                object_id: 2,
+                kind: NodeKind::Device,
+            }),
             _ => Err(FsError::NotFound),
         }
     }
@@ -130,9 +134,18 @@ fn descriptor_table_rejects_invalid_handles_paths_kinds_and_capacity() {
     descriptors
         .close(replacement)
         .expect("replacement descriptor closes");
+    let directory = descriptors
+        .open(&mounts, "/", FileAccess::ReadOnly)
+        .expect("directory opens for enumeration");
+    let entry = descriptors
+        .read_dir(&mounts, directory)
+        .expect("directory enumeration succeeds")
+        .expect("root contains the data file");
+    assert_eq!(entry.name, "data", "directory cursor returns its entry");
     assert_eq!(
-        descriptors.open(&mounts, "/", FileAccess::ReadOnly),
-        Err(DescriptorError::NotRegularFile)
+        descriptors.read_dir(&mounts, directory),
+        Ok(None),
+        "directory enumeration reaches end of directory"
     );
 }
 
@@ -169,6 +182,11 @@ fn descriptor_access_denials_do_not_call_translator_io() {
     let mut mounts = MountTable::<1>::new();
     mounts.mount("/", &translator).expect("translator mounts");
     let mut descriptors = FileDescriptorTable::<1>::new();
+    assert_eq!(
+        descriptors.open(&mounts, "/device", FileAccess::ReadOnly),
+        Err(DescriptorError::NotRegularFile),
+        "special objects are not opened as byte or directory descriptors"
+    );
     let fd = descriptors
         .open(&mounts, "/file", FileAccess::ReadOnly)
         .expect("file opens");
@@ -316,11 +334,81 @@ fn descriptor_table_handles_zero_capacity_and_out_of_range_descriptors() {
 }
 
 #[test]
+fn directory_descriptors_enumerate_and_reject_byte_io() {
+    let fs = MemFs::new(TranslatorId(32), "data", b"content").expect("valid memfs");
+    let mut mounts = MountTable::<1>::new();
+    mounts.mount("/", &fs).expect("memfs mounts");
+    let mut descriptors = FileDescriptorTable::<2>::new();
+    let directory = descriptors
+        .open(&mounts, "/", FileAccess::ReadWrite)
+        .expect("directory opens");
+    assert_eq!(
+        descriptors.read(&mounts, directory, &mut [0; 1]),
+        Err(DescriptorError::IsDirectory),
+        "directory descriptors reject byte reads"
+    );
+    assert_eq!(
+        descriptors.write(&mounts, directory, b"x"),
+        Err(DescriptorError::IsDirectory),
+        "directory descriptors reject byte writes"
+    );
+    assert_eq!(
+        descriptors.set_len(&mounts, directory, 0),
+        Err(DescriptorError::IsDirectory),
+        "directory descriptors reject file resizing"
+    );
+    let file = descriptors
+        .open(&mounts, "/data", FileAccess::ReadWrite)
+        .expect("file opens");
+    assert_eq!(
+        descriptors.read_dir(&mounts, file),
+        Err(DescriptorError::NotDirectory),
+        "file descriptors reject directory enumeration"
+    );
+    descriptors.close(file).expect("file descriptor closes");
+    assert_eq!(
+        descriptors.read_dir(&mounts, file),
+        Err(DescriptorError::InvalidDescriptor),
+        "closed descriptors cannot enumerate directories"
+    );
+
+    let write_only_directory = descriptors
+        .open(&mounts, "/", FileAccess::WriteOnly)
+        .expect("write-only directory opens");
+    assert_eq!(
+        descriptors.read_dir(&mounts, write_only_directory),
+        Err(DescriptorError::PermissionDenied),
+        "directory enumeration requires read access"
+    );
+}
+
+#[test]
+fn directory_descriptors_propagate_mount_boundary_errors() {
+    let fs = MemFs::new(TranslatorId(33), "data", b"content").expect("valid memfs");
+    let mut mounts = MountTable::<2>::new();
+    mounts.mount("/", &fs).expect("root mount succeeds");
+    mounts
+        .mount("/data", &fs)
+        .expect("nested bind mount succeeds");
+    let mut descriptors = FileDescriptorTable::<1>::new();
+    let directory = descriptors
+        .open(&mounts, "/", FileAccess::ReadOnly)
+        .expect("root directory opens");
+    assert_eq!(
+        descriptors.read_dir(&mounts, directory),
+        Err(DescriptorError::Namespace(NamespaceError::MountBoundary)),
+        "enumeration cannot cross a nested mount boundary"
+    );
+}
+
+#[test]
 fn descriptor_error_display_keeps_typed_failure_context() {
     let errors = [
         DescriptorError::CapacityExceeded,
         DescriptorError::InvalidDescriptor,
         DescriptorError::NotRegularFile,
+        DescriptorError::IsDirectory,
+        DescriptorError::NotDirectory,
         DescriptorError::PermissionDenied,
         DescriptorError::InvalidSeek,
         DescriptorError::GenerationExhausted,

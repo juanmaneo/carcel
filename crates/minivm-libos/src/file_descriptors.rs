@@ -1,6 +1,6 @@
-//! Bounded file-descriptor table for namespace-owned regular files.
+//! Bounded file-descriptor table for namespace-owned files and directories.
 
-use crate::namespace::{FsHandle, MountTable, NamespaceError, NodeKind};
+use crate::namespace::{DirectoryEntry, FsHandle, MountTable, NamespaceError, NodeKind};
 
 const _: () = assert!(usize::BITS <= u64::BITS);
 
@@ -48,6 +48,7 @@ struct DescriptorSlot<'a> {
     handle: Option<FsHandle<'a>>,
     access: FileAccess,
     offset: u64,
+    directory_cursor: Option<u64>,
 }
 
 impl DescriptorSlot<'_> {
@@ -57,6 +58,7 @@ impl DescriptorSlot<'_> {
             handle: None,
             access: FileAccess::ReadOnly,
             offset: 0,
+            directory_cursor: None,
         }
     }
 }
@@ -69,8 +71,12 @@ pub enum DescriptorError {
     CapacityExceeded,
     /// The supplied descriptor is closed, stale, or outside this table.
     InvalidDescriptor,
-    /// The opened object is not a regular file.
+    /// The opened object is not a regular file or directory.
     NotRegularFile,
+    /// The opened object is a directory and does not support byte I/O.
+    IsDirectory,
+    /// The opened object is not a directory.
+    NotDirectory,
     /// The descriptor does not grant the requested operation.
     PermissionDenied,
     /// A seek or offset update would leave the representable `u64` range.
@@ -81,12 +87,13 @@ pub enum DescriptorError {
     Namespace(NamespaceError),
 }
 
-/// Bounded file descriptors over a mounted filesystem namespace.
+/// Bounded file and directory descriptors over a mounted filesystem namespace.
 ///
 /// Each open descriptor retains the resolved namespace object handle, so rename or
 /// path changes do not redirect its ordinary I/O. `N` bounds storage without heap
 /// allocation. This table models descriptor access and offsets; it does not itself
-/// apply virtual mode bits or host isolation.
+/// applies virtual mode bits or host isolation. Directory descriptors support enumeration;
+/// byte reads, writes, and resize operations require regular files.
 pub struct FileDescriptorTable<'a, const N: usize> {
     slots: [DescriptorSlot<'a>; N],
 }
@@ -100,15 +107,15 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         }
     }
 
-    /// Open a regular file by virtual path and assign the requested access rights.
+    /// Open a regular file or directory by virtual path and assign access rights.
     ///
     /// The namespace is consulted before a slot is reserved, so failed opens do not
     /// consume descriptors. A full table is reported before path lookup.
     ///
     /// # Errors
     ///
-    /// Returns [`DescriptorError::CapacityExceeded`] when no slot is free,
-    /// [`DescriptorError::NotRegularFile`] for non-file objects,
+    /// [`DescriptorError::CapacityExceeded`] when no slot is free,
+    /// [`DescriptorError::NotRegularFile`] for unsupported object kinds,
     /// [`DescriptorError::GenerationExhausted`] when a reusable slot's generation
     /// cannot advance, or [`DescriptorError::Namespace`] when path lookup fails.
     pub fn open<const M: usize>(
@@ -121,7 +128,7 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
             return Err(DescriptorError::CapacityExceeded);
         };
         let handle = mounts.lookup(path).map_err(DescriptorError::Namespace)?;
-        if handle.kind() != NodeKind::File {
+        if !matches!(handle.kind(), NodeKind::File | NodeKind::Directory) {
             return Err(DescriptorError::NotRegularFile);
         }
         let generation = self.slots[slot_index]
@@ -138,6 +145,7 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         slot.handle = Some(handle);
         slot.access = access;
         slot.offset = 0;
+        slot.directory_cursor = (handle.kind() == NodeKind::Directory).then_some(0);
         Ok(descriptor)
     }
 
@@ -147,6 +155,7 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
     ///
     /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle,
     /// [`DescriptorError::PermissionDenied`] when read access is absent,
+    /// [`DescriptorError::IsDirectory`] for a directory descriptor,
     /// [`DescriptorError::InvalidSeek`] if the possible offset range overflows, or
     /// [`DescriptorError::Namespace`] when the namespace or translator rejects I/O.
     pub fn read<const M: usize>(
@@ -158,6 +167,9 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         let (slot, handle) = self.slot_mut(descriptor)?;
         if !slot.access.can_read() {
             return Err(DescriptorError::PermissionDenied);
+        }
+        if handle.kind() == NodeKind::Directory {
+            return Err(DescriptorError::IsDirectory);
         }
         if output.is_empty() {
             return Ok(0);
@@ -181,6 +193,7 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
     ///
     /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle,
     /// [`DescriptorError::PermissionDenied`] when write access is absent,
+    /// [`DescriptorError::IsDirectory`] for a directory descriptor,
     /// [`DescriptorError::InvalidSeek`] if the possible offset range overflows, or
     /// [`DescriptorError::Namespace`] when the namespace or translator rejects I/O.
     pub fn write<const M: usize>(
@@ -192,6 +205,9 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         let (slot, handle) = self.slot_mut(descriptor)?;
         if !slot.access.can_write() {
             return Err(DescriptorError::PermissionDenied);
+        }
+        if handle.kind() == NodeKind::Directory {
+            return Err(DescriptorError::IsDirectory);
         }
         if input.is_empty() {
             return Ok(0);
@@ -242,7 +258,8 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
     /// # Errors
     ///
     /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle,
-    /// [`DescriptorError::PermissionDenied`] when the descriptor is not writable, or
+    /// [`DescriptorError::PermissionDenied`] when the descriptor is not writable,
+    /// [`DescriptorError::IsDirectory`] for a directory descriptor, or
     /// [`DescriptorError::Namespace`] when the namespace or translator rejects resizing.
     pub fn set_len<const M: usize>(
         &mut self,
@@ -254,9 +271,44 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         if !slot.access.can_write() {
             return Err(DescriptorError::PermissionDenied);
         }
+        if handle.kind() == NodeKind::Directory {
+            return Err(DescriptorError::IsDirectory);
+        }
         mounts
             .set_len(handle, length)
             .map_err(DescriptorError::Namespace)
+    }
+
+    /// Read the next directory entry and advance its cursor when an entry is returned.
+    ///
+    /// The directory descriptor must have read access. End-of-directory returns `None`
+    /// and leaves the cursor at its terminal position.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle,
+    /// [`DescriptorError::PermissionDenied`] when read access is absent,
+    /// [`DescriptorError::NotDirectory`] when the descriptor refers to a file, or
+    /// [`DescriptorError::Namespace`] when enumeration fails.
+    pub fn read_dir<'b, const M: usize>(
+        &mut self,
+        mounts: &'b MountTable<'a, M>,
+        descriptor: FileDescriptor,
+    ) -> Result<Option<DirectoryEntry<'b>>, DescriptorError> {
+        let (slot, handle) = self.slot_mut(descriptor)?;
+        if !slot.access.can_read() {
+            return Err(DescriptorError::PermissionDenied);
+        }
+        let Some(cursor) = slot.directory_cursor else {
+            return Err(DescriptorError::NotDirectory);
+        };
+        let entry = mounts
+            .read_dir(handle, cursor)
+            .map_err(DescriptorError::Namespace)?;
+        if let Some(directory_entry) = entry {
+            slot.directory_cursor = Some(directory_entry.next_cursor);
+        }
+        Ok(entry)
     }
 
     /// Close a descriptor and make its slot available for a later open.
@@ -268,6 +320,7 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         let (slot, _) = self.slot_mut(descriptor)?;
         slot.handle = None;
         slot.offset = 0;
+        slot.directory_cursor = None;
         Ok(())
     }
 
@@ -300,7 +353,11 @@ impl core::fmt::Display for DescriptorError {
         match self {
             Self::CapacityExceeded => formatter.write_str("file descriptor table is full"),
             Self::InvalidDescriptor => formatter.write_str("invalid file descriptor"),
-            Self::NotRegularFile => formatter.write_str("object is not a regular file"),
+            Self::NotRegularFile => {
+                formatter.write_str("object is not a regular file or directory")
+            }
+            Self::IsDirectory => formatter.write_str("object is a directory"),
+            Self::NotDirectory => formatter.write_str("object is not a directory"),
             Self::PermissionDenied => formatter.write_str("file descriptor access denied"),
             Self::InvalidSeek => formatter.write_str("invalid file offset"),
             Self::GenerationExhausted => {
