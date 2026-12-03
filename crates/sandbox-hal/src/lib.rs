@@ -11,6 +11,9 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod linux_seccomp;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod kvm;
+
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 mod macos_x86_64;
 

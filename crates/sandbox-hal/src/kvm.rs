@@ -1,0 +1,421 @@
+//! Safe wrapper over the Linux KVM API on x86_64 hosts.
+//!
+//! The wrapper opens `/dev/kvm`, creates a VM with host-backed guest memory and vCPUs, and runs
+//! a vCPU until it exits to the host. The raw ioctl and mmap calls are confined to `kvm/sys.rs`.
+
+mod abi;
+mod sys;
+
+use std::ffi::c_int;
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+
+use abi::UserMemoryRegion;
+pub use abi::{Dtable, Regs, Segment, Sregs};
+
+const _: () = assert!(
+    usize::BITS == 64,
+    "guest addresses and mapping lengths are converted between u64 and usize, which needs a 64-bit host"
+);
+
+const KVM_DEVICE: &str = "/dev/kvm";
+
+/// An open handle to `/dev/kvm` that has passed the API version check.
+#[derive(Debug)]
+pub struct Kvm {
+    fd: OwnedFd,
+    run_size: usize,
+}
+
+impl Kvm {
+    /// Opens `/dev/kvm` and checks that the kernel reports API version 12.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::Open`] when the device cannot be opened, for example when it is
+    /// missing, not accessible, or the process has no free file descriptors. Returns
+    /// [`KvmError::ApiVersion`] when the kernel reports another version, and
+    /// [`KvmError::Ioctl`] when a query fails.
+    pub fn open() -> Result<Self, KvmError> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(KVM_DEVICE)
+            .map_err(KvmError::Open)?;
+        let fd = OwnedFd::from(file);
+        let found = ioctl_result(
+            Request::ApiVersion,
+            sys::call_none(fd.as_fd(), abi::GET_API_VERSION, 0),
+        )?;
+        if found != abi::API_VERSION {
+            return Err(KvmError::ApiVersion { found });
+        }
+        let reported = ioctl_result(
+            Request::VcpuMmapSize,
+            sys::call_none(fd.as_fd(), abi::GET_VCPU_MMAP_SIZE, 0),
+        )?;
+        // `u32` widens to `usize` losslessly on every supported target.
+        let run_size = reported.cast_unsigned() as usize;
+        Ok(Self { fd, run_size })
+    }
+
+    /// Creates an empty virtual machine that has no memory and no vCPUs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::Ioctl`] with [`Request::CreateVm`] when the kernel refuses, for
+    /// example when the process has reached its file descriptor limit.
+    pub fn create_vm(&self) -> Result<Vm, KvmError> {
+        let raw = ioctl_result(
+            Request::CreateVm,
+            sys::call_none(self.fd.as_fd(), abi::CREATE_VM, 0),
+        )?;
+        Ok(Vm {
+            fd: sys::adopt_fd(raw),
+            memory: Vec::new(),
+            run_size: self.run_size,
+        })
+    }
+}
+
+/// One guest memory slot: host memory mapped at a guest-physical address.
+#[derive(Debug)]
+struct MemorySlot {
+    guest_start: u64,
+    mapping: sys::Mapping,
+}
+
+impl MemorySlot {
+    /// Returns the host bytes for `len` bytes at `guest_physical`, when the whole range is
+    /// inside this slot.
+    fn window(&mut self, guest_physical: u64, len: usize) -> Option<&mut [u8]> {
+        let offset = guest_physical.checked_sub(self.guest_start)? as usize;
+        self.mapping.bytes_mut().get_mut(offset..)?.get_mut(..len)
+    }
+}
+
+/// A virtual machine: guest memory slots and the vCPUs that run them.
+#[derive(Debug)]
+pub struct Vm {
+    fd: OwnedFd,
+    memory: Vec<MemorySlot>,
+    run_size: usize,
+}
+
+impl Vm {
+    /// Adds a zeroed memory slot of `size` bytes at guest-physical address `guest_physical`.
+    ///
+    /// The kernel requires page-aligned addresses and sizes, and it rejects a slot that
+    /// overlaps an existing one or that uses an id already in use.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::Map`] when the host cannot map `size` bytes, and
+    /// [`KvmError::Ioctl`] with [`Request::SetUserMemoryRegion`] when the kernel rejects the
+    /// slot. The host mapping is released in both cases.
+    pub fn add_memory(
+        &mut self,
+        slot: u32,
+        guest_physical: u64,
+        size: usize,
+    ) -> Result<(), KvmError> {
+        let mapping =
+            sys::Mapping::anonymous(size).map_err(|source| KvmError::Map { len: size, source })?;
+        let region = UserMemoryRegion {
+            slot,
+            // No flags are set: the slot is ordinary writable RAM with no dirty logging.
+            flags: 0,
+            guest_phys_addr: guest_physical,
+            // `usize` widens to `u64` losslessly on every supported target.
+            memory_size: size as u64,
+            userspace_addr: mapping.address(),
+        };
+        ioctl_result(
+            Request::SetUserMemoryRegion,
+            sys::call_write(self.fd.as_fd(), abi::SET_USER_MEMORY_REGION, region),
+        )?;
+        self.memory.push(MemorySlot {
+            guest_start: guest_physical,
+            mapping,
+        });
+        Ok(())
+    }
+
+    /// Copies `bytes` into guest memory at guest-physical address `guest_physical`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::GuestRange`] when the range is not entirely inside one memory slot.
+    pub fn write_memory(&mut self, guest_physical: u64, bytes: &[u8]) -> Result<(), KvmError> {
+        self.guest_window(guest_physical, bytes.len())?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Sets `len` bytes of guest memory at guest-physical address `guest_physical` to zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::GuestRange`] when the range is not entirely inside one memory slot.
+    pub fn zero_memory(&mut self, guest_physical: u64, len: u64) -> Result<(), KvmError> {
+        // `u64` narrows to `usize` losslessly on the 64-bit hosts asserted above.
+        self.guest_window(guest_physical, len as usize)?.fill(0);
+        Ok(())
+    }
+
+    fn guest_window(&mut self, guest_physical: u64, len: usize) -> Result<&mut [u8], KvmError> {
+        self.memory
+            .iter_mut()
+            .find_map(|slot| slot.window(guest_physical, len))
+            .ok_or(KvmError::GuestRange {
+                start: guest_physical,
+                len,
+            })
+    }
+
+    /// Creates vCPU `id` and maps its `kvm_run` area.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::Ioctl`] with [`Request::CreateVcpu`] when the kernel refuses, for
+    /// example for a duplicate id or when the file descriptor limit is reached. Returns
+    /// [`KvmError::Map`] when the run area cannot be mapped.
+    pub fn create_vcpu(&self, id: u32) -> Result<Vcpu, KvmError> {
+        // `u32` widens to `usize` losslessly on every supported target.
+        let raw = ioctl_result(
+            Request::CreateVcpu,
+            sys::call_none(self.fd.as_fd(), abi::CREATE_VCPU, id as usize),
+        )?;
+        let fd = sys::adopt_fd(raw);
+        let run =
+            sys::Mapping::shared(fd.as_fd(), self.run_size).map_err(|source| KvmError::Map {
+                len: self.run_size,
+                source,
+            })?;
+        Ok(Vcpu { fd, run })
+    }
+}
+
+/// Whether the next [`Vcpu::run`] returns at once with `EINTR`, which the kernel implements with
+/// the `immediate_exit` field of `kvm_run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImmediateExit {
+    /// `KVM_RUN` runs the guest as usual.
+    Disabled,
+    /// `KVM_RUN` returns `EINTR` without entering the guest.
+    Enabled,
+}
+
+/// One virtual CPU of a [`Vm`].
+#[derive(Debug)]
+pub struct Vcpu {
+    fd: OwnedFd,
+    run: sys::Mapping,
+}
+
+impl Vcpu {
+    /// Returns the general-purpose registers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::Ioctl`] with [`Request::GetRegs`] when the kernel refuses.
+    pub fn regs(&self) -> Result<Regs, KvmError> {
+        ioctl_result(
+            Request::GetRegs,
+            sys::call_read(self.fd.as_fd(), abi::GET_REGS),
+        )
+    }
+
+    /// Sets the general-purpose registers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::Ioctl`] with [`Request::SetRegs`] when the kernel refuses.
+    pub fn set_regs(&mut self, regs: &Regs) -> Result<(), KvmError> {
+        ioctl_result(
+            Request::SetRegs,
+            sys::call_write(self.fd.as_fd(), abi::SET_REGS, *regs),
+        )
+    }
+
+    /// Returns the segment, descriptor-table, and control registers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::Ioctl`] with [`Request::GetSregs`] when the kernel refuses.
+    pub fn sregs(&self) -> Result<Sregs, KvmError> {
+        ioctl_result(
+            Request::GetSregs,
+            sys::call_read(self.fd.as_fd(), abi::GET_SREGS),
+        )
+    }
+
+    /// Sets the segment, descriptor-table, and control registers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::Ioctl`] with [`Request::SetSregs`] when the kernel rejects the state,
+    /// for example a control register with a reserved bit set.
+    pub fn set_sregs(&mut self, sregs: &Sregs) -> Result<(), KvmError> {
+        ioctl_result(
+            Request::SetSregs,
+            sys::call_write(self.fd.as_fd(), abi::SET_SREGS, *sregs),
+        )
+    }
+
+    /// Sets whether the next [`Vcpu::run`] returns at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::RunAreaOutOfBounds`] when the run area is shorter than its header.
+    pub fn set_immediate_exit(&mut self, mode: ImmediateExit) -> Result<(), KvmError> {
+        let header = self
+            .run
+            .bytes_mut()
+            .first_chunk_mut::<{ abi::RUN_HEADER_LEN }>()
+            .ok_or(KvmError::RunAreaOutOfBounds)?;
+        header[abi::RUN_IMMEDIATE_EXIT] = match mode {
+            ImmediateExit::Disabled => 0,
+            ImmediateExit::Enabled => 1,
+        };
+        Ok(())
+    }
+
+    /// Runs the vCPU until it exits to the host, and decodes the exit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::Ioctl`] with [`Request::Run`] when `KVM_RUN` fails, for example with
+    /// `EINTR` after [`ImmediateExit::Enabled`]. Returns [`KvmError::RunAreaOutOfBounds`] when
+    /// the exit data lies outside the run area.
+    pub fn run(&mut self) -> Result<Exit, KvmError> {
+        ioctl_result(Request::Run, sys::call_none(self.fd.as_fd(), abi::RUN, 0))?;
+        decode_exit(self.run.bytes())
+    }
+}
+
+/// Why a vCPU stopped running, decoded from `kvm_run`.
+///
+/// Exits that this wrapper does not decode arrive as [`Exit::Unknown`] with the raw reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Exit {
+    /// The guest read `size` bytes from `port`. The host must supply them, and this wrapper
+    /// does not complete the access.
+    IoIn { port: u16, size: u8 },
+    /// The guest wrote `data` to `port`, one access of `size` bytes at a time.
+    IoOut { port: u16, size: u8, data: Vec<u8> },
+    /// The guest executed `hlt`.
+    Hlt,
+    /// The guest triple-faulted or otherwise asked for a reset.
+    Shutdown,
+    /// The hardware rejected the guest state on entry.
+    FailEntry { hardware_reason: u64 },
+    /// KVM hit an internal error and reported its `suberror` code.
+    InternalError { suberror: u32 },
+    /// Any other exit reason, reported as the raw `KVM_EXIT_*` number.
+    Unknown { reason: u32 },
+}
+
+fn decode_exit(run: &[u8]) -> Result<Exit, KvmError> {
+    let header = run
+        .first_chunk::<{ abi::RUN_HEADER_LEN }>()
+        .ok_or(KvmError::RunAreaOutOfBounds)?;
+    Ok(match abi::read_u32(header, abi::RUN_EXIT_REASON) {
+        abi::EXIT_IO => io_exit(run, header)?,
+        abi::EXIT_HLT => Exit::Hlt,
+        abi::EXIT_SHUTDOWN => Exit::Shutdown,
+        abi::EXIT_FAIL_ENTRY => Exit::FailEntry {
+            hardware_reason: abi::read_u64(header, abi::UNION_WORD),
+        },
+        abi::EXIT_INTERNAL_ERROR => Exit::InternalError {
+            suberror: abi::read_u32(header, abi::UNION_WORD),
+        },
+        reason => Exit::Unknown { reason },
+    })
+}
+
+fn io_exit(run: &[u8], header: &[u8]) -> Result<Exit, KvmError> {
+    let port = abi::read_u16(header, abi::IO_PORT);
+    let size = abi::read_u8(header, abi::IO_SIZE);
+    if abi::read_u8(header, abi::IO_DIRECTION) == abi::IO_DIRECTION_IN {
+        return Ok(Exit::IoIn { port, size });
+    }
+    let count = abi::read_u32(header, abi::IO_COUNT);
+    // `u32` widens to `usize` losslessly, and the product fits in `usize` for any `kvm_run`.
+    let len = usize::from(size) * (count as usize);
+    // `u64` narrows to `usize` losslessly on the 64-bit hosts asserted above.
+    let offset = abi::read_u64(header, abi::IO_DATA_OFFSET) as usize;
+    let data = run
+        .get(offset..)
+        .and_then(|rest| rest.get(..len))
+        .ok_or(KvmError::RunAreaOutOfBounds)?;
+    Ok(Exit::IoOut {
+        port,
+        size,
+        data: data.to_vec(),
+    })
+}
+
+/// The KVM request that failed, reported in [`KvmError::Ioctl`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Request {
+    /// `KVM_GET_API_VERSION`.
+    ApiVersion,
+    /// `KVM_CREATE_VM`.
+    CreateVm,
+    /// `KVM_GET_VCPU_MMAP_SIZE`.
+    VcpuMmapSize,
+    /// `KVM_CREATE_VCPU`.
+    CreateVcpu,
+    /// `KVM_SET_USER_MEMORY_REGION`.
+    SetUserMemoryRegion,
+    /// `KVM_RUN`.
+    Run,
+    /// `KVM_GET_REGS`.
+    GetRegs,
+    /// `KVM_SET_REGS`.
+    SetRegs,
+    /// `KVM_GET_SREGS`.
+    GetSregs,
+    /// `KVM_SET_SREGS`.
+    SetSregs,
+}
+
+/// Errors from the KVM wrapper.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum KvmError {
+    /// `/dev/kvm` could not be opened.
+    #[error("could not open {KVM_DEVICE}")]
+    Open(#[source] io::Error),
+    /// The kernel reports an API version other than the one this wrapper implements.
+    #[error("KVM API version {found} is not the supported version 12")]
+    ApiVersion { found: c_int },
+    /// A KVM request was refused by the kernel.
+    #[error("KVM {request:?} request failed")]
+    Ioctl {
+        request: Request,
+        #[source]
+        source: io::Error,
+    },
+    /// The host could not map `len` bytes of memory.
+    #[error("could not map {len} bytes of host memory")]
+    Map {
+        len: usize,
+        #[source]
+        source: io::Error,
+    },
+    /// The guest range `[start, start + len)` is not inside one memory slot.
+    #[error("guest range at {start:#x} with length {len} is not inside one memory slot")]
+    GuestRange { start: u64, len: usize },
+    /// The kernel reported a run area or exit data outside the mapped `kvm_run` area.
+    #[error("KVM run area is too small for the exit data it reports")]
+    RunAreaOutOfBounds,
+}
+
+fn ioctl_result<T>(request: Request, result: io::Result<T>) -> Result<T, KvmError> {
+    result.map_err(|source| KvmError::Ioctl { request, source })
+}
