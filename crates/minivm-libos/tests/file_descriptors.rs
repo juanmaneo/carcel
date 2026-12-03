@@ -348,6 +348,11 @@ fn directory_descriptors_enumerate_and_reject_byte_io() {
         "directory descriptors reject byte reads"
     );
     assert_eq!(
+        descriptors.seek(directory, SeekFrom::Start(0)),
+        Err(DescriptorError::IsDirectory),
+        "directory descriptors reject byte-offset seeks"
+    );
+    assert_eq!(
         descriptors.write(&mounts, directory, b"x"),
         Err(DescriptorError::IsDirectory),
         "directory descriptors reject byte writes"

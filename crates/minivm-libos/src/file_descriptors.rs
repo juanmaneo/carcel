@@ -229,15 +229,19 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
     ///
     /// # Errors
     ///
-    /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle
-    /// and [`DescriptorError::InvalidSeek`] when a relative seek underflows or
-    /// overflows. Failed seeks leave the current offset unchanged.
+    /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle,
+    /// [`DescriptorError::IsDirectory`] for a directory descriptor, or
+    /// [`DescriptorError::InvalidSeek`] when a relative seek underflows or overflows.
+    /// Failed seeks leave the current offset unchanged.
     pub fn seek(
         &mut self,
         descriptor: FileDescriptor,
         from: SeekFrom,
     ) -> Result<u64, DescriptorError> {
-        let (slot, _) = self.slot_mut(descriptor)?;
+        let (slot, handle) = self.slot_mut(descriptor)?;
+        if handle.kind() == NodeKind::Directory {
+            return Err(DescriptorError::IsDirectory);
+        }
         let next_offset = match from {
             SeekFrom::Start(offset) => offset,
             SeekFrom::Current(delta) if delta >= 0 => slot
