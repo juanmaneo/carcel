@@ -8,5 +8,12 @@ license.workspace = true
 sandbox-types = { path = "../sandbox-types", version = "0.1.0" }
 sandbox-pal = { path = "../sandbox-pal", version = "0.1.0" }
 
+[target.'cfg(windows)'.dependencies]
+# std has no entropy API; getrandom wraps ProcessPrng.
+getrandom = { version = "0.3", default-features = false, features = ["std"] }
+# std exposes file identity (volume serial and file index) only behind an unstable feature.
+# winapi-util is a safe wrapper over GetFileInformationByHandle; its unsafe code is internal.
+winapi-util = "0.1.11"
+
 [lints.rust]
 unsafe_code = "forbid"

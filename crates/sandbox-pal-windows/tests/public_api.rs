@@ -1,25 +1,24 @@
+#![cfg(not(windows))]
+
 use sandbox_pal::Pal;
 use sandbox_pal_windows::{WindowsDir, WindowsFile, WindowsPal};
 use sandbox_types::{OpenOptions, PalSeekFrom};
 use std::io;
 
 fn assert_unsupported<T>(result: io::Result<T>) {
-    let error = match result {
-        Ok(_) => panic!("the Windows PAL placeholder unexpectedly succeeded"),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        result.err().map(|error| error.kind()),
+        Some(io::ErrorKind::Unsupported),
+        "the Windows PAL placeholder should fail closed"
+    );
 }
 
 #[test]
 fn constructor_and_every_pal_operation_fail_closed_as_unsupported() {
-    let error = WindowsPal::new()
-        .err()
-        .expect("the unimplemented Windows PAL should not construct");
-    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert_unsupported(WindowsPal::new("."));
 
-    // The public unit structs permit exercising every trait method even though
-    // `new` intentionally refuses to create a usable PAL.
+    // The placeholder unit structs let every trait method be exercised even though
+    // `new` refuses to create a usable PAL on this host.
     let pal = WindowsPal;
     let dir = WindowsDir;
     let file = WindowsFile;
