@@ -28,12 +28,8 @@ resolver = "3"
 [workspace.package]
 license = "MIT"
 
-[dependencies]
-sandbox-jail = { path = "crates/sandbox-jail", version = "0.1.0" }
-sandbox-pal = { path = "crates/sandbox-pal", version = "0.1.0" }
+[target.'cfg(unix)'.dependencies]
 sandbox-pal-unix = { path = "crates/sandbox-pal-unix", version = "0.1.0" }
-sandbox-perm = { path = "crates/sandbox-perm", version = "0.1.0" }
-sandbox-run = { path = "crates/sandbox-run", version = "0.1.0" }
 sandbox-types = { path = "crates/sandbox-types", version = "0.1.0" }
 sandbox-view = { path = "crates/sandbox-view", version = "0.1.0" }
 
@@ -42,3 +38,7 @@ unsafe_code = "forbid"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sandbox-hal = { path = "crates/sandbox-hal", version = "0.1.0" }
+sandbox-jail = { path = "crates/sandbox-jail", version = "0.1.0" }
+sandbox-pal = { path = "crates/sandbox-pal", version = "0.1.0" }
+sandbox-perm = { path = "crates/sandbox-perm", version = "0.1.0" }
+sandbox-run = { path = "crates/sandbox-run", version = "0.1.0" }

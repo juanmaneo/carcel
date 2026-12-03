@@ -12,6 +12,8 @@ sandbox-perm = { path = "../sandbox-perm", version = "0.1.0" }
 
 [dev-dependencies]
 sandbox-fake-pal = { path = "../sandbox-fake-pal", version = "0.1.0" }
+
+[target.'cfg(unix)'.dev-dependencies]
 sandbox-pal-unix = { path = "../sandbox-pal-unix", version = "0.1.0" }
 
 [lints.rust]

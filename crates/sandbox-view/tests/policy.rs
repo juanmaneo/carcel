@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use sandbox_fake_pal::FakePal;
 use sandbox_jail::Limits;
 use sandbox_pal::Pal;
