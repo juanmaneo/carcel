@@ -70,7 +70,7 @@ mod fake_cargo {
     static WORKSPACE: Mutex<()> = Mutex::new(());
 
     const SCRIPT: &str = "#!/bin/sh\n\
-        if [ \"$1\" = llvm-cov ]; then printf '%s' \"$FAKE_REPORT\" > \"$5\"; fi\n\
+        if [ \"$1\" = llvm-cov ]; then /bin/rm -f \"$5\" || exit 1; if [ -n \"$FAKE_REPORT\" ]; then printf '%s' \"$FAKE_REPORT\" > \"$5\"; fi; fi\n\
         if [ \"$1\" = \"$FAKE_FAIL_ON\" ]; then exit 1; fi\n\
         exit 0\n";
 
@@ -221,8 +221,8 @@ mod fake_cargo {
     fn coverage_reports_a_missing_report_file() {
         let output = run(&fake_dir("cov-nofile"), "coverage", "", "");
         assert!(
-            stderr(&output).contains("could not access") || !output.status.success(),
-            "an empty report should fail"
+            stderr(&output).contains("could not access"),
+            "a missing report should be reported as an access error"
         );
     }
 }
