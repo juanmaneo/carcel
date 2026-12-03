@@ -148,10 +148,9 @@ fn run_until_halt(vcpu: &mut Vcpu, max_exits: u64) -> Result<Halted, VmmError> {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VmmError {
-    /// The image is not a valid ELF executable. The parser's reason is kept as its debug text,
-    /// because `ElfError` does not implement `std::error::Error`.
-    #[error("guest image is not a valid ELF executable: {0:?}")]
-    Elf(ElfError),
+    /// The image is not a valid ELF executable; the parser's reason is the source.
+    #[error("guest image is not a valid ELF executable")]
+    Elf(#[source] ElfError),
     /// The image has no Xen PVH entry note, so it cannot boot through the PVH ABI.
     #[error("guest image has no Xen PVH entry note")]
     NoPvhEntry,

@@ -25,65 +25,96 @@ const KNOWN_SEGMENT_FLAGS: u32 = PF_R | PF_W | PF_X;
 
 /// Reasons an ELF image is rejected before it can be considered for loading.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ElfError {
     /// The image is shorter than its fixed-size ELF64 header.
+    #[error("ELF image is shorter than its 64-byte header")]
     TruncatedHeader,
     /// The ELF identification bytes are invalid.
+    #[error("ELF magic bytes are invalid")]
     InvalidMagic,
     /// The image is not ELF64.
+    #[error("ELF image is not ELF64")]
     UnsupportedClass,
     /// The image is not little-endian.
+    #[error("ELF image is not little-endian")]
     UnsupportedEndianness,
     /// The ELF identification or main header version is unsupported.
+    #[error("ELF identification or header version is unsupported")]
     UnsupportedVersion,
     /// Only static executable ELF files are supported.
+    #[error("ELF image is not a static executable (ET_EXEC)")]
     UnsupportedType,
     /// Only x86_64 images are supported by this loader.
+    #[error("ELF image is not x86_64")]
     UnsupportedMachine,
     /// The ELF header size does not match ELF64.
+    #[error("ELF header size is not 64 bytes")]
     InvalidHeaderSize,
     /// The program header size does not match ELF64.
+    #[error("ELF program header size is not 56 bytes")]
     InvalidProgramHeaderSize,
     /// The program header table is missing, overflows, or lies outside the image.
+    #[error("ELF program header table is missing, overflows, or lies outside the image")]
     InvalidProgramHeaderTable,
     /// The image has no program headers.
+    #[error("ELF image has no program headers")]
     NoProgramHeaders,
     /// The image exceeds the parser's bounded program-header work limit.
+    #[error("ELF image exceeds the program header limit")]
     TooManyProgramHeaders,
     /// The image requests an interpreter, which this loader does not provide.
+    #[error("ELF image requests an interpreter, which is not supported")]
     UnsupportedProgramHeader,
 
     /// A `PT_NOTE` segment is out of bounds or holds a malformed or duplicate Xen PVH note.
+    #[error("ELF PT_NOTE segment is malformed or holds a duplicate Xen PVH note")]
     InvalidNote,
     /// The image has no loadable segments.
+    #[error("ELF image has no loadable segments")]
     NoLoadSegments,
     /// A load segment has an invalid range, size, or alignment.
+    #[error("ELF load segment has an invalid range, size, or alignment")]
     InvalidLoadSegment,
     /// A load segment requests flags outside ELF read/write/execute permissions.
+    #[error("ELF load segment requests flags outside read, write, and execute")]
     UnsupportedSegmentFlags,
     /// A load segment requests writable and executable access simultaneously.
+    #[error("ELF load segment is both writable and executable")]
     WritableExecutableSegment,
     /// Load segments overlap in physical or virtual address space.
+    #[error("ELF load segments overlap")]
     OverlappingLoadSegments,
     /// The entry point is not inside an executable load segment.
+    #[error("ELF entry point is not inside an executable load segment")]
     EntryNotExecutable,
 }
 
 /// Failure returned while copying a validated ELF image into guest physical memory.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ElfLoadError<E> {
     /// The memory backend rejected the segment's file-backed bytes.
-    Write { address: u64, error: E },
+    #[error("could not write guest memory at {address:#x}")]
+    Write {
+        address: u64,
+        #[source]
+        error: E,
+    },
     /// The memory backend rejected zero-initialization of a segment's trailing bytes.
-    Zero { address: u64, error: E },
+    #[error("could not zero guest memory at {address:#x}")]
+    Zero {
+        address: u64,
+        #[source]
+        error: E,
+    },
 }
 
 /// Bounded physical-memory operations used by [`ElfImage::load_into`].
 pub trait GuestMemory {
-    /// Error returned by the platform memory implementation.
-    type Error;
+    /// Error returned by the platform memory implementation. It must be a [`core::error::Error`]
+    /// so that [`ElfLoadError`] can expose it as its source.
+    type Error: core::error::Error + 'static;
 
     /// Copy bytes into guest physical memory at `address`.
     ///

@@ -1,5 +1,9 @@
 use minivm::{ElfError, ElfImage, ElfLoadError, GuestMemory};
 
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[error("{0}")]
+struct DeniedAccess(&'static str);
+
 #[derive(Debug, Eq, PartialEq)]
 enum MemoryOperation {
     Write { address: u64, bytes: Vec<u8> },
@@ -23,7 +27,7 @@ impl FakeGuestMemory {
 }
 
 impl GuestMemory for FakeGuestMemory {
-    type Error = &'static str;
+    type Error = DeniedAccess;
 
     fn write_physical(&mut self, address: u64, bytes: &[u8]) -> Result<(), Self::Error> {
         self.operations.push(MemoryOperation::Write {
@@ -31,7 +35,7 @@ impl GuestMemory for FakeGuestMemory {
             bytes: bytes.to_vec(),
         });
         if self.fail_write {
-            Err("write denied")
+            Err(DeniedAccess("write denied"))
         } else {
             Ok(())
         }
@@ -41,7 +45,7 @@ impl GuestMemory for FakeGuestMemory {
         self.operations
             .push(MemoryOperation::Zero { address, length });
         if self.fail_zero {
-            Err("zero denied")
+            Err(DeniedAccess("zero denied"))
         } else {
             Ok(())
         }
@@ -172,7 +176,7 @@ fn elf_loading_preserves_write_failure_and_stops_before_zeroing() {
         image.load_into(&mut memory),
         Err(ElfLoadError::Write {
             address: 0x100000,
-            error: "write denied",
+            error: DeniedAccess("write denied"),
         })
     );
     assert_eq!(memory.operations.len(), 1);
@@ -189,7 +193,7 @@ fn elf_loading_preserves_zero_fill_failure_after_copying_file_bytes() {
         image.load_into(&mut memory),
         Err(ElfLoadError::Zero {
             address: 0x100004,
-            error: "zero denied",
+            error: DeniedAccess("zero denied"),
         })
     );
     assert_eq!(memory.operations.len(), 2);

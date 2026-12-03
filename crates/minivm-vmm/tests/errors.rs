@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::error::Error;
+
 use common::{LOAD_ADDRESS, elf_image, pvh_image};
 use minivm::ElfError;
 use minivm_vmm::{BootConfig, VmmError, boot_pvh};
@@ -28,6 +30,16 @@ fn image_that_is_not_elf_is_rejected() {
     assert!(
         matches!(&error, VmmError::Elf(ElfError::TruncatedHeader)),
         "a 7-byte image should fail with TruncatedHeader, got {error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "guest image is not a valid ELF executable",
+        "the boot error should name the image problem without repeating the parser's reason"
+    );
+    assert_eq!(
+        error.source().map(ToString::to_string).as_deref(),
+        Some("ELF image is shorter than its 64-byte header"),
+        "the parser's reason should be the source of the boot error"
     );
 }
 
