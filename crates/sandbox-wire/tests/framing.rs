@@ -10,6 +10,34 @@ impl<R: Read> Read for Fragmented<R> {
     }
 }
 
+struct InterruptedOnce<R> {
+    inner: R,
+    interrupted: bool,
+}
+
+impl<R: Read> Read for InterruptedOnce<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.interrupted {
+            self.interrupted = true;
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "signal"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+#[test]
+fn interrupted_prefix_read_is_retried() {
+    let mut reader = InterruptedOnce {
+        inner: Cursor::new([0, 0, 0, 1, 42]),
+        interrupted: false,
+    };
+    assert_eq!(
+        read_frame(&mut reader).expect("interrupted prefix read should be retried"),
+        Some(vec![42]),
+        "the complete frame should be returned after interruption"
+    );
+}
+
 struct Failed;
 
 impl Read for Failed {
