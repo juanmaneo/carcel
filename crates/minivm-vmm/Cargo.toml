@@ -5,8 +5,8 @@ edition = "2024"
 license.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-minivm = { path = "../minivm" }
-sandbox-hal = { path = "../sandbox-hal" }
+minivm = { path = "../minivm", version = "0.1.0" }
+sandbox-hal = { path = "../sandbox-hal", version = "0.1.0" }
 thiserror = "2"
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
