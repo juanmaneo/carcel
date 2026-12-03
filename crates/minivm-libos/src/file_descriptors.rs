@@ -237,6 +237,28 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         Ok(next_offset)
     }
 
+    /// Set a writable descriptor's file length without changing its current offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle,
+    /// [`DescriptorError::PermissionDenied`] when the descriptor is not writable, or
+    /// [`DescriptorError::Namespace`] when the namespace or translator rejects resizing.
+    pub fn set_len<const M: usize>(
+        &mut self,
+        mounts: &MountTable<'a, M>,
+        descriptor: FileDescriptor,
+        length: u64,
+    ) -> Result<(), DescriptorError> {
+        let (slot, handle) = self.slot_mut(descriptor)?;
+        if !slot.access.can_write() {
+            return Err(DescriptorError::PermissionDenied);
+        }
+        mounts
+            .set_len(handle, length)
+            .map_err(DescriptorError::Namespace)
+    }
+
     /// Close a descriptor and make its slot available for a later open.
     ///
     /// # Errors

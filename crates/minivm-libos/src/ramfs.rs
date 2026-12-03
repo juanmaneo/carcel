@@ -133,6 +133,29 @@ impl FilesystemTranslator for RamFs<'_> {
         }
     }
 
+    fn set_len(&self, object_id: u64, length: u64) -> Result<(), FsError> {
+        match object_id {
+            0 => Err(FsError::IsDirectory),
+            1 => {
+                let mut storage = self.storage.borrow_mut();
+                if length > storage.len() as u64 {
+                    return Err(FsError::Io);
+                }
+                // The capacity check and the type-level width bound make this conversion lossless.
+                let new_length = length as usize;
+                let old_length = self.length.get();
+                if new_length >= old_length {
+                    storage[old_length..new_length].fill(0);
+                } else {
+                    storage[new_length..old_length].fill(0);
+                }
+                self.length.set(new_length);
+                Ok(())
+            }
+            _ => Err(FsError::NotFound),
+        }
+    }
+
     fn read_dir(&self, object_id: u64, cursor: u64) -> Result<Option<DirectoryEntry<'_>>, FsError> {
         if object_id != 0 {
             return Err(FsError::NotDirectory);

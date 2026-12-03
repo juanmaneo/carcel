@@ -188,6 +188,18 @@ pub trait FilesystemTranslator {
         Err(FsError::Unsupported)
     }
 
+    /// Set the logical length of a regular file.
+    ///
+    /// Translators that do not support resizing reject the request with
+    /// [`FsError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the object cannot be resized.
+    fn set_len(&self, _object_id: u64, _length: u64) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
     /// Return the directory entry at `cursor`, with zero identifying the first entry.
     ///
     /// The caller passes the returned entry's `next_cursor` to request the next one.
@@ -667,6 +679,29 @@ impl<'a, const N: usize> MountTable<'a, N> {
             return Err(NamespaceError::InvalidIoCount);
         }
         Ok(bytes_written)
+    }
+
+    /// Set the logical length of a regular-file handle previously resolved through this mount table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::Translator`] for non-file kinds or translator errors, and
+    /// [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    pub fn set_len(&self, handle: FsHandle<'_>, length: u64) -> Result<(), NamespaceError> {
+        match handle.kind {
+            NodeKind::File => {}
+            NodeKind::Directory => {
+                return Err(NamespaceError::Translator(FsError::IsDirectory));
+            }
+            NodeKind::Symlink | NodeKind::Device => {
+                return Err(NamespaceError::Translator(FsError::Unsupported));
+            }
+        }
+        let mount = self.resolve_mount(handle)?;
+        mount
+            .translator
+            .set_len(handle.object_id, length)
+            .map_err(NamespaceError::Translator)
     }
 
     /// Return a translator-owned directory entry using an object handle.
