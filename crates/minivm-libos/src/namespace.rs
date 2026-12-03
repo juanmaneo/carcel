@@ -355,12 +355,16 @@ impl<'a, const N: usize> MountTable<'a, N> {
         if self.length == N {
             return Err(NamespaceError::MountTableFull);
         }
+        let next_length = self
+            .length
+            .checked_add(1)
+            .ok_or(NamespaceError::MountTableFull)?;
         self.mounts[self.length] = Some(Mount {
             path,
             translator,
             translator_id,
         });
-        self.length += 1;
+        self.length = next_length;
         Ok(())
     }
 
