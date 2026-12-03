@@ -13,6 +13,18 @@ use std::{
 /// `usize` on all supported targets, so the fake needs no fallible conversions on its I/O paths.
 const MAX_FILE_BYTES: u64 = 1 << 30;
 
+// The fake only builds on 64-bit targets, so every `usize` length fits in `u64` and every file
+// offset at most `MAX_FILE_BYTES` fits in `usize`; neither conversion can truncate.
+const _: () = assert!(usize::BITS == 64);
+
+fn len_as_u64(len: usize) -> u64 {
+    len as u64
+}
+
+fn offset_as_usize(offset: u64) -> usize {
+    offset as usize
+}
+
 /// Deterministic in-memory PAL used to test the layers above the host boundary.
 #[derive(Clone)]
 pub struct FakePal {
@@ -172,15 +184,14 @@ impl Pal for FakePal {
         if node.kind != NodeKind::File {
             return Err(invalid());
         }
-        let size = node.data.len() as u64;
+        let size = len_as_u64(node.data.len());
         if node.cursor >= size {
             return Ok(0);
         }
-        // `cursor < size`, and `size` is a `usize` length, so the cast cannot truncate.
-        let start = node.cursor as usize;
+        let start = offset_as_usize(node.cursor);
         let len = buf.len().min(node.data.len() - start);
         buf[..len].copy_from_slice(&node.data[start..start + len]);
-        node.cursor += len as u64;
+        node.cursor += len_as_u64(len);
         Ok(len)
     }
 
@@ -190,7 +201,9 @@ impl Pal for FakePal {
         let base = match position {
             PalSeekFrom::Start(offset) => i128::from(offset),
             PalSeekFrom::Current(offset) => i128::from(node.cursor) + i128::from(offset),
-            PalSeekFrom::End(offset) => i128::from(node.data.len() as u64) + i128::from(offset),
+            PalSeekFrom::End(offset) => {
+                i128::from(len_as_u64(node.data.len())) + i128::from(offset)
+            }
         };
         node.cursor = u64::try_from(base).map_err(|_| invalid())?;
         Ok(node.cursor)
@@ -204,12 +217,11 @@ impl Pal for FakePal {
         }
         let end = node
             .cursor
-            .checked_add(buf.len() as u64)
+            .checked_add(len_as_u64(buf.len()))
             .filter(|end| *end <= MAX_FILE_BYTES)
             .ok_or_else(file_too_large)?;
-        // `end <= MAX_FILE_BYTES`, so both offsets fit in `usize` on every supported target.
-        let start = node.cursor as usize;
-        let end_index = end as usize;
+        let start = offset_as_usize(node.cursor);
+        let end_index = offset_as_usize(end);
         if node.data.len() < end_index {
             node.data.resize(end_index, 0);
         }
@@ -224,7 +236,7 @@ impl Pal for FakePal {
         Ok(Stat {
             object_id: node.id,
             kind: node.kind,
-            size: node.data.len() as u64,
+            size: len_as_u64(node.data.len()),
         })
     }
 
@@ -240,7 +252,7 @@ impl Pal for FakePal {
         Ok(Stat {
             object_id: node.id,
             kind: node.kind,
-            size: node.data.len() as u64,
+            size: len_as_u64(node.data.len()),
         })
     }
 
