@@ -131,6 +131,33 @@ fn ramfs_supports_multiple_caller_backed_root_files() {
 }
 
 #[test]
+fn ramfs_resize_accepts_exact_capacity_and_rejects_lengths_beyond_it() {
+    let mut storage = [0xff; 4];
+    let fs = RamFs::new(TranslatorId(6), "file", &mut storage, b"ab")
+        .expect("valid writable filesystem");
+
+    fs.set_len(1, 4)
+        .expect("resize to exact capacity should succeed");
+    assert_eq!(
+        fs.set_len(1, 5),
+        Err(FsError::Io),
+        "resize one byte beyond capacity must fail"
+    );
+    assert_eq!(
+        fs.set_len(1, u64::MAX),
+        Err(FsError::Io),
+        "resize to u64::MAX must fail"
+    );
+    let mut output = [0xff; 5];
+    assert_eq!(
+        fs.read(1, 0, &mut output),
+        Ok(4),
+        "failed resizes must leave the length at exact capacity"
+    );
+    assert_eq!(&output[..4], b"ab\0\0");
+}
+
+#[test]
 fn ramfs_rejects_duplicate_names_without_changing_backing_storage() {
     let mut first_storage = [0xa5; 4];
     let mut second_storage = [0x5a; 4];

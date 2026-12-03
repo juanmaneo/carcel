@@ -77,9 +77,9 @@ impl FilesystemTranslator for MemFs {
                 if offset >= self.contents.len() as u64 {
                     return Ok(0);
                 }
-                // The checked bound proves this index is in range and fits `usize`.
-                let offset = offset as usize;
-                let remaining = &self.contents[offset..];
+                // The bound above keeps `offset` below `contents.len()`, so this conversion cannot fail.
+                let start = usize::try_from(offset).map_err(|_| FsError::Io)?;
+                let remaining = &self.contents[start..];
                 let count = core::cmp::min(remaining.len(), output.len());
                 output[..count].copy_from_slice(&remaining[..count]);
                 Ok(count)

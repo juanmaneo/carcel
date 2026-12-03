@@ -140,15 +140,15 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
             });
         }
         let files = self.files.borrow();
-        files
+        let (index, _) = files
             .iter()
             .enumerate()
             .find(|(_, file)| file.name == relative_path)
-            .map(|(index, _)| TranslatorNode {
-                object_id: index as u64 + 1,
-                kind: NodeKind::File,
-            })
-            .ok_or(FsError::NotFound)
+            .ok_or(FsError::NotFound)?;
+        Ok(TranslatorNode {
+            object_id: object_id_for_index(index)?,
+            kind: NodeKind::File,
+        })
     }
 
     fn lookup_at(&self, directory_id: u64, name: &str) -> Result<TranslatorNode, FsError> {
@@ -173,10 +173,11 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
                 if offset >= file.length as u64 {
                     return Ok(0);
                 }
-                // The checked bound proves this index is in range and fits `usize`.
-                let offset = offset as usize;
-                let count = core::cmp::min(file.length - offset, output.len());
-                output[..count].copy_from_slice(&file.storage[offset..offset + count]);
+                // The bound above keeps `offset` below `file.length`, so this conversion cannot fail.
+                let start = usize::try_from(offset).map_err(|_| FsError::Io)?;
+                let stored = file.storage.get(start..file.length).ok_or(FsError::Io)?;
+                let count = core::cmp::min(stored.len(), output.len());
+                output[..count].copy_from_slice(&stored[..count]);
                 Ok(count)
             }
         }
@@ -197,14 +198,15 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
                 if offset >= file.storage.len() as u64 {
                     return Ok(0);
                 }
-                // The checked bound proves this index is in range and fits `usize`.
-                let offset = offset as usize;
-                if offset > file.length {
-                    file.storage[file.length..offset].fill(0);
+                // The bound above keeps `offset` below `file.storage.len()`, so this conversion cannot fail.
+                let start = usize::try_from(offset).map_err(|_| FsError::Io)?;
+                let room = file.storage.len().checked_sub(start).ok_or(FsError::Io)?;
+                let count = core::cmp::min(input.len(), room);
+                let end = start.checked_add(count).ok_or(FsError::Io)?;
+                if start > file.length {
+                    file.storage[file.length..start].fill(0);
                 }
-                let count = core::cmp::min(input.len(), file.storage.len() - offset);
-                let end = offset + count;
-                file.storage[offset..end].copy_from_slice(&input[..count]);
+                file.storage[start..end].copy_from_slice(&input[..count]);
                 file.length = core::cmp::max(file.length, end);
                 Ok(count)
             }
@@ -220,11 +222,10 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
                 };
                 let mut files = self.files.borrow_mut();
                 let file = &mut files[index];
-                if length > file.storage.len() as u64 {
+                let new_length = usize::try_from(length).map_err(|_| FsError::Io)?;
+                if new_length > file.storage.len() {
                     return Err(FsError::Io);
                 }
-                // The capacity check and the type-level width bound make this conversion lossless.
-                let new_length = length as usize;
                 if new_length >= file.length {
                     file.storage[file.length..new_length].fill(0);
                 } else {
@@ -248,9 +249,9 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
         {
             return Ok(Some(DirectoryEntry {
                 name: file.name,
-                object_id: index as u64 + 1,
+                object_id: object_id_for_index(index)?,
                 kind: NodeKind::File,
-                next_cursor: cursor + 1,
+                next_cursor: cursor.checked_add(1).ok_or(FsError::Io)?,
             }));
         }
         if cursor == N as u64 {
@@ -259,6 +260,11 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
             Err(FsError::Io)
         }
     }
+}
+
+/// Object 0 is the root directory, so the file at `index` is object `index + 1`.
+fn object_id_for_index(index: usize) -> Result<u64, FsError> {
+    (index as u64).checked_add(1).ok_or(FsError::Io)
 }
 
 fn is_valid_name(name: &str) -> bool {
