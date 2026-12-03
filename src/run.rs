@@ -67,7 +67,11 @@ pub fn enter(arguments: impl Iterator<Item = OsString>) -> io::Result<i32> {
 
     let mut program = program.into_iter();
     let guest = program.next().ok_or_else(usage)?;
-    let status = Command::new(guest).args(program).status()?;
+    let status = Command::new(guest)
+        .args(program)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .status()?;
     Ok(exit_code(&status))
 }
 

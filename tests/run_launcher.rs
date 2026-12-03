@@ -39,7 +39,14 @@ fn remove_fixture(root: &Path) {
 /// `/bin/sh`. Returns `None` when the host denies unprivileged user namespaces, so that the
 /// test skips instead of failing for an environment reason.
 fn run_sh(root: &Path, script: &str) -> Option<Output> {
+    run_sh_with_env(root, script, None)
+}
+
+fn run_sh_with_env(root: &Path, script: &str, host_env: Option<(&str, &str)>) -> Option<Output> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_carcel"));
+    if let Some((name, value)) = host_env {
+        command.env(name, value);
+    }
     command
         .arg("run")
         .arg("--ro-bind")
@@ -158,6 +165,26 @@ fn guest_cannot_write_through_a_read_only_bind() {
             .as_slice(),
         b"hello from the sandbox\n",
         "the host file should not change through a read-only bind"
+    );
+}
+
+#[test]
+fn guest_starts_with_clean_environment_and_fixed_path() {
+    let root = fixture();
+    let output = run_sh_with_env(
+        &root,
+        "test -z \"${CARCEL_HOST_MARKER+x}\" && test \"$PATH\" = /usr/bin:/bin",
+        Some(("CARCEL_HOST_MARKER", "host-only-value")),
+    );
+    remove_fixture(&root);
+    let Some(output) = output else {
+        eprintln!("skipped: unprivileged user namespaces are unavailable");
+        return;
+    };
+    assert!(
+        output.status.success(),
+        "the guest should not inherit host environment variables and should receive the fixed PATH; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
