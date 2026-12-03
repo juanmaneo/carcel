@@ -352,19 +352,17 @@ impl<'a, const N: usize> MountTable<'a, N> {
         }) {
             return Err(NamespaceError::DuplicateTranslatorId);
         }
-        if self.length == N {
-            return Err(NamespaceError::MountTableFull);
-        }
-        let next_length = self
-            .length
-            .checked_add(1)
+        let slot = self
+            .mounts
+            .get_mut(self.length)
             .ok_or(NamespaceError::MountTableFull)?;
-        self.mounts[self.length] = Some(Mount {
+        *slot = Some(Mount {
             path,
             translator,
             translator_id,
         });
-        self.length = next_length;
+        // `get_mut` found the slot, so `length` is below `N` and incrementing it cannot overflow.
+        self.length += 1;
         Ok(())
     }
 
