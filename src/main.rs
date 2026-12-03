@@ -56,12 +56,47 @@ impl Action {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+mod run;
+
+#[cfg(target_os = "linux")]
 fn main() {
-    if let Err(error) = run() {
-        eprintln!("carcel: {error}");
-        std::process::exit(1);
+    let mut arguments = env::args_os().skip(1).peekable();
+    match arguments.peek().and_then(|first| first.to_str()) {
+        Some("run") => {
+            arguments.next();
+            match run::run(arguments) {
+                Ok(code) => std::process::exit(code),
+                Err(error) => exit_with(&error),
+            }
+        }
+        Some(run::ENTER_SUBCOMMAND) => {
+            arguments.next();
+            match run::enter(arguments) {
+                Ok(never) => match never {},
+                Err(error) => exit_with(&error),
+            }
+        }
+        _ => read_write_or_exit(),
     }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn main() {
+    read_write_or_exit();
+}
+
+#[cfg(unix)]
+fn read_write_or_exit() {
+    if let Err(error) = run_read_write() {
+        exit_with(&error);
+    }
+}
+
+#[cfg(unix)]
+fn exit_with(error: &io::Error) -> ! {
+    eprintln!("carcel: {error}");
+    std::process::exit(1);
 }
 
 #[cfg(not(unix))]
@@ -71,7 +106,7 @@ fn main() {
 }
 
 #[cfg(unix)]
-fn run() -> io::Result<()> {
+fn run_read_write() -> io::Result<()> {
     let mut arguments = env::args_os().skip(1);
     let root = arguments
         .next()

@@ -1,0 +1,213 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::SystemTime,
+};
+
+const SYSTEM_BINDS: [(&str, &str); 4] = [
+    ("/usr", "/usr"),
+    ("/bin", "/bin"),
+    ("/lib", "/lib"),
+    ("/lib64", "/lib64"),
+];
+
+fn fixture() -> PathBuf {
+    let timestamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("test clock should be after the epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "carcel-run-test-{}-{timestamp}",
+        std::process::id()
+    ));
+    fs::create_dir(&root).expect("test should create a fresh fixture root");
+    fs::create_dir(root.join("data")).expect("test should create the bind source");
+    fs::write(root.join("data/message"), b"hello from the sandbox\n")
+        .expect("test should create the readable fixture");
+    fs::create_dir(root.join("secret")).expect("test should create the host-only directory");
+    fs::write(root.join("secret/token"), b"host secret\n")
+        .expect("test should create the host-only fixture");
+    root
+}
+
+fn remove_fixture(root: &Path) {
+    fs::remove_dir_all(root).expect("test should remove its fixture root");
+}
+
+/// Runs `carcel run` with the bind directives, the system directories, and `script` under
+/// `/bin/sh`. Returns `None` when the host denies unprivileged user namespaces, so that the
+/// test skips instead of failing for an environment reason.
+fn run_sh(root: &Path, script: &str) -> Option<Output> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_carcel"));
+    command
+        .arg("run")
+        .arg("--ro-bind")
+        .arg(root.join("data"))
+        .arg("/data");
+    for (source, target) in SYSTEM_BINDS {
+        command.arg("--ro-bind").arg(source).arg(target);
+    }
+    command
+        .arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::null());
+    let output = command
+        .output()
+        .expect("test should be able to start the carcel binary");
+    if is_namespace_denied(&output) {
+        return None;
+    }
+    Some(output)
+}
+
+/// `unshare(1)` prints this prefix when the kernel refuses the namespace request, before the
+/// guest is ever started. Only this exact failure is treated as an environment skip.
+fn is_namespace_denied(output: &Output) -> bool {
+    !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("unshare: unshare failed")
+}
+
+#[test]
+fn guest_reads_a_read_only_bind() {
+    let root = fixture();
+    let output = run_sh(&root, "cat /data/message");
+    remove_fixture(&root);
+    let Some(output) = output else {
+        eprintln!("skipped: unprivileged user namespaces are unavailable");
+        return;
+    };
+    assert!(
+        output.status.success(),
+        "the guest should read the bound file; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout, b"hello from the sandbox\n",
+        "the guest should read the exact bound file contents"
+    );
+}
+
+#[test]
+fn guest_cannot_see_host_paths_outside_the_binds() {
+    let root = fixture();
+    let host_path = root.join("secret/token");
+    let script = format!("cat {}", host_path.display());
+    let output = run_sh(&root, &script);
+    remove_fixture(&root);
+    let Some(output) = output else {
+        eprintln!("skipped: unprivileged user namespaces are unavailable");
+        return;
+    };
+    assert!(
+        !output.status.success(),
+        "the guest should not read a host path that was not bound"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "the guest should not receive any bytes from the unbound host path"
+    );
+}
+
+#[test]
+fn guest_cannot_traverse_above_the_new_root() {
+    let root = fixture();
+    let host_path = root.join("secret/token");
+    let script = format!(
+        "cat /../../{}",
+        host_path.display().to_string().trim_start_matches('/')
+    );
+    let output = run_sh(&root, &script);
+    remove_fixture(&root);
+    let Some(output) = output else {
+        eprintln!("skipped: unprivileged user namespaces are unavailable");
+        return;
+    };
+    assert!(
+        output.stdout.is_empty(),
+        "traversal with `..` should not reach the host tree"
+    );
+}
+
+#[test]
+fn guest_cannot_write_through_a_read_only_bind() {
+    let root = fixture();
+    let output = run_sh(&root, "echo changed > /data/message");
+    let contents = fs::read(root.join("data/message"));
+    remove_fixture(&root);
+    let Some(output) = output else {
+        eprintln!("skipped: unprivileged user namespaces are unavailable");
+        return;
+    };
+    assert!(
+        !output.status.success(),
+        "a write through a read-only bind should fail"
+    );
+    assert_eq!(
+        contents
+            .expect("test should read the host fixture")
+            .as_slice(),
+        b"hello from the sandbox\n",
+        "the host file should not change through a read-only bind"
+    );
+}
+
+#[test]
+fn guest_exit_status_is_returned() {
+    let root = fixture();
+    let output = run_sh(&root, "exit 7");
+    remove_fixture(&root);
+    let Some(output) = output else {
+        eprintln!("skipped: unprivileged user namespaces are unavailable");
+        return;
+    };
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "carcel run should return the guest's exit status"
+    );
+}
+
+#[test]
+fn malformed_run_arguments_are_usage_errors() {
+    let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+        .args(["run", "--bind", "/tmp"])
+        .output()
+        .expect("test should be able to start the carcel binary");
+    assert!(
+        !output.status.success(),
+        "a bind without a target should fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("usage: carcel run"),
+        "the error should print the run usage"
+    );
+}
+
+#[test]
+fn conflicting_bind_targets_are_rejected_before_namespaces() {
+    let root = fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+        .arg("run")
+        .arg("--bind")
+        .arg(root.join("data"))
+        .arg("/data")
+        .arg("--bind")
+        .arg(root.join("secret"))
+        .arg("/data/nested")
+        .arg("--")
+        .arg("/bin/true")
+        .output()
+        .expect("test should be able to start the carcel binary");
+    remove_fixture(&root);
+    assert!(
+        !output.status.success(),
+        "nested bind targets should be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("conflicts with another mount"),
+        "the error should name the conflicting target"
+    );
+}
