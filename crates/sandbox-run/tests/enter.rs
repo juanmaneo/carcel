@@ -7,14 +7,50 @@ use sandbox_run::{PlanBuilder, RunError, enter_namespace, launch_command};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static FIXTURE_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// Private, uniquely named fixture directory, removed on drop.
+struct Fixture(PathBuf);
+
+impl Fixture {
+    /// `create_dir` fails on any existing entry (including a planted symlink), so the
+    /// directory is guaranteed fresh; mode 0700 keeps other users out.
+    fn new(scenario: &str) -> io::Result<Self> {
+        loop {
+            let serial = FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("enter-{scenario}-{}-{serial}", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // Best-effort cleanup: a leftover directory under target/ must not mask the test result.
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
 
 const SCENARIO_ENV: &str = "CARCEL_ENTER_SCENARIO";
 const BASE_ENV: &str = "CARCEL_ENTER_BASE";
 const CHILD_TEST: &str = "child_entry";
 
-fn run_scenario(scenario: &str) -> io::Result<()> {
-    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("enter-{scenario}"));
+fn run_scenario(scenario: &str) -> io::Result<Fixture> {
+    let fixture = Fixture::new(scenario)?;
+    let base = fixture.path();
     fs::create_dir_all(base.join("ro"))?;
     fs::create_dir_all(base.join("rw"))?;
     fs::create_dir_all(base.join("root"))?;
@@ -27,10 +63,10 @@ fn run_scenario(scenario: &str) -> io::Result<()> {
         .collect();
     let output = launch_command(&std::env::current_exe()?, &arguments)
         .env(SCENARIO_ENV, scenario)
-        .env(BASE_ENV, &base)
+        .env(BASE_ENV, base)
         .output()?;
     if output.status.success() {
-        Ok(())
+        Ok(fixture)
     } else {
         Err(io::Error::other(format!(
             "scenario `{scenario}` failed: {}\n{}",
@@ -42,7 +78,16 @@ fn run_scenario(scenario: &str) -> io::Result<()> {
 
 #[test]
 fn enters_root_with_binds_and_detaches_host_root() {
-    run_scenario("success").expect("the child should enter the planned root");
+    let fixture = run_scenario("success").expect("the child should enter the planned root");
+    assert_eq!(
+        fs::read_to_string(fixture.path().join("rw/new")).expect("rw bind should reach the host"),
+        "x",
+        "a write through the rw bind must land in the host directory"
+    );
+    assert!(
+        !fixture.path().join("ro/new").exists(),
+        "a write through the ro bind must not land in the host directory"
+    );
 }
 
 #[test]
@@ -118,9 +163,11 @@ fn child_success(base: &Path) -> Result<(), Box<dyn std::error::Error>> {
         "ro bind is visible"
     );
     fs::write("/rw/new", "x")?;
-    assert!(
-        fs::write("/ro/new", "x").is_err(),
-        "a read-only bind must reject writes"
+    let ro_error = fs::write("/ro/new", "x").expect_err("a read-only bind must reject writes");
+    assert_eq!(
+        ro_error.kind(),
+        io::ErrorKind::ReadOnlyFilesystem,
+        "the ro bind must fail with EROFS"
     );
     assert!(
         !Path::new("/.carcel-old-root").exists(),
