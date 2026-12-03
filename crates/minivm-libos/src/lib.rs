@@ -111,10 +111,15 @@ impl<P: FrameProvider, const N: usize> PageAllocator<P, N> {
         if self.live_pages >= self.quota {
             return Err(PageError::QuotaExceeded);
         }
+        // Counting before acquiring keeps a counter overflow from leaking a provider frame.
+        let next_live_pages = self
+            .live_pages
+            .checked_add(1)
+            .ok_or(PageError::QuotaExceeded)?;
         let grant = self.provider.acquire_frame().map_err(PageError::Provider)?;
         self.slots[slot_index].generation = generation;
         self.slots[slot_index].grant = Some(grant);
-        self.live_pages += 1;
+        self.live_pages = next_live_pages;
         Ok(PageId {
             allocator: self.allocator_id,
             slot: slot_index,
@@ -144,11 +149,17 @@ impl<P: FrameProvider, const N: usize> PageAllocator<P, N> {
     pub fn release(&mut self, page: PageId) -> Result<(), PageError<P::Error>> {
         let (slot_index, grant) =
             live_grant(&self.slots, self.allocator_id, page).ok_or(PageError::InvalidPageId)?;
+        // Every live page is counted, so this underflow check is unreachable. It runs before
+        // the provider call so an underflow cannot release a frame and leave the count wrong.
+        let next_live_pages = self
+            .live_pages
+            .checked_sub(1)
+            .ok_or(PageError::InvalidPageId)?;
         self.provider
             .release_frame(grant)
             .map_err(PageError::Provider)?;
         self.slots[slot_index].grant = None;
-        self.live_pages -= 1;
+        self.live_pages = next_live_pages;
         Ok(())
     }
 

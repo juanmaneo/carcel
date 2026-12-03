@@ -193,12 +193,16 @@ impl<const N: usize> AddressSpace<N> {
         let Some(slot) = self.mappings.iter_mut().find(|slot| slot.is_none()) else {
             return Err(AddressSpaceError::CapacityExceeded);
         };
+        let next_length = self
+            .length
+            .checked_add(1)
+            .ok_or(AddressSpaceError::CapacityExceeded)?;
         *slot = Some(PageMapping {
             virtual_page,
             page_id,
             permissions,
         });
-        self.length += 1;
+        self.length = next_length;
         Ok(())
     }
 
@@ -217,8 +221,14 @@ impl<const N: usize> AddressSpace<N> {
         }) else {
             return Err(AddressSpaceError::NotMapped);
         };
+        // A found mapping is always counted, so this underflow check is unreachable. It runs
+        // before the slot is cleared so an underflow cannot leave the mapping removed but counted.
+        let next_length = self
+            .length
+            .checked_sub(1)
+            .ok_or(AddressSpaceError::NotMapped)?;
         self.mappings[index] = None;
-        self.length -= 1;
+        self.length = next_length;
         Ok(mapping)
     }
 
