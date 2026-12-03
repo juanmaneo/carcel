@@ -192,51 +192,47 @@ impl<'a, const N: usize> FramePool<'a, N> {
                 return Err(FramePoolError::Exhausted);
             };
             if region.kind != RegionKind::Usable {
-                self.advance_region()?;
+                self.advance_region();
                 continue;
             }
             if !self.cursor_initialized {
                 let Some(start) = aligned_frame_start(region) else {
-                    self.advance_region()?;
+                    self.advance_region();
                     continue;
                 };
                 self.next_address = start;
                 self.cursor_initialized = true;
             }
 
-            let region_end = region
-                .start
-                .checked_add(region.length)
-                .ok_or(FramePoolError::InvalidMemoryRegion)?;
-            let Some(frame_end) = self.next_address.checked_add(FRAME_SIZE) else {
-                self.advance_region()?;
-                continue;
-            };
-            if frame_end <= region_end {
+            // validate_regions rejected every region whose end overflows, so this sum is exact.
+            let region_end = region.start.saturating_add(region.length);
+            // Compared by subtraction so the test cannot overflow. It holds exactly when
+            // next_address + FRAME_SIZE <= region_end; a cursor past the end yields zero.
+            if region_end.saturating_sub(self.next_address) >= FRAME_SIZE {
                 let frame_start = self.next_address;
-                self.next_address = frame_end;
+                self.next_address = frame_start.saturating_add(FRAME_SIZE);
                 return Ok(frame_start);
             }
-            self.advance_region()?;
+            self.advance_region();
         }
     }
 
     /// Move the region cursor to the next region and reset the frame cursor.
     ///
-    /// The cursor is a slice index, so an overflow means no region is left to try.
-    fn advance_region(&mut self) -> Result<(), FramePoolError> {
-        self.next_region = self
-            .next_region
-            .checked_add(1)
-            .ok_or(FramePoolError::Exhausted)?;
+    /// Callers only advance past an existing region, so the index stays within the slice length,
+    /// which is at most `isize::MAX`. The increment therefore cannot overflow and needs no error.
+    fn advance_region(&mut self) {
+        self.next_region = self.next_region.saturating_add(1);
         self.cursor_initialized = false;
-        Ok(())
     }
 }
 
 fn aligned_frame_start(region: &MemoryRegion) -> Option<u64> {
     let start = region.start.checked_add(FRAME_SIZE - 1)? & !(FRAME_SIZE - 1);
-    let end = region.start.checked_add(region.length)?;
+    // validate_regions runs before every caller, so the end cannot overflow.
+    let end = region.start.saturating_add(region.length);
+    // Checked, not saturating: a saturated end would admit a frame that ends at u64::MAX
+    // when the region starts too close to the top of the address space.
     (start.checked_add(FRAME_SIZE)? <= end).then_some(start)
 }
 

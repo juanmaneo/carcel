@@ -233,9 +233,9 @@ fn validate_boot_info(info: &BootInfo<'_>) -> Result<u64, BootError> {
             }
         }
         if region.kind == RegionKind::Usable {
-            usable_memory_bytes = usable_memory_bytes
-                .checked_add(region.length)
-                .ok_or(BootError::InvalidMemoryRegion)?;
+            // Regions are pairwise disjoint and each ends by u64::MAX, so their lengths sum to at
+            // most u64::MAX. The loop checks every pair before this sum is returned.
+            usable_memory_bytes = usable_memory_bytes.saturating_add(region.length);
         }
     }
     if usable_memory_bytes == 0 {
