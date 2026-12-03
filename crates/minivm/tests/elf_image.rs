@@ -652,3 +652,42 @@ fn rejects_note_segments_outside_the_image() {
         "a note segment range overflowing u64 is invalid",
     );
 }
+
+#[test]
+fn accepts_an_all_zero_note_segment_as_padding() {
+    let bytes = with_notes(&[0; 12]);
+    let image =
+        ElfImage::parse(&bytes).expect("an all-zero note segment is padding and should parse");
+    assert_eq!(image.pvh_entry(), None, "padding carries no PVH entry");
+}
+
+#[test]
+fn rejects_a_zero_note_header_followed_by_nonzero_bytes() {
+    let mut notes = vec![0; 12];
+    notes.extend_from_slice(b"junk");
+    assert_elf_error(
+        with_notes(&notes),
+        ElfError::InvalidNote,
+        "a zero note header followed by data is malformed, not padding",
+    );
+}
+
+#[test]
+fn rejects_a_load_segment_that_starts_below_and_overlaps_an_earlier_one() {
+    let mut bytes = valid_elf();
+    // Turn the second header into a PT_LOAD whose virtual range ends inside the first segment.
+    put_u32(&mut bytes, NOTE_HEADER_OFFSET, 1);
+    put_u32(&mut bytes, NOTE_HEADER_OFFSET + 4, 4);
+    put_u64(&mut bytes, NOTE_HEADER_OFFSET + 8, PAYLOAD_OFFSET as u64);
+    put_u64(&mut bytes, NOTE_HEADER_OFFSET + 16, 0x3f_fffc);
+    put_u64(&mut bytes, NOTE_HEADER_OFFSET + 24, 0x200000);
+    put_u64(&mut bytes, NOTE_HEADER_OFFSET + 32, 4);
+    put_u64(&mut bytes, NOTE_HEADER_OFFSET + 40, 8);
+    // Alignment 4 keeps this fixture valid; 0x3ffffc is not 8-aligned.
+    put_u64(&mut bytes, NOTE_HEADER_OFFSET + 48, 4);
+    assert_elf_error(
+        bytes,
+        ElfError::OverlappingLoadSegments,
+        "a later segment starting below an earlier one must be checked for overlap",
+    );
+}

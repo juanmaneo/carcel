@@ -128,9 +128,8 @@ impl<'a> ElfImage<'a> {
         }
 
         let program_header_offset = read_u64(image, 32);
-        let program_header_length = u64::from(program_header_count)
-            .checked_mul(56)
-            .ok_or(ElfError::InvalidProgramHeaderTable)?;
+        // The count is capped at MAX_PROGRAM_HEADERS, so this product cannot overflow u64.
+        let program_header_length = u64::from(program_header_count) * 56;
         let Some(program_header_end) = program_header_offset.checked_add(program_header_length)
         else {
             return Err(ElfError::InvalidProgramHeaderTable);
@@ -354,10 +353,8 @@ fn parse_load_segment<'a>(
     // The validated end is bounded by `image.len()`, so both conversions are lossless.
     let file_offset = file_offset as usize;
     let file_size = file_size as usize;
-    let file_data_end = file_offset
-        .checked_add(file_size)
-        .ok_or(ElfError::InvalidLoadSegment)?;
-    let file_data = &image[file_offset..file_data_end];
+    // `file_end` was checked against the image length above, so this sum cannot overflow.
+    let file_data = &image[file_offset..file_offset + file_size];
     Ok(LoadSegment {
         physical_address,
         virtual_address,
@@ -396,10 +393,9 @@ fn parse_notes(
         // ELF notes pad the name and descriptor to 4 bytes; u64 cannot overflow from u32 sizes.
         let desc_start = (name_size + 3) & !3;
         let desc_end = desc_start + ((desc_size + 3) & !3);
-        if name_size == 0 && desc_size == 0 && fixed.iter().all(|byte| *byte == 0) {
-            if body.iter().all(|byte| *byte == 0) {
-                break;
-            }
+        // An all-zero tail is padding and was accepted above; a zero header followed by
+        // any nonzero byte is malformed.
+        if fixed.iter().all(|byte| *byte == 0) {
             return Err(ElfError::InvalidNote);
         }
         if desc_end > body.len() as u64 {
