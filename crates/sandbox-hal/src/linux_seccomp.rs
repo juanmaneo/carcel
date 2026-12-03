@@ -10,6 +10,11 @@
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("the seccomp filter is only built for x86_64 and aarch64");
 
+#[cfg(not(target_endian = "little"))]
+compile_error!(
+    "the ioctl request filter reads the low word of an argument, which needs little-endian"
+);
+
 use std::io;
 use std::num::NonZeroU16;
 
@@ -178,32 +183,85 @@ impl Syscall {
 /// an [`io::ErrorKind::InvalidInput`] error, whose source is the length conversion error, when
 /// the filter has more than `u16::MAX` instructions. Nothing is denied after an error.
 pub fn deny_syscalls(syscalls: &[Syscall], errno: NonZeroU16) -> io::Result<()> {
-    rustix::thread::set_no_new_privs(true)
-        .map_err(io::Error::from)
-        .and_then(|()| install(&mut filter_program(syscalls, errno)))
+    install_denial(&mut filter_program(syscalls, errno))
 }
 
-/// Builds the BPF program. Its instructions are checked in order, so the architecture and
-/// system call number are loaded once and each denied call costs two instructions.
+/// Denies every `ioctl(2)` call whose request is `request` for the calling thread and for every
+/// process it starts later.
+///
+/// The request is the kernel's `unsigned int` command, so the filter compares the low 32 bits of
+/// the second argument, which is the width the kernel reads. A denied call returns `errno`
+/// without running. Every other call is allowed, including `ioctl` with other requests. Every x32
+/// system call is denied too, because an x32 `ioctl` carries its own number and would skip the
+/// check. The denial lasts as long as the thread and its descendants, as for [`deny_syscalls`].
+///
+/// # Errors
+///
+/// Returns the same errors as [`deny_syscalls`]. Nothing is denied after an error.
+pub fn deny_ioctl(request: u32, errno: NonZeroU16) -> io::Result<()> {
+    install_denial(&mut ioctl_program(request, errno))
+}
+
+/// Sets `no_new_privs` and installs `program` as the calling thread's filter.
+fn install_denial(program: &mut [libc::sock_filter]) -> io::Result<()> {
+    rustix::thread::set_no_new_privs(true)
+        .map_err(io::Error::from)
+        .and_then(|()| install(program))
+}
+
+/// Builds the BPF program that denies `syscalls`. Its instructions are checked in order, so the
+/// architecture and system call number are loaded once and each denied call costs two
+/// instructions.
 fn filter_program(syscalls: &[Syscall], errno: NonZeroU16) -> Vec<libc::sock_filter> {
     let deny = libc::SECCOMP_RET_ERRNO | u32::from(errno.get());
-    let mut program = vec![
-        statement(BPF_LD_W_ABS, ARCH_OFFSET),
-        jump(BPF_JEQ_K, AUDIT_ARCH, 1, 0),
-        statement(BPF_RET_K, libc::SECCOMP_RET_KILL_PROCESS),
-        statement(BPF_LD_W_ABS, NR_OFFSET),
-    ];
-    #[cfg(target_arch = "x86_64")]
-    program.extend([
-        jump(BPF_JGE_K, X32_SYSCALL_BIT, 0, 1),
-        statement(BPF_RET_K, deny),
-    ]);
+    let mut program = prologue(deny);
     for syscall in syscalls {
         program.push(jump(BPF_JEQ_K, syscall.number(), 0, 1));
         program.push(statement(BPF_RET_K, deny));
     }
     program.push(statement(BPF_RET_K, libc::SECCOMP_RET_ALLOW));
     program
+}
+
+/// Builds the BPF program that denies `ioctl` requests equal to `request`. The rule compares
+/// the request with the low word of the second argument, so it costs one load and two jumps.
+fn ioctl_program(request: u32, errno: NonZeroU16) -> Vec<libc::sock_filter> {
+    let deny = libc::SECCOMP_RET_ERRNO | u32::from(errno.get());
+    let mut program = prologue(deny);
+    program.extend([
+        jump(BPF_JEQ_K, SYS_IOCTL, 0, 3),
+        statement(BPF_LD_W_ABS, IOCTL_REQUEST_OFFSET),
+        jump(BPF_JEQ_K, request, 0, 1),
+        statement(BPF_RET_K, deny),
+        statement(BPF_RET_K, libc::SECCOMP_RET_ALLOW),
+    ]);
+    program
+}
+
+/// Builds the checks that every filter starts with: the architecture, then the x32 guard. The
+/// system call number is left in the accumulator for the rules that follow.
+fn prologue(deny: u32) -> Vec<libc::sock_filter> {
+    let mut program = vec![
+        statement(BPF_LD_W_ABS, ARCH_OFFSET),
+        jump(BPF_JEQ_K, AUDIT_ARCH, 1, 0),
+        statement(BPF_RET_K, libc::SECCOMP_RET_KILL_PROCESS),
+        statement(BPF_LD_W_ABS, NR_OFFSET),
+    ];
+    program.extend(x32_guard(deny));
+    program
+}
+
+#[cfg(target_arch = "x86_64")]
+fn x32_guard(deny: u32) -> [libc::sock_filter; 2] {
+    [
+        jump(BPF_JGE_K, X32_SYSCALL_BIT, 0, 1),
+        statement(BPF_RET_K, deny),
+    ]
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn x32_guard(_deny: u32) -> [libc::sock_filter; 0] {
+    []
 }
 
 /// Installs `program` as the calling thread's filter.
@@ -249,6 +307,12 @@ const BPF_RET_K: u16 = 0x06; // BPF_RET | BPF_K
 const NR_OFFSET: u32 = 0;
 /// Offset of `seccomp_data.arch`.
 const ARCH_OFFSET: u32 = 4;
+/// Offset of `seccomp_data.args[1]`, the second argument. Its low word is the `ioctl` request,
+/// which is the first four bytes of the argument on the little-endian targets built here.
+const IOCTL_REQUEST_OFFSET: u32 = 24;
+/// The `ioctl` system call number, which the request filter matches. Linux system call numbers
+/// are small non-negative constants, so the cast is lossless.
+const SYS_IOCTL: u32 = libc::SYS_ioctl as u32;
 /// Set in the number of every x32 system call on x86_64.
 #[cfg(target_arch = "x86_64")]
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
