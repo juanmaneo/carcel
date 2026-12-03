@@ -10,7 +10,6 @@ use std::{
     collections::{HashMap, HashSet},
     fmt, io,
     net::SocketAddr,
-    num::TryFromIntError,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -174,24 +173,12 @@ pub enum ChrootError {
     Pal(#[source] io::Error),
 }
 
-/// A byte count that cannot be accounted for: it does not fit 64-bit quota arithmetic, or the
-/// PAL claimed progress beyond the buffer it was given.
+/// The PAL claimed progress beyond the buffer it was given.
 #[derive(Debug, thiserror::Error)]
-enum ByteCountError {
-    #[error("byte count does not fit in 64 bits")]
-    TooLarge(#[from] TryFromIntError),
-    #[error("PAL reported {written} bytes written for a {requested}-byte write")]
-    OverReported { requested: usize, written: usize },
-}
-
-impl From<ByteCountError> for io::Error {
-    fn from(error: ByteCountError) -> Self {
-        let kind = match error {
-            ByteCountError::TooLarge(_) => io::ErrorKind::InvalidInput,
-            ByteCountError::OverReported { .. } => io::ErrorKind::InvalidData,
-        };
-        io::Error::new(kind, error)
-    }
+#[error("PAL reported {written} bytes written for a {requested}-byte write")]
+struct OverReported {
+    requested: usize,
+    written: usize,
 }
 
 /// A policy-enforcing view of the filesystem exposed by a PAL.
@@ -212,6 +199,9 @@ pub struct Sandbox<P: Pal> {
     credentials: Credentials,
     limits: Limits,
     quota: Quota,
+    // `Quota` cannot refund a charge, so the lifetime write total lives here and only the bytes
+    // the PAL accepted are added to it.
+    bytes_written: Mutex<u64>,
     network: NetworkPolicy,
     sleep_policy: SleepPolicy,
 }
@@ -239,6 +229,7 @@ impl<P: Pal> Sandbox<P> {
             credentials,
             limits,
             quota: Quota::default(),
+            bytes_written: Mutex::new(0),
             // Fail closed: a sandbox without explicit policy has no network and no sleeps.
             network: NetworkPolicy::default(),
             sleep_policy: SleepPolicy::new(Duration::ZERO),
@@ -492,10 +483,10 @@ impl<P: Pal> Sandbox<P> {
     ///
     /// # Errors
     /// Foreign handles return [`io::ErrorKind::PermissionDenied`] before quota
-    /// accounting or any PAL call. Access, quota, and PAL failures are propagated. A PAL that
-    /// reports more bytes than `buf` holds returns [`io::ErrorKind::InvalidData`] and the file size
-    /// is not advanced. A buffer or count that does not fit in 64 bits returns
-    /// [`io::ErrorKind::InvalidInput`].
+    /// accounting or any PAL call. A write that does not fit the remaining byte budget returns
+    /// [`io::ErrorKind::StorageFull`] before any PAL call. Access, quota, and PAL failures are
+    /// propagated and leave the file size and byte budget unchanged. A PAL that reports more
+    /// bytes than `buf` holds returns [`io::ErrorKind::InvalidData`] with the same effect.
     pub fn write(&self, file: &SandboxFile<P::File>, buf: &[u8]) -> io::Result<usize> {
         if !Arc::ptr_eq(&self.identity, &file.identity) {
             return Err(denied());
@@ -504,21 +495,29 @@ impl<P: Pal> Sandbox<P> {
         if !file.writable {
             return Err(denied());
         }
-        let requested = u64::try_from(buf.len()).map_err(ByteCountError::from)?;
+        let requested = byte_count(buf.len());
         let current = *lock_unpoisoned(&file.size);
         Quota::check_file_size(current.saturating_add(requested), &self.limits)?;
-        self.quota.charge_written(requested, &self.limits)?;
-        let written = self.pal.write(&file.inner, buf)?;
-        // Checked before the size update, so callers can rely on `written <= buf.len()`.
-        if written > buf.len() {
-            return Err(ByteCountError::OverReported {
-                requested: buf.len(),
-                written,
-            }
-            .into());
+        // Held across the PAL call so that concurrent writes cannot both pass the budget check.
+        let mut written_total = lock_unpoisoned(&self.bytes_written);
+        let budget_left = self.limits.max_bytes_written.saturating_sub(*written_total);
+        if requested > budget_left {
+            return Err(QuotaError::Written.into());
         }
-        let written_bytes = u64::try_from(written).map_err(ByteCountError::from)?;
+        let written = self.pal.write(&file.inner, buf)?;
+        // Checked before any update, so callers can rely on `written <= buf.len()`.
+        if written > buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                OverReported {
+                    requested: buf.len(),
+                    written,
+                },
+            ));
+        }
+        let written_bytes = byte_count(written);
         *lock_unpoisoned(&file.size) = current.saturating_add(written_bytes);
+        *written_total = written_total.saturating_add(written_bytes);
         Ok(written)
     }
 
@@ -621,6 +620,15 @@ fn denied() -> io::Error {
 }
 fn not_found() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "path is not mounted")
+}
+
+// `usize` is 64 bits on every supported target, so widening a length to `u64` is lossless. The
+// assertion makes any other width a build error rather than a runtime error path.
+const _: () = assert!(usize::BITS == 64);
+
+/// Widens a buffer length or PAL count to the 64-bit quota arithmetic.
+fn byte_count(len: usize) -> u64 {
+    len as u64
 }
 
 /// Expresses `components` relative to `target`, or returns `None` when it lies outside `target`.
