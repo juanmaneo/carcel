@@ -155,10 +155,11 @@ pub struct Sandbox<P: Pal> {
     // Handles retain this allocation so identity cannot be reused after the owner drops.
     identity: Arc<()>,
     root: Mount<P::Dir>,
-    mounts: HashMap<VirtualPath, Mount<P::Dir>>,
-    hidden: HashSet<VirtualPath>,
-    read_only: HashSet<VirtualPath>,
-    metadata: HashMap<VirtualPath, Metadata>,
+    // Keys are component lists rather than `VirtualPath` so that re-rooting can rebase them.
+    mounts: HashMap<Vec<String>, Mount<P::Dir>>,
+    hidden: HashSet<Vec<String>>,
+    read_only: HashSet<Vec<String>>,
+    metadata: HashMap<Vec<String>, Metadata>,
     object_metadata: Mutex<HashMap<ObjectId, Metadata>>,
     credentials: Credentials,
     limits: Limits,
@@ -260,16 +261,17 @@ impl<P: Pal> Sandbox<P> {
     }
 
     pub fn bind(&mut self, path: VirtualPath, dir: P::Dir, read_only: bool) {
-        self.mounts.insert(path, Mount { dir, read_only });
+        self.mounts
+            .insert(path.components().to_vec(), Mount { dir, read_only });
     }
     pub fn hide(&mut self, path: VirtualPath) {
-        self.hidden.insert(path);
+        self.hidden.insert(path.components().to_vec());
     }
     pub fn set_read_only(&mut self, path: VirtualPath) {
-        self.read_only.insert(path);
+        self.read_only.insert(path.components().to_vec());
     }
     pub fn set_metadata(&mut self, path: VirtualPath, metadata: Metadata) {
-        self.metadata.insert(path, metadata);
+        self.metadata.insert(path.components().to_vec(), metadata);
     }
 
     pub fn metadata_for_object(&self, object_id: ObjectId) -> Option<Metadata> {
@@ -390,10 +392,11 @@ impl<P: Pal> Sandbox<P> {
     }
 
     fn lookup(&self, path: &VirtualPath) -> io::Result<&Metadata> {
-        if self.hidden.iter().any(|hidden| path.starts_with(hidden)) {
+        let components = path.components();
+        if self.is_hidden(components) {
             return Err(denied());
         }
-        self.metadata.get(path).ok_or_else(denied)
+        self.metadata.get(components).ok_or_else(denied)
     }
     fn authorize(&self, path: &VirtualPath, access: Access) -> io::Result<()> {
         check(self.lookup(path)?, self.credentials, access)
@@ -406,45 +409,55 @@ impl<P: Pal> Sandbox<P> {
         }
         Ok(())
     }
-    fn check_path_write(&self, path: &VirtualPath) -> io::Result<()> {
-        if self.hidden.iter().any(|hidden| path.starts_with(hidden)) {
-            return Err(denied());
-        }
-        if self.read_only.iter().any(|ro| path.starts_with(ro)) {
-            return Err(denied());
-        }
-        if self
-            .mounts
+    fn is_hidden(&self, components: &[String]) -> bool {
+        self.hidden
             .iter()
-            .any(|(mount_path, mount)| mount.read_only && path.starts_with(mount_path))
-        {
+            .any(|hidden| components.starts_with(hidden))
+    }
+    /// A path is read-only when it lies beneath a read-only entry or a read-only mount.
+    fn is_read_only(&self, components: &[String]) -> bool {
+        self.read_only.iter().any(|ro| components.starts_with(ro))
+            || self
+                .mounts
+                .iter()
+                .any(|(mount_path, mount)| mount.read_only && components.starts_with(mount_path))
+    }
+    fn check_path_write(&self, path: &VirtualPath) -> io::Result<()> {
+        let components = path.components();
+        if self.is_hidden(components) || self.is_read_only(components) {
             return Err(denied());
         }
         Ok(())
     }
-    /// Returns the innermost mount covering `path` and its depth in components.
+    /// Returns the innermost mount covering `components` and its depth in components.
     /// The virtual root is the fallback, so every path has a mount.
-    fn mount_for(&self, path: &VirtualPath) -> (usize, &Mount<P::Dir>) {
+    fn mount_for(&self, components: &[String]) -> (usize, &Mount<P::Dir>) {
         self.mounts
             .iter()
-            .filter(|(mount_path, _)| path.starts_with(mount_path))
-            .max_by_key(|(mount_path, _)| mount_path.components().len())
+            .filter(|(mount_path, _)| components.starts_with(mount_path))
+            .max_by_key(|(mount_path, _)| mount_path.len())
             .map_or((0, &self.root), |(mount_path, mount)| {
-                (mount_path.components().len(), mount)
+                (mount_path.len(), mount)
             })
+    }
+    /// Opens the directory named by `components`, starting from the innermost mount covering it.
+    fn open_dir(&self, components: &[String]) -> io::Result<P::Dir> {
+        let (depth, mount) = self.mount_for(components);
+        let mut dir = mount.dir.clone();
+        for component in components.iter().skip(depth) {
+            dir = self.pal.open_dir_at(&dir, component)?;
+        }
+        Ok(dir)
     }
     /// Callers must have passed `lookup` for `path`, which rejects hidden paths.
     fn resolve_parent<'a>(&self, path: &'a VirtualPath) -> io::Result<(P::Dir, &'a str)> {
-        let (name, parents) = path.components().split_last().ok_or_else(denied)?;
-        let (depth, mount) = self.mount_for(path);
-        if depth == path.components().len() {
+        let components = path.components();
+        let (name, parents) = components.split_last().ok_or_else(denied)?;
+        // A mount point is not an entry of the directory that would contain it, so it cannot be opened by name.
+        if self.mount_for(components).0 == components.len() {
             return Err(not_found());
         }
-        let mut dir = mount.dir.clone();
-        for component in parents.iter().skip(depth) {
-            dir = self.pal.open_dir_at(&dir, component)?;
-        }
-        Ok((dir, name.as_str()))
+        Ok((self.open_dir(parents)?, name.as_str()))
     }
 }
 
