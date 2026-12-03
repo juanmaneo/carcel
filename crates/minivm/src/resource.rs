@@ -28,7 +28,6 @@ pub enum FramePoolError {
     TrackingCapacityExceeded,
     ForeignGrant,
     StaleGrant,
-    GenerationExhausted,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -111,24 +110,16 @@ impl<'a, const N: usize> FramePool<'a, N> {
     }
 
     pub fn allocate(&mut self) -> Result<FrameGrant, FramePoolError> {
-        if let Some(slot_index) = self
-            .slots
-            .iter()
-            .position(|slot| slot.state == SlotState::Free)
-        {
-            return self.activate_slot(slot_index);
+        if let Some((slot_index, generation)) = self.find_slot(SlotState::Free) {
+            return Ok(self.activate_slot(slot_index, generation));
         }
 
-        let Some(slot_index) = self
-            .slots
-            .iter()
-            .position(|slot| slot.state == SlotState::Empty)
-        else {
+        let Some((slot_index, generation)) = self.find_slot(SlotState::Empty) else {
             return Err(FramePoolError::TrackingCapacityExceeded);
         };
         let start = self.next_fresh_frame()?;
         self.slots[slot_index].start = start;
-        self.activate_slot(slot_index)
+        Ok(self.activate_slot(slot_index, generation))
     }
 
     /// Revoke a grant and make the frame available for later reuse.
@@ -149,20 +140,32 @@ impl<'a, const N: usize> FramePool<'a, N> {
         Ok(())
     }
 
-    fn activate_slot(&mut self, slot_index: usize) -> Result<FrameGrant, FramePoolError> {
+    /// Find the first slot in `state` that can still advance its generation.
+    ///
+    /// A slot at `u64::MAX` is never selected again. Its old grants therefore cannot become
+    /// valid by wrapping. The slot is retired, so its frame is no longer granted by this pool.
+    fn find_slot(&self, state: SlotState) -> Option<(usize, u64)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.state == state)
+            .find_map(|(index, slot)| {
+                slot.generation
+                    .checked_add(1)
+                    .map(|generation| (index, generation))
+            })
+    }
+
+    fn activate_slot(&mut self, slot_index: usize, generation: u64) -> FrameGrant {
         let slot = &mut self.slots[slot_index];
-        let generation = slot
-            .generation
-            .checked_add(1)
-            .ok_or(FramePoolError::GenerationExhausted)?; // coverage-unreachable: reaching it needs 2^64 activations of one slot
         slot.generation = generation;
         slot.state = SlotState::Allocated;
-        Ok(FrameGrant {
+        FrameGrant {
             domain: self.domain,
             slot: slot_index,
             generation,
             start: slot.start,
-        })
+        }
     }
 
     fn next_fresh_frame(&mut self) -> Result<u64, FramePoolError> {

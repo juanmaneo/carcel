@@ -399,3 +399,25 @@ fn allocation_stops_before_a_frame_whose_end_overflows() {
         "the frame whose end would exceed u64::MAX must not be granted"
     );
 }
+
+#[test]
+fn repeated_reuse_never_revalidates_an_earlier_grant() {
+    let mut pool = FramePool::<1>::new(ResourceDomainId::new(11), &MIXED_REGIONS)
+        .expect("valid memory regions should create a frame pool");
+    let mut retired = Vec::new();
+    for _ in 0..8 {
+        let grant = pool
+            .allocate()
+            .expect("the single tracking slot should be reusable after release");
+        for old in &retired {
+            assert_eq!(
+                pool.release(old),
+                Err(FramePoolError::StaleGrant),
+                "an earlier generation of the reused slot must not be releasable"
+            );
+        }
+        pool.release(&grant)
+            .expect("the current grant should be releasable");
+        retired.push(grant);
+    }
+}
