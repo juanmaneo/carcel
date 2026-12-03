@@ -74,3 +74,41 @@ fn register_state_round_trips_through_kvm() {
         sregs.cr0
     );
 }
+
+#[test]
+fn cr3_beyond_physical_address_width_fails_entry() {
+    // Paging with CR3 bit 52 set is accepted by KVM_SET_SREGS, but the hardware rejects the
+    // guest state on VM entry, which KVM reports as a failed entry. The reason value is
+    // host-specific, so only the variant is asserted.
+    let sregs = Sregs {
+        cr0: 0x8000_0011,
+        cr3: 1 << 52,
+        cr4: 0x20,
+        ..common::protected_mode_sregs()
+    };
+    let (_vm, mut vcpu) = common::boot_with_sregs(&[0xf4], &sregs);
+    let exit = vcpu.run().expect("KVM_RUN should report the failed entry");
+    assert!(
+        matches!(exit, Exit::FailEntry { .. }),
+        "a rejected guest state should exit with FailEntry, got {exit:?}"
+    );
+}
+
+#[test]
+fn fetch_outside_guest_memory_exits_with_emulation_internal_error() {
+    /// `KVM_INTERNAL_ERROR_EMULATION` from `<linux/kvm.h>`: KVM could not emulate an instruction.
+    const KVM_INTERNAL_ERROR_EMULATION: u32 = 1;
+    let (_vm, mut vcpu) = common::boot_protected(&[0xf4]);
+    vcpu.set_regs(&common::entry_regs(0x40_0000))
+        .expect("KVM_SET_REGS should accept a rip outside guest RAM");
+    let exit = vcpu
+        .run()
+        .expect("KVM_RUN should report the internal error");
+    assert_eq!(
+        exit,
+        Exit::InternalError {
+            suberror: KVM_INTERNAL_ERROR_EMULATION
+        },
+        "fetching from unmapped guest memory should exit with an emulation internal error"
+    );
+}
