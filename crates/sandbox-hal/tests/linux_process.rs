@@ -8,7 +8,10 @@ use sandbox_hal::{Syscall, deny_child_process_creation, deny_syscalls};
 use std::env;
 use std::io;
 use std::num::NonZeroU16;
-use std::process::{Command, Output};
+use std::{
+    os::unix::process::CommandExt,
+    process::{Command, Output},
+};
 
 const SCENARIO_ENV: &str = "CARCEL_HAL_PROCESS_SCENARIO";
 const CHILD_TEST: &str = "child_entry";
@@ -59,6 +62,26 @@ fn nested_shell_cannot_fork_but_plain_executable_runs() {
     deny_child_process_creation(&mut plain, EPERM);
     let status = plain.status().expect("plain executable should start");
     assert!(status.success(), "a command that does not fork should run");
+}
+
+#[test]
+fn process_policy_pre_exec_callback_exits_before_guest_exec() {
+    let mut command = Command::new("/bin/true");
+    deny_child_process_creation(&mut command, EPERM);
+    // The child exits normally after the policy callback so LLVM can flush that pre-exec path;
+    // an exec would replace the instrumented image before its profile is written.
+    unsafe {
+        command.pre_exec(|| {
+            std::process::exit(0);
+        });
+    }
+    let status = command
+        .status()
+        .expect("the child should reach the post-policy callback");
+    assert!(
+        status.success(),
+        "the child should exit successfully after installing its process policy"
+    );
 }
 
 #[test]
