@@ -21,6 +21,8 @@ use std::{
 pub struct Limits {
     /// Maximum number of file handles open at the same time.
     pub max_open_handles: usize,
+    /// Maximum number of socket connections open at the same time.
+    pub max_sockets: usize,
     /// Maximum size, in bytes, of any single file the sandbox may grow.
     pub max_file_size: u64,
     /// Maximum total bytes the sandbox may write over its lifetime.
@@ -33,6 +35,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_open_handles: 256,
+            max_sockets: 64,
             max_file_size: 16 * 1024 * 1024,
             max_bytes_written: 64 * 1024 * 1024,
             max_operations: 1_000_000,
@@ -50,6 +53,9 @@ pub enum QuotaError {
     /// Every open-handle slot is in use.
     #[error("open handle quota exceeded")]
     OpenHandles,
+    /// Every socket slot is in use.
+    #[error("socket quota exceeded")]
+    Sockets,
     /// The file would grow past the per-file size limit.
     #[error("file size quota exceeded")]
     FileSize,
@@ -71,7 +77,9 @@ impl From<QuotaError> for io::Error {
         // `io::ErrorKind` has no stable quota variant, so the kind is the closest stable match and
         // callers that need the exact violation downcast the source to `QuotaError`.
         let kind = match error {
-            QuotaError::Operations | QuotaError::OpenHandles => io::ErrorKind::Other,
+            QuotaError::Operations | QuotaError::OpenHandles | QuotaError::Sockets => {
+                io::ErrorKind::Other
+            }
             QuotaError::FileSize => io::ErrorKind::FileTooLarge,
             QuotaError::Written => io::ErrorKind::StorageFull,
             QuotaError::Overreport { .. } => io::ErrorKind::InvalidData,
@@ -87,6 +95,7 @@ pub struct Quota(Arc<QuotaInner>);
 #[derive(Debug, Default)]
 struct QuotaInner {
     open: AtomicUsize,
+    sockets: AtomicUsize,
     operations: AtomicU64,
     written: Mutex<u64>,
 }
@@ -118,6 +127,20 @@ impl Quota {
             return Err(QuotaError::OpenHandles);
         }
         Ok(HandlePermit(self.0.clone()))
+    }
+
+    /// Reserves one socket slot. The slot is released when the returned permit is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuotaError::Sockets`] when `limits.max_sockets` sockets are already open.
+    pub fn acquire_socket(&self, limits: &Limits) -> Result<SocketPermit, QuotaError> {
+        let old = self.0.sockets.fetch_add(1, Ordering::AcqRel);
+        if old >= limits.max_sockets {
+            self.0.sockets.fetch_sub(1, Ordering::AcqRel);
+            return Err(QuotaError::Sockets);
+        }
+        Ok(SocketPermit(self.0.clone()))
     }
 
     /// Checks that a file of `size` bytes is within the per-file limit.
@@ -191,5 +214,15 @@ pub struct HandlePermit(Arc<QuotaInner>);
 impl Drop for HandlePermit {
     fn drop(&mut self) {
         self.0.open.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Socket slot reserved by [`Quota::acquire_socket`]. Dropping it releases the slot.
+#[derive(Debug)]
+pub struct SocketPermit(Arc<QuotaInner>);
+
+impl Drop for SocketPermit {
+    fn drop(&mut self) {
+        self.0.sockets.fetch_sub(1, Ordering::AcqRel);
     }
 }

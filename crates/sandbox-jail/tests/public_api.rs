@@ -61,6 +61,58 @@ fn handle_permits_enforce_the_limit_and_release_on_drop() {
 }
 
 #[test]
+fn socket_permits_enforce_the_limit_and_release_on_drop() {
+    let quota = Quota::default();
+    let limits = Limits {
+        max_sockets: 1,
+        ..Limits::default()
+    };
+    let permit = quota
+        .acquire_socket(&limits)
+        .expect("the first socket should be allowed");
+
+    assert_eq!(
+        quota
+            .acquire_socket(&limits)
+            .expect_err("a second socket should exceed the limit"),
+        QuotaError::Sockets,
+        "a second socket should report the socket quota"
+    );
+
+    drop(permit);
+    let replacement = quota
+        .acquire_socket(&limits)
+        .expect("dropping a socket permit should release its slot");
+    drop(replacement);
+}
+
+#[test]
+fn socket_permits_do_not_consume_open_handle_slots() {
+    let quota = Quota::default();
+    let limits = Limits {
+        max_open_handles: 1,
+        max_sockets: 1,
+        ..Limits::default()
+    };
+    let socket = quota
+        .acquire_socket(&limits)
+        .expect("the socket should be allowed");
+    let handle = quota
+        .acquire_handle(&limits)
+        .expect("a socket should not use up the file handle slot");
+    drop((socket, handle));
+}
+
+#[test]
+fn default_limits_allow_sixty_four_sockets() {
+    assert_eq!(
+        Limits::default().max_sockets,
+        64,
+        "the default socket limit should be 64"
+    );
+}
+
+#[test]
 fn file_size_and_written_byte_limits_accept_the_boundary_and_reject_overages() {
     let limits = Limits {
         max_file_size: 4,
@@ -250,6 +302,7 @@ fn quota_errors_convert_to_io_errors_that_keep_the_typed_source() {
     let cases = [
         (QuotaError::Operations, ErrorKind::Other),
         (QuotaError::OpenHandles, ErrorKind::Other),
+        (QuotaError::Sockets, ErrorKind::Other),
         (QuotaError::FileSize, ErrorKind::FileTooLarge),
         (QuotaError::Written, ErrorKind::StorageFull),
         (
