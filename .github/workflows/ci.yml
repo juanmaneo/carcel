@@ -29,13 +29,14 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       # The minivm-vmm boot tests open /dev/kvm, which the runner ships as root:kvm 0660 and the
-      # runner user is not in the kvm group. The runner is ephemeral and runs only this repository's
-      # tests, so the device node is made accessible to all users here.
+      # runner user is not in the kvm group. A udev rule did not change the node on the runner, so the
+      # mode is set directly. The runner is ephemeral and runs only this repository's tests.
       - name: Allow access to KVM
         run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          test -r /dev/kvm && test -w /dev/kvm
+          set -eux
+          sudo chmod 0666 /dev/kvm
+          ls -l /dev/kvm
+          test -r /dev/kvm
+          test -w /dev/kvm
       - name: Run security and coverage gates
         run: cargo xtask ci
