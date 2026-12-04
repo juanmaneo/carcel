@@ -189,20 +189,40 @@ fn guest_cannot_write_through_a_read_only_bind() {
 #[test]
 fn guest_policy_denies_namespace_and_mount_calls() {
     let root = fixture();
-    // `/data` exists in the new root, so a `mount` that reaches the kernel can succeed there. A
-    // denial therefore comes from the seccomp policy and not from a missing mount point.
-    let script = after_start(
-        "if unshare --user true; then printf 'unshare-allowed\\n'; else printf 'unshare-denied:%s\\n' $?; fi; \
-         if mount -t tmpfs tmpfs /data; then printf 'mount-allowed\\n'; else printf 'mount-denied:%s\\n' $?; fi",
+    // Prove namespace setup succeeded separately: an inner unshare denial has similar stderr to
+    // an outer launcher namespace failure.
+    let baseline = run_program_with_env(&root, "/bin/true", &[], None);
+    require_namespaces(&baseline);
+    assert!(baseline.status.success(), "a baseline guest should start");
+    // Each syscall probe is the guest image so checking the process policy does not itself require
+    // the shell to create a child process, which the same policy forbids.
+    let unshare = run_program_with_env(&root, "/usr/bin/unshare", &["--user", "true"], None);
+    // `/data` exists in the new root, so a mount denial comes from seccomp rather than a missing
+    // mount point.
+    let mount = run_program_with_env(
+        &root,
+        "/usr/bin/mount",
+        &["-t", "tmpfs", "tmpfs", "/data"],
+        None,
     );
-    let output = run_sh(&root, &script);
     remove_fixture(&root);
-    require_namespaces(&output);
-    assert_eq!(
-        output.stdout,
-        b"guest-started\nunshare-denied:1\nmount-denied:32\n",
-        "the guest must run and be denied unshare and mount by the seccomp policy; stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+    assert!(
+        !unshare.status.success(),
+        "the guest must be denied unshare by the seccomp policy"
+    );
+    assert!(
+        String::from_utf8_lossy(&unshare.stderr).contains("Operation not permitted"),
+        "unshare must fail with the seccomp denial; stderr: {}",
+        String::from_utf8_lossy(&unshare.stderr)
+    );
+    assert!(
+        !mount.status.success(),
+        "the guest must be denied mount by the seccomp policy"
+    );
+    assert!(
+        String::from_utf8_lossy(&mount.stderr).contains("permission denied"),
+        "mount must fail with the seccomp denial; stderr: {}",
+        String::from_utf8_lossy(&mount.stderr)
     );
 }
 
