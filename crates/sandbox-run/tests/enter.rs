@@ -61,6 +61,9 @@ const DONE_PREFIX: &str = "scenario-ok:";
 const EPERM: NonZeroU16 = NonZeroU16::MIN;
 const GUEST_THREAD_ENV: &str = "CARCEL_ENTER_GUEST_THREAD";
 const GUEST_THREAD_MARKER: &str = "guest-thread-ok";
+/// Printed by a nested guest shell, which exists only if the outer shell could fork.
+const NESTED_SHELL_MARKER: &str = "nested-shell-ran";
+const NESTED_SHELL_SCRIPT: &str = "sh -c 'echo nested-shell-ran'; true";
 
 /// Failures of the child entry point. Each one means the scenario did not run as the parent
 /// expects, so the child exits non-zero and the parent test fails.
@@ -258,7 +261,7 @@ fn child_guest_tool(
 
 fn child_guest_fork_denied(base: &Path) -> Result<(), ChildError> {
     let mut guest = Command::new("/bin/sh");
-    guest.args(["-c", "sh -c true; true"]);
+    guest.args(["-c", NESTED_SHELL_SCRIPT]);
     let status =
         enter(&system_plan(base, None)?, &base.join("root"), guest).map_err(ChildError::Enter)?;
     assert!(
@@ -428,10 +431,13 @@ fn guest_policy_denies_fork_with_eperm() {
         fixture.path(),
     );
     assert_scenario_ran("guest_fork_denied", &output);
+    // The guest's stdout flows into the scenario output, so the nested shell's marker would show
+    // here if the fork had succeeded. The shell's message is not compared because shells word a
+    // failed fork differently (dash: "Cannot fork").
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
-        "the guest fork should report EPERM; stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+        !String::from_utf8_lossy(&output.stdout).contains(NESTED_SHELL_MARKER),
+        "the nested guest shell must not run; stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
