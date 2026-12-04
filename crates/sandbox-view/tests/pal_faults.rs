@@ -1,5 +1,5 @@
-use sandbox_fake_pal::{FakeDir, FakeFile, FakePal};
-use sandbox_jail::Limits;
+use sandbox_fake_pal::{FakeDir, FakeFile, FakePal, FakeSocket};
+use sandbox_jail::{Limits, NetworkPolicy};
 use sandbox_pal::Pal;
 use sandbox_types::{
     Credentials, Metadata, NodeKind, ObjectId, OpenOptions, PalSeekFrom, Stat, VirtualGid,
@@ -8,6 +8,7 @@ use sandbox_types::{
 use sandbox_view::Sandbox;
 use std::{
     io,
+    net::SocketAddr,
     time::{Duration, SystemTime},
 };
 
@@ -17,6 +18,10 @@ enum Fault {
     Write,
     ZeroWrite,
     OverReport,
+    Send,
+    SendOverReport,
+    Recv,
+    RecvOverReport,
 }
 
 /// Test-only PAL decorator. It forwards every call to the fake PAL and fails
@@ -54,6 +59,7 @@ impl FaultyPal {
 impl Pal for FaultyPal {
     type File = FakeFile;
     type Dir = FakeDir;
+    type Socket = FakeSocket;
 
     fn root_dir(&self) -> io::Result<Self::Dir> {
         self.inner.root_dir()
@@ -122,6 +128,23 @@ impl Pal for FaultyPal {
     }
     fn random(&self, out: &mut [u8]) -> io::Result<()> {
         self.inner.random(out)
+    }
+    fn connect(&self, addr: SocketAddr) -> io::Result<Self::Socket> {
+        self.inner.connect(addr)
+    }
+    fn send(&self, socket: &Self::Socket, buf: &[u8]) -> io::Result<usize> {
+        self.check(Fault::Send, "send")?;
+        if self.fault == Some(Fault::SendOverReport) {
+            return Ok(buf.len() + 1);
+        }
+        self.inner.send(socket, buf)
+    }
+    fn recv(&self, socket: &Self::Socket, buf: &mut [u8]) -> io::Result<usize> {
+        self.check(Fault::Recv, "recv")?;
+        if self.fault == Some(Fault::RecvOverReport) {
+            return Ok(buf.len() + 1);
+        }
+        self.inner.recv(socket, buf)
     }
 }
 
@@ -282,5 +305,90 @@ fn write_all_rejects_pal_progress_beyond_the_buffer() {
         error.kind(),
         io::ErrorKind::InvalidData,
         "a PAL count above the remaining length should be reported as InvalidData"
+    );
+}
+
+fn peer() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 7))
+}
+
+fn faulty_network_sandbox(fault: Fault) -> Sandbox<FaultyPal> {
+    let fake = FakePal::new();
+    fake.listen(peer(), b"reply");
+    Sandbox::new(
+        FaultyPal::failing_on(fake, fault),
+        Credentials {
+            uid: VirtualUid(1000),
+            gid: VirtualGid(1000),
+        },
+        Limits::default(),
+    )
+    .expect("sandbox should open the faulty PAL root")
+    .with_network(NetworkPolicy::default().allow(peer()))
+}
+
+#[test]
+fn send_propagates_pal_send_failure() {
+    let view = faulty_network_sandbox(Fault::Send);
+    let socket = view
+        .connect(peer())
+        .expect("connect should succeed because the injected fault only affects send");
+    let error = view
+        .send(&socket, b"ping")
+        .expect_err("send should fail when the PAL send fails");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::TimedOut,
+        "the PAL send error kind should reach the caller unchanged"
+    );
+}
+
+#[test]
+fn recv_propagates_pal_recv_failure() {
+    let view = faulty_network_sandbox(Fault::Recv);
+    let socket = view
+        .connect(peer())
+        .expect("connect should succeed because the injected fault only affects recv");
+    let mut buf = [0u8; 4];
+    let error = view
+        .recv(&socket, &mut buf)
+        .expect_err("recv should fail when the PAL recv fails");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::TimedOut,
+        "the PAL recv error kind should reach the caller unchanged"
+    );
+}
+
+#[test]
+fn send_rejects_pal_progress_beyond_the_buffer() {
+    let view = faulty_network_sandbox(Fault::SendOverReport);
+    let socket = view
+        .connect(peer())
+        .expect("connect should succeed because the injected fault only affects send");
+    let error = view
+        .send(&socket, b"ping")
+        .expect_err("send should reject a PAL count larger than the buffer");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::InvalidData,
+        "a PAL send count above the buffer length should be reported as InvalidData"
+    );
+}
+
+#[test]
+fn recv_rejects_pal_progress_beyond_the_buffer() {
+    let view = faulty_network_sandbox(Fault::RecvOverReport);
+    let socket = view
+        .connect(peer())
+        .expect("connect should succeed because the injected fault only affects recv");
+    let mut buf = [0u8; 4];
+    let error = view
+        .recv(&socket, &mut buf)
+        .expect_err("recv should reject a PAL count larger than the buffer");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::InvalidData,
+        "a PAL recv count above the buffer length should be reported as InvalidData"
     );
 }

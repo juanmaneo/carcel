@@ -7,7 +7,7 @@ use sandbox_types::{
     VirtualMode, VirtualPath, VirtualUid,
 };
 use sandbox_view::Sandbox;
-use std::{collections::HashSet, io, time::Duration, time::SystemTime};
+use std::{collections::HashSet, io, net::SocketAddr, time::Duration, time::SystemTime};
 
 /// Delegates every call to a [`FakePal`] except `write`, which claims `extra` more bytes than
 /// were offered. Models a host PAL that breaks its contract.
@@ -20,6 +20,7 @@ struct OverReportingPal {
 impl Pal for OverReportingPal {
     type File = <FakePal as Pal>::File;
     type Dir = <FakePal as Pal>::Dir;
+    type Socket = <FakePal as Pal>::Socket;
 
     fn root_dir(&self) -> io::Result<Self::Dir> {
         self.inner.root_dir()
@@ -98,6 +99,18 @@ impl Pal for OverReportingPal {
 
     fn random(&self, out: &mut [u8]) -> io::Result<()> {
         self.inner.random(out)
+    }
+
+    fn connect(&self, addr: SocketAddr) -> io::Result<Self::Socket> {
+        self.inner.connect(addr)
+    }
+
+    fn send(&self, socket: &Self::Socket, buf: &[u8]) -> io::Result<usize> {
+        self.inner.send(socket, buf)
+    }
+
+    fn recv(&self, socket: &Self::Socket, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.recv(socket, buf)
     }
 }
 

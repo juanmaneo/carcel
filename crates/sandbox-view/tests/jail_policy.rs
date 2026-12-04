@@ -44,12 +44,20 @@ fn a_default_sandbox_denies_every_connection_without_calling_the_pal() {
 
 #[test]
 fn an_allowlisted_destination_is_accepted_and_others_are_denied() {
+    let pal = FakePal::new();
+    pal.listen(addr("127.0.0.1:8080"), b"");
     let network = NetworkPolicy::default().allow(addr("127.0.0.1:8080"));
-    let sandbox = sandbox(FakePal::new()).with_network(network);
+    let sandbox = sandbox(pal.clone()).with_network(network);
+    let before = pal.call_count();
 
     sandbox
         .connect(addr("127.0.0.1:8080"))
         .expect("the allowlisted destination should be accepted");
+    assert_eq!(
+        pal.call_count(),
+        before + 1,
+        "an allowed connection should reach the PAL exactly once"
+    );
     let error = sandbox
         .connect(addr("127.0.0.1:8081"))
         .expect_err("a different port should not match the allowlist");
@@ -57,6 +65,11 @@ fn an_allowlisted_destination_is_accepted_and_others_are_denied() {
         error.kind(),
         ErrorKind::PermissionDenied,
         "a non-allowlisted destination should report PermissionDenied"
+    );
+    assert_eq!(
+        pal.call_count(),
+        before + 1,
+        "a denied connection must never reach the PAL"
     );
 }
 
@@ -129,11 +142,13 @@ fn exhausted_operation_quota_denies_sleep_before_the_pal() {
 
 #[test]
 fn network_checks_consume_the_operation_quota() {
+    let pal = FakePal::new();
+    pal.listen(addr("127.0.0.1:9"), b"");
     let limits = Limits {
         max_operations: 1,
         ..Limits::default()
     };
-    let sandbox = Sandbox::new(FakePal::new(), credentials(), limits)
+    let sandbox = Sandbox::new(pal, credentials(), limits)
         .expect("sandbox root")
         .with_network(NetworkPolicy::default().allow(addr("127.0.0.1:9")));
 

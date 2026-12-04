@@ -1,4 +1,4 @@
-use sandbox_fake_pal::{FakeDir, FakeFile, FakePal};
+use sandbox_fake_pal::{FakeDir, FakeFile, FakePal, FakeSocket};
 use sandbox_jail::Limits;
 use sandbox_pal::Pal;
 use sandbox_types::{
@@ -9,6 +9,7 @@ use sandbox_view::{Sandbox, SandboxFile};
 use std::{
     collections::VecDeque,
     io,
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
@@ -32,6 +33,7 @@ struct ScriptedPal {
 impl Pal for ScriptedPal {
     type File = FakeFile;
     type Dir = FakeDir;
+    type Socket = FakeSocket;
 
     fn root_dir(&self) -> io::Result<Self::Dir> {
         self.inner.root_dir()
@@ -104,6 +106,15 @@ impl Pal for ScriptedPal {
     }
     fn random(&self, out: &mut [u8]) -> io::Result<()> {
         self.inner.random(out)
+    }
+    fn connect(&self, addr: SocketAddr) -> io::Result<Self::Socket> {
+        self.inner.connect(addr)
+    }
+    fn send(&self, socket: &Self::Socket, buf: &[u8]) -> io::Result<usize> {
+        self.inner.send(socket, buf)
+    }
+    fn recv(&self, socket: &Self::Socket, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.recv(socket, buf)
     }
 }
 

@@ -1,5 +1,6 @@
-use sandbox_jail::HandlePermit;
-use sandbox_jail::{Limits, NetworkPolicy, Quota, QuotaError, SleepPolicy};
+use sandbox_jail::{
+    HandlePermit, Limits, NetworkPolicy, Quota, QuotaError, SleepPolicy, SocketPermit,
+};
 use sandbox_pal::Pal;
 use sandbox_perm::check;
 use sandbox_types::{
@@ -155,6 +156,21 @@ impl<F> fmt::Debug for SandboxFile<F> {
     }
 }
 
+/// A connection capability usable only through the sandbox that connected it.
+/// Dropping it closes the connection and releases its socket slot.
+pub struct SandboxSocket<S> {
+    // Declared before `_permit` so the connection closes before its slot is released.
+    inner: S,
+    identity: Arc<()>,
+    _permit: SocketPermit,
+}
+
+impl<S> fmt::Debug for SandboxSocket<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxSocket").finish_non_exhaustive()
+    }
+}
+
 /// Why [`Sandbox::chroot`] refused to re-root the view. The view is unchanged on error.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -238,17 +254,55 @@ impl<P: Pal> Sandbox<P> {
         self
     }
 
-    /// Checks the network policy for a connection to `addr`. Each check consumes one operation.
-    ///
-    /// Socket I/O is not yet available through the PAL, so a permitted connection only
-    /// records the decision.
+    /// Opens a connection to `addr` when the network policy allows it. The connection holds one
+    /// socket slot until the returned [`SandboxSocket`] is dropped.
     ///
     /// # Errors
-    /// Returns [`io::ErrorKind::PermissionDenied`] when `addr` is not allowlisted, or the
-    /// operation quota error when the lifetime operation budget is spent.
-    pub fn connect(&self, addr: SocketAddr) -> io::Result<()> {
+    /// Returns [`io::ErrorKind::PermissionDenied`] when `addr` is not allowlisted, before the
+    /// socket quota is checked or the PAL is called. The operation quota and socket quota errors
+    /// are returned when their budgets are spent. A PAL connect failure is propagated and releases
+    /// the socket slot it reserved.
+    pub fn connect(&self, addr: SocketAddr) -> io::Result<SandboxSocket<P::Socket>> {
         self.quota.check_operation(&self.limits)?;
-        self.network.check_connect(addr).map_err(io::Error::from)
+        self.network.check_connect(addr).map_err(io::Error::from)?;
+        let permit = self.quota.acquire_socket(&self.limits)?;
+        let inner = self.pal.connect(addr)?;
+        Ok(SandboxSocket {
+            inner,
+            identity: Arc::clone(&self.identity),
+            _permit: permit,
+        })
+    }
+
+    /// Sends bytes on a socket connected by this sandbox. Returns how many bytes the PAL accepted.
+    ///
+    /// # Errors
+    /// Foreign sockets return [`io::ErrorKind::PermissionDenied`] before quota accounting or any
+    /// PAL call. Operation quota and PAL failures are propagated. A PAL that reports more bytes
+    /// than `buf` holds returns [`io::ErrorKind::InvalidData`].
+    pub fn send(&self, socket: &SandboxSocket<P::Socket>, buf: &[u8]) -> io::Result<usize> {
+        if !Arc::ptr_eq(&self.identity, &socket.identity) {
+            return Err(denied());
+        }
+        self.quota.check_operation(&self.limits)?;
+        let sent = self.pal.send(&socket.inner, buf)?;
+        checked_count(sent, buf.len())
+    }
+
+    /// Receives bytes from a socket connected by this sandbox into `buf`. Returns how many bytes
+    /// were written, where 0 means the peer closed the connection.
+    ///
+    /// # Errors
+    /// Foreign sockets return [`io::ErrorKind::PermissionDenied`] before quota accounting or any
+    /// PAL call. Operation quota and PAL failures are propagated. A PAL that reports more bytes
+    /// than `buf` holds returns [`io::ErrorKind::InvalidData`].
+    pub fn recv(&self, socket: &SandboxSocket<P::Socket>, buf: &mut [u8]) -> io::Result<usize> {
+        if !Arc::ptr_eq(&self.identity, &socket.identity) {
+            return Err(denied());
+        }
+        self.quota.check_operation(&self.limits)?;
+        let received = self.pal.recv(&socket.inner, buf)?;
+        checked_count(received, buf.len())
     }
 
     /// Sleeps for `duration` through the PAL when the sleep policy permits it.
@@ -605,6 +659,17 @@ const _: () = assert!(usize::BITS == 64);
 /// Widens a buffer length or PAL count to the 64-bit quota arithmetic.
 fn byte_count(len: usize) -> u64 {
     len as u64
+}
+
+/// Rejects a PAL count above the buffer length, so callers can slice by the returned count.
+fn checked_count(count: usize, len: usize) -> io::Result<usize> {
+    if count > len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PAL reported more bytes than the buffer holds",
+        ));
+    }
+    Ok(count)
 }
 
 /// Expresses `components` relative to `target`, or returns `None` when it lies outside `target`.
