@@ -173,14 +173,6 @@ pub enum ChrootError {
     Pal(#[source] io::Error),
 }
 
-/// The PAL claimed progress beyond the buffer it was given.
-#[derive(Debug, thiserror::Error)]
-#[error("PAL reported {written} bytes written for a {requested}-byte write")]
-struct OverReported {
-    requested: usize,
-    written: usize,
-}
-
 /// A policy-enforcing view of the filesystem exposed by a PAL.
 ///
 /// Every handle and path goes through the PAL handles held by the view and is checked against
@@ -199,9 +191,6 @@ pub struct Sandbox<P: Pal> {
     credentials: Credentials,
     limits: Limits,
     quota: Quota,
-    // `Quota` cannot refund a charge, so the lifetime write total lives here and only the bytes
-    // the PAL accepted are added to it.
-    bytes_written: Mutex<u64>,
     network: NetworkPolicy,
     sleep_policy: SleepPolicy,
 }
@@ -229,7 +218,6 @@ impl<P: Pal> Sandbox<P> {
             credentials,
             limits,
             quota: Quota::default(),
-            bytes_written: Mutex::new(0),
             // Fail closed: a sandbox without explicit policy has no network and no sleeps.
             network: NetworkPolicy::default(),
             sleep_policy: SleepPolicy::new(Duration::ZERO),
@@ -499,25 +487,13 @@ impl<P: Pal> Sandbox<P> {
         let current = *lock_unpoisoned(&file.size);
         Quota::check_file_size(current.saturating_add(requested), &self.limits)?;
         // Held across the PAL call so that concurrent writes cannot both pass the budget check.
-        let mut written_total = lock_unpoisoned(&self.bytes_written);
-        let budget_left = self.limits.max_bytes_written.saturating_sub(*written_total);
-        if requested > budget_left {
-            return Err(QuotaError::Written.into());
-        }
+        let reservation = self.quota.reserve_write(requested, &self.limits)?;
         let written = self.pal.write(&file.inner, buf)?;
-        // Checked before any update, so callers can rely on `written <= buf.len()`.
-        if written > buf.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                OverReported {
-                    requested: buf.len(),
-                    written,
-                },
-            ));
-        }
         let written_bytes = byte_count(written);
+        // Rejects a PAL that claims more bytes than `buf` holds before the size or budget changes,
+        // so callers can rely on `written <= buf.len()`.
+        reservation.commit(written_bytes)?;
         *lock_unpoisoned(&file.size) = current.saturating_add(written_bytes);
-        *written_total = written_total.saturating_add(written_bytes);
         Ok(written)
     }
 
