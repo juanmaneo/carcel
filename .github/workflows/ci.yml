@@ -19,5 +19,14 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
+      # Ubuntu 24.04 runners set AppArmor's unprivileged user-namespace restriction, which
+      # denies the namespace-based launcher tests a uid map. The runner is ephemeral and runs only
+      # this repository's tests, so the restriction is disabled here; the key is absent on other
+      # kernels, where nothing needs to change.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Run security and coverage gates
         run: cargo xtask ci
