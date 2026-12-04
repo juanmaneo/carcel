@@ -132,13 +132,14 @@ fn entry_point_comes_from_the_pvh_note_not_the_elf_header() {
 }
 
 #[test]
-fn default_config_has_16_mib_and_a_1000_exit_budget() {
+fn default_config_has_16_mib_1000_exits_and_a_64_kib_console_budget() {
     assert_eq!(
         BootConfig::default(),
         BootConfig {
             memory_bytes: MEMORY_BYTES,
             max_exits: 1000,
+            max_console_bytes: 64 * 1024,
         },
-        "the default boot config should be 16 MiB of RAM and 1000 exits"
+        "the default boot config should bound RAM, exits, and collected console output"
     );
 }

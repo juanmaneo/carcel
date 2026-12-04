@@ -6,7 +6,7 @@ mod common;
 
 use std::error::Error;
 
-use common::{LOAD_ADDRESS, elf_image, pvh_image};
+use common::{LOAD_ADDRESS, echo_eax, elf_image, pvh_image};
 use minivm::ElfError;
 use minivm_vmm::{BootConfig, VmmError, boot_pvh};
 use sandbox_hal::kvm::{Exit, KvmError, Request};
@@ -142,6 +142,21 @@ fn bss_past_the_end_of_guest_ram_is_rejected() {
                 if *address == u64::from(LOAD_ADDRESS) + 1
         ),
         "the bss zeroing should fail with GuestRange just after the code, got {error:?}"
+    );
+}
+
+#[test]
+fn guest_console_output_exceeding_the_budget_fails_with_the_typed_limit() {
+    let image = pvh_image(&echo_eax(&[0xb8, 0x78, 0x56, 0x34, 0x12]), 0);
+    let config = BootConfig {
+        max_console_bytes: 3,
+        ..BootConfig::default()
+    };
+    let error = boot_pvh(&image, &config)
+        .expect_err("console output above the configured budget should stop the guest");
+    assert!(
+        matches!(&error, VmmError::ConsoleLimit { limit: 3 }),
+        "the guest should fail with ConsoleLimit at three bytes, got {error:?}"
     );
 }
 

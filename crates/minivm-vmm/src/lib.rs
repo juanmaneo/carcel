@@ -18,6 +18,7 @@ use pvh::START_INFO_GPA;
 const CONSOLE_PORT: u16 = 0xE9;
 const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_EXITS: u64 = 1000;
+const DEFAULT_MAX_CONSOLE_BYTES: usize = 64 * 1024;
 
 const _: () = assert!(
     usize::BITS <= u64::BITS,
@@ -32,6 +33,8 @@ pub struct BootConfig {
     pub memory_bytes: usize,
     /// The most vCPU exits served before the boot fails with [`VmmError::ExitLimit`].
     pub max_exits: u64,
+    /// The most debug-console bytes collected before the boot fails with [`VmmError::ConsoleLimit`].
+    pub max_console_bytes: usize,
 }
 
 impl Default for BootConfig {
@@ -40,6 +43,7 @@ impl Default for BootConfig {
         Self {
             memory_bytes: DEFAULT_MEMORY_BYTES,
             max_exits: DEFAULT_MAX_EXITS,
+            max_console_bytes: DEFAULT_MAX_CONSOLE_BYTES,
         }
     }
 }
@@ -77,7 +81,8 @@ impl Halted {
 /// size. Returns [`VmmError::OverlapsStartInfo`] when a load segment overlaps the start-info
 /// block, and [`VmmError::GuestWrite`] when a segment or the start-info block does not fit in
 /// guest RAM. Returns [`VmmError::ExitLimit`] when the guest does not halt within
-/// `config.max_exits` exits, and [`VmmError::UnexpectedExit`] for any exit other than a console
+/// `config.max_exits` exits, [`VmmError::ConsoleLimit`] when console output exceeds
+/// `config.max_console_bytes`, and [`VmmError::UnexpectedExit`] for any exit other than a console
 /// write or `hlt`.
 pub fn boot_pvh(image: &[u8], config: &BootConfig) -> Result<Halted, VmmError> {
     let elf = ElfImage::parse(image).map_err(VmmError::Elf)?;
@@ -97,7 +102,7 @@ pub fn boot_pvh(image: &[u8], config: &BootConfig) -> Result<Halted, VmmError> {
     let mut vcpu = vm.create_vcpu(0)?;
     vcpu.set_sregs(&pvh::entry_sregs())?;
     vcpu.set_regs(&pvh::entry_regs(entry))?;
-    run_until_halt(&mut vcpu, config.max_exits)
+    run_until_halt(&mut vcpu, config.max_exits, config.max_console_bytes)
 }
 
 fn load_segments(vm: &mut Vm, elf: &ElfImage<'_>) -> Result<(), VmmError> {
@@ -123,7 +128,11 @@ fn load_segments(vm: &mut Vm, elf: &ElfImage<'_>) -> Result<(), VmmError> {
     Ok(())
 }
 
-fn run_until_halt(vcpu: &mut Vcpu, max_exits: u64) -> Result<Halted, VmmError> {
+fn run_until_halt(
+    vcpu: &mut Vcpu,
+    max_exits: u64,
+    max_console_bytes: usize,
+) -> Result<Halted, VmmError> {
     let mut console = Vec::new();
     let mut exits: u64 = 0;
     loop {
@@ -137,7 +146,15 @@ fn run_until_halt(vcpu: &mut Vcpu, max_exits: u64) -> Result<Halted, VmmError> {
                 port: CONSOLE_PORT,
                 data,
                 ..
-            } => console.extend_from_slice(&data),
+            } => {
+                let remaining_bytes = max_console_bytes.saturating_sub(console.len());
+                if data.len() > remaining_bytes {
+                    return Err(VmmError::ConsoleLimit {
+                        limit: max_console_bytes,
+                    });
+                }
+                console.extend_from_slice(&data);
+            }
             Exit::Hlt => return Ok(Halted { console, exits }),
             other => return Err(VmmError::UnexpectedExit { exit: other }),
         }
@@ -170,6 +187,9 @@ pub enum VmmError {
     /// The guest did not halt within `limit` vCPU exits.
     #[error("guest did not halt within {limit} vCPU exits")]
     ExitLimit { limit: u64 },
+    /// The guest exceeded the configured debug-console byte budget.
+    #[error("guest debug-console output exceeded the {limit}-byte limit")]
+    ConsoleLimit { limit: usize },
     /// The guest made an exit that the monitor does not serve.
     #[error("guest made an unexpected vCPU exit: {exit:?}")]
     UnexpectedExit { exit: Exit },
