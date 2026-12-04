@@ -45,6 +45,13 @@ fn after_start(script: &str) -> String {
     format!("printf 'guest-started\\n'; {script}")
 }
 
+/// Reads `path` with the shell's `read` builtin. Guests may not fork, so an external command such
+/// as `cat` fails under a shell that forks for it (dash), and the test would pass for the wrong
+/// reason.
+fn read_with_builtin(path: &str) -> String {
+    format!("IFS= read -r line < {path} && printf '%s\\n' \"$line\"")
+}
+
 /// Runs `carcel run` with the bind directives, the system directories, and `script` under
 /// `/bin/sh`.
 fn run_sh(root: &Path, script: &str) -> Output {
@@ -129,7 +136,7 @@ fn is_namespace_denied(output: &Output) -> bool {
 #[test]
 fn guest_reads_a_read_only_bind() {
     let root = fixture();
-    let output = run_sh(&root, &after_start("cat /data/message"));
+    let output = run_sh(&root, &after_start(&read_with_builtin("/data/message")));
     remove_fixture(&root);
     require_namespaces(&output);
     assert!(
@@ -147,12 +154,20 @@ fn guest_reads_a_read_only_bind() {
 fn guest_cannot_see_host_paths_outside_the_binds() {
     let root = fixture();
     let host_path = root.join("secret/token");
-    let output = run_sh(&root, &after_start(&format!("cat {}", host_path.display())));
+    let output = run_sh(
+        &root,
+        &after_start(&read_with_builtin(&host_path.display().to_string())),
+    );
     remove_fixture(&root);
     require_namespaces(&output);
     assert!(
         !output.status.success(),
         "the guest should not read a host path that was not bound"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("No such file"),
+        "the unbound path should be missing in the guest view; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
         output.stdout, GUEST_STARTED,
@@ -165,15 +180,20 @@ fn guest_cannot_traverse_above_the_new_root() {
     let root = fixture();
     let host_path = root.join("secret/token");
     let script = format!(
-        "cat /../../{}",
+        "/../../{}",
         host_path.display().to_string().trim_start_matches('/')
     );
-    let output = run_sh(&root, &after_start(&script));
+    let output = run_sh(&root, &after_start(&read_with_builtin(&script)));
     remove_fixture(&root);
     require_namespaces(&output);
     assert!(
         !output.status.success(),
         "traversal with `..` should not reach the host tree"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("No such file"),
+        "traversal should resolve inside the new root and miss the host file; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
         output.stdout, GUEST_STARTED,
@@ -191,6 +211,11 @@ fn guest_cannot_write_through_a_read_only_bind() {
     assert!(
         !output.status.success(),
         "a write through a read-only bind should fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Read-only file system"),
+        "the write should be refused by the read-only bind; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
         output.stdout, GUEST_STARTED,
