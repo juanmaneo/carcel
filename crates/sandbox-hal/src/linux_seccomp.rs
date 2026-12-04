@@ -17,6 +17,8 @@ compile_error!(
 
 use std::io;
 use std::num::NonZeroU16;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 
 /// System calls that [`deny_syscalls`] can block. Each variant is the call named after it in
 /// `syscalls(2)`.
@@ -202,6 +204,54 @@ pub fn deny_ioctl(request: u32, errno: NonZeroU16) -> io::Result<()> {
     install_denial(&mut ioctl_program(request, errno))
 }
 
+/// Restricts a command's child before it executes its image.
+///
+/// Fork, vfork and non-thread clone return `errno`; clone3 returns ENOSYS so glibc can
+/// fall back to clone. Thread clones with namespace flags are also denied. The restriction
+/// persists across exec, but execve and execveat remain allowed: the guest can replace its
+/// image with another executable in its filesystem view. Runtimes that do not fall back from
+/// clone3 may not be able to create threads.
+///
+/// # Errors
+///
+/// This function performs no fallible work. Errors installing the filter are reported by the
+/// subsequent command spawn.
+pub fn deny_child_process_creation(command: &mut Command, errno: NonZeroU16) {
+    let mut program = process_program(errno);
+    // SAFETY: The program is built before fork and contains only plain data. The hook only
+    // sets no_new_privs and installs that fixed-size program; its successful path allocates
+    // nothing and takes no locks. The fixed program fits the filter length field. Standard
+    // Command has no safe hook between fork and exec, and filtering the parent would prevent
+    // it from spawning the guest.
+    unsafe { command.pre_exec(move || install_denial(&mut program)) };
+}
+
+fn process_program(errno: NonZeroU16) -> Vec<libc::sock_filter> {
+    let deny = libc::SECCOMP_RET_ERRNO | u32::from(errno.get());
+    let mut program = prologue(deny);
+    #[cfg(target_arch = "x86_64")]
+    program.extend([
+        jump(BPF_JEQ_K, libc::SYS_fork as u32, 0, 1),
+        statement(BPF_RET_K, deny),
+        jump(BPF_JEQ_K, libc::SYS_vfork as u32, 0, 1),
+        statement(BPF_RET_K, deny),
+    ]);
+    program.extend([
+        jump(BPF_JEQ_K, libc::SYS_clone3 as u32, 0, 1),
+        statement(BPF_RET_K, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
+        jump(BPF_JEQ_K, libc::SYS_clone as u32, 0, 7),
+        statement(BPF_LD_W_ABS, 16),
+        jump(BPF_JSET_K, 0x0001_0000, 0, 3),
+        jump(BPF_JSET_K, 0x7e02_0080, 2, 0),
+        statement(BPF_LD_W_ABS, 20),
+        jump(BPF_JEQ_K, 0, 1, 0),
+        statement(BPF_RET_K, deny),
+        statement(BPF_RET_K, libc::SECCOMP_RET_ALLOW),
+        statement(BPF_RET_K, libc::SECCOMP_RET_ALLOW),
+    ]);
+    program
+}
+
 /// Sets `no_new_privs` and installs `program` as the calling thread's filter.
 fn install_denial(program: &mut [libc::sock_filter]) -> io::Result<()> {
     rustix::thread::set_no_new_privs(true)
@@ -299,6 +349,7 @@ const KEXEC_FILE_LOAD: u32 = 294;
 
 const BPF_LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
 const BPF_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+const BPF_JSET_K: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
 #[cfg(target_arch = "x86_64")]
 const BPF_JGE_K: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
 const BPF_RET_K: u16 = 0x06; // BPF_RET | BPF_K

@@ -21,7 +21,7 @@ mod macos_x86_64;
 pub use linux::close_inherited_descriptors;
 
 #[cfg(target_os = "linux")]
-pub use linux_seccomp::{Syscall, deny_ioctl, deny_syscalls};
+pub use linux_seccomp::{Syscall, deny_child_process_creation, deny_ioctl, deny_syscalls};
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub use macos_x86_64::{TeardownError, Vcpu, Vm};
