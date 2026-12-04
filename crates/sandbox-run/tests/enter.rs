@@ -13,7 +13,7 @@ use std::env::{self, VarError};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU64};
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -225,13 +225,16 @@ fn child_missing_guest(base: &Path) -> Result<(), ChildError> {
 }
 
 /// Creates a root containing the system binaries used by direct guest commands.
-fn system_plan(base: &Path) -> Result<Plan, ChildError> {
+fn system_plan(base: &Path, max_open_files: Option<NonZeroU64>) -> Result<Plan, ChildError> {
     let mut builder = PlanBuilder::new();
     for system_dir in ["/usr", "/bin", "/lib", "/lib64"] {
         builder.read_only_bind(system_dir, system_dir)?;
     }
     builder.bind(base.join("rw"), "/rw")?;
     add_profile_directory(&mut builder)?;
+    if let Some(limit) = max_open_files {
+        builder.max_open_files(limit);
+    }
     Ok(builder.build()?)
 }
 
@@ -244,7 +247,7 @@ fn child_guest_tool(
     let mut guest = Command::new(program);
     guest.args(arguments);
     let status =
-        enter(&system_plan(base)?, &base.join("root"), guest).map_err(ChildError::Enter)?;
+        enter(&system_plan(base, None)?, &base.join("root"), guest).map_err(ChildError::Enter)?;
     assert_eq!(
         status.code(),
         Some(expected_code),
@@ -257,7 +260,7 @@ fn child_guest_fork_denied(base: &Path) -> Result<(), ChildError> {
     let mut guest = Command::new("/bin/sh");
     guest.args(["-c", "sh -c true; true"]);
     let status =
-        enter(&system_plan(base)?, &base.join("root"), guest).map_err(ChildError::Enter)?;
+        enter(&system_plan(base, None)?, &base.join("root"), guest).map_err(ChildError::Enter)?;
     assert!(
         !status.success(),
         "guest shell must fail when fork is denied"
@@ -267,12 +270,24 @@ fn child_guest_fork_denied(base: &Path) -> Result<(), ChildError> {
 
 fn child_guest_plain_command(base: &Path) -> Result<(), ChildError> {
     let status = enter(
-        &system_plan(base)?,
+        &system_plan(base, None)?,
         &base.join("root"),
         Command::new("/bin/true"),
     )
     .map_err(ChildError::Enter)?;
     assert!(status.success(), "plain guest command should run");
+    Ok(())
+}
+
+fn child_guest_open_file_limit(base: &Path) -> Result<(), ChildError> {
+    let plan = system_plan(base, Some(NonZeroU64::new(64).expect("64 is non-zero")))?;
+    let mut guest = Command::new("/bin/sh");
+    guest.args(["-c", "ulimit -n > /rw/open-limit"]);
+    let status = enter(&plan, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    assert!(
+        status.success(),
+        "guest should run with its configured descriptor limit"
+    );
     Ok(())
 }
 
@@ -385,6 +400,11 @@ fn denied_prctl_fails_the_policy_step() {
 }
 
 #[test]
+fn denied_prlimit64_fails_the_resource_limit_step() {
+    run_scenario("deny_prlimit64");
+}
+
+#[test]
 fn missing_guest_is_a_guest_start_error() {
     run_scenario("missing_guest");
 }
@@ -418,6 +438,18 @@ fn guest_policy_denies_fork_with_eperm() {
 #[test]
 fn guest_policy_allows_a_plain_command() {
     run_scenario("guest_plain");
+}
+
+#[test]
+fn guest_inherits_the_configured_open_file_limit() {
+    let fixture = run_scenario("guest_open_file_limit");
+    let observed = fs::read_to_string(fixture.path().join("rw/open-limit"))
+        .expect("the guest should write its open-file limit through the writable bind");
+    assert_eq!(
+        observed.trim(),
+        "64",
+        "the guest should inherit the configured soft open-file limit"
+    );
 }
 
 #[test]
@@ -507,6 +539,19 @@ fn child_entry() -> Result<(), ChildError> {
         "deny_prctl" => {
             child_deny_then_enter(&base, Syscall::Prctl, "install the guest seccomp policy")?
         }
+        "deny_prlimit64" => {
+            deny_syscalls(&[Syscall::Prlimit64], EPERM)?;
+            let mut builder = PlanBuilder::new();
+            builder.bind(base.join("ro"), "/data")?;
+            builder.max_open_files(NonZeroU64::new(64).expect("64 is non-zero"));
+            add_profile_directory(&mut builder)?;
+            child_expect_enter_failure(
+                &builder.build()?,
+                &base.join("root"),
+                Command::new("/bin/true"),
+                "set the guest open-file limit",
+            )?;
+        }
         "missing_guest" => child_missing_guest(&base)?,
         "guest_unshare_denied" => {
             child_guest_tool(&base, "/usr/bin/unshare", &["--user", "true"], 1)?
@@ -521,6 +566,7 @@ fn child_entry() -> Result<(), ChildError> {
         }
         "guest_fork_denied" => child_guest_fork_denied(&base)?,
         "guest_plain" => child_guest_plain_command(&base)?,
+        "guest_open_file_limit" => child_guest_open_file_limit(&base)?,
         "guest_thread" => child_guest_thread(&base)?,
         "outside_mount_namespace" => child_expect_failure(
             &data_plan(&base.join("ro"))?,

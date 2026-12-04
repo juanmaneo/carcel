@@ -61,15 +61,34 @@ fn run_program_with_env(
     arguments: &[&str],
     host_env: Option<(&str, &str)>,
 ) -> Output {
+    run_program(root, guest, arguments, host_env, None)
+}
+
+fn run_program_with_open_file_limit(
+    root: &Path,
+    guest: &str,
+    arguments: &[&str],
+    limit: u64,
+) -> Output {
+    run_program(root, guest, arguments, None, Some(limit))
+}
+
+fn run_program(
+    root: &Path,
+    guest: &str,
+    arguments: &[&str],
+    host_env: Option<(&str, &str)>,
+    max_open_files: Option<u64>,
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_carcel"));
     if let Some((name, value)) = host_env {
         command.env(name, value);
     }
-    command
-        .arg("run")
-        .arg("--ro-bind")
-        .arg(root.join("data"))
-        .arg("/data");
+    command.arg("run");
+    if let Some(limit) = max_open_files {
+        command.arg("--max-open-files").arg(limit.to_string());
+    }
+    command.arg("--ro-bind").arg(root.join("data")).arg("/data");
     // Under coverage the launcher process writes its profile at exit, after the host root is
     // detached, so the profile directory must stay reachable at the same path.
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE")
@@ -240,6 +259,27 @@ fn missing_guest_executable_is_reported() {
         String::from_utf8_lossy(&output.stderr).contains("No such file or directory"),
         "the launcher should report the guest spawn error: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn guest_inherits_the_configured_open_file_limit() {
+    let root = fixture();
+    let output = run_program_with_open_file_limit(
+        &root,
+        "/bin/sh",
+        &["-c", "printf 'guest-started\\n'; ulimit -n"],
+        64,
+    );
+    remove_fixture(&root);
+    require_namespaces(&output);
+    assert!(
+        output.status.success(),
+        "the guest should start with the configured descriptor limit: {output:?}"
+    );
+    assert_eq!(
+        output.stdout, b"guest-started\n64\n",
+        "the guest should observe the configured soft open-file limit"
     );
 }
 
@@ -427,18 +467,36 @@ fn namespace_entry_without_staging_root_is_rejected() {
 
 #[test]
 fn malformed_run_arguments_are_usage_errors() {
-    let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
-        .args(["run", "--bind", "/tmp"])
-        .output()
-        .expect("test should be able to start the carcel binary");
-    assert!(
-        !output.status.success(),
-        "a bind without a target should fail"
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("usage: carcel run"),
-        "the error should print the run usage"
-    );
+    let cases: &[&[&str]] = &[
+        &["run", "--bind", "/tmp"],
+        &["run", "--max-open-files"],
+        &["run", "--max-open-files", "zero", "--", "/bin/true"],
+        &["run", "--max-open-files", "0", "--", "/bin/true"],
+        &[
+            "run",
+            "--max-open-files",
+            "64",
+            "--max-open-files",
+            "128",
+            "--",
+            "/bin/true",
+        ],
+    ];
+    for arguments in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+            .args(*arguments)
+            .output()
+            .expect("test should be able to start the carcel binary");
+        assert!(
+            !output.status.success(),
+            "malformed arguments should fail: {arguments:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("usage: carcel run"),
+            "malformed arguments should print usage: {arguments:?}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]
@@ -472,6 +530,7 @@ fn malformed_launcher_commands_report_usage_before_namespace_creation() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     let invalid_target = OsStr::from_bytes(b"/\xff");
+    let invalid_limit = OsStr::from_bytes(b"\xff");
     let cases: &[&[&OsStr]] = &[
         &[OsStr::new("run")],
         &[OsStr::new("run"), OsStr::new("--unknown")],
@@ -482,6 +541,13 @@ fn malformed_launcher_commands_report_usage_before_namespace_creation() {
             OsStr::new("--ro-bind"),
             OsStr::new("/tmp"),
             invalid_target,
+        ],
+        &[
+            OsStr::new("run"),
+            OsStr::new("--max-open-files"),
+            invalid_limit,
+            OsStr::new("--"),
+            OsStr::new("/bin/true"),
         ],
         &[OsStr::new("__enter"), OsStr::new("/tmp")],
     ];

@@ -1,5 +1,6 @@
 use crate::error::RunError;
 use sandbox_types::VirtualPath;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 /// How a host directory is exposed inside the new root.
@@ -30,6 +31,7 @@ pub struct Mount {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Plan {
     mounts: Vec<Mount>,
+    max_open_files: Option<NonZeroU64>,
 }
 
 impl Plan {
@@ -38,12 +40,19 @@ impl Plan {
     pub fn mounts(&self) -> &[Mount] {
         &self.mounts
     }
+
+    /// Returns the configured maximum number of open file descriptors inherited by the guest.
+    #[must_use]
+    pub const fn max_open_files(&self) -> Option<NonZeroU64> {
+        self.max_open_files
+    }
 }
 
 /// Collects mount directives and checks them before a [`Plan`] is built.
 #[derive(Debug, Default)]
 pub struct PlanBuilder {
     mounts: Vec<Mount>,
+    max_open_files: Option<NonZeroU64>,
 }
 
 impl PlanBuilder {
@@ -65,6 +74,15 @@ impl PlanBuilder {
         target: &str,
     ) -> Result<&mut Self, RunError> {
         self.add(source.into(), target, MountKind::ReadWrite)
+    }
+
+    /// Limits the guest's inherited soft and hard `RLIMIT_NOFILE` values.
+    ///
+    /// The Linux backend applies this limit before starting the guest. Other platform backends
+    /// refuse to launch rather than silently weakening the policy.
+    pub fn max_open_files(&mut self, limit: NonZeroU64) -> &mut Self {
+        self.max_open_files = Some(limit);
+        self
     }
 
     /// Adds a read-only bind of `source` at virtual `target`.
@@ -101,6 +119,7 @@ impl PlanBuilder {
         }
         Ok(Plan {
             mounts: self.mounts,
+            max_open_files: self.max_open_files,
         })
     }
 

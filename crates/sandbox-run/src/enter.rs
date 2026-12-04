@@ -4,7 +4,7 @@ use rustix::mount::{
     MountFlags, MountPropagationFlags, UnmountFlags, mount_bind, mount_bind_recursive,
     mount_change, mount_remount, unmount,
 };
-use rustix::process::{chdir, pivot_root};
+use rustix::process::{Resource, Rlimit, chdir, pivot_root, setrlimit};
 use sandbox_hal::Syscall;
 use std::fs;
 use std::io;
@@ -87,6 +87,7 @@ const GUEST_DENIED: &[Syscall] = &[
 /// after `pivot_root` leaves the process in a partially built root, so the caller must exit.
 pub fn enter(plan: &Plan, new_root: &Path, mut guest: Command) -> Result<ExitStatus, RunError> {
     enter_namespace(plan, new_root)
+        .and_then(|()| apply_open_file_limit(plan))
         .and_then(|()| {
             checked(
                 "close inherited descriptors",
@@ -168,6 +169,23 @@ pub fn enter_namespace(plan: &Plan, new_root: &Path) -> Result<(), RunError> {
             fs::remove_dir(&detached),
         )
     })
+}
+
+fn apply_open_file_limit(plan: &Plan) -> Result<(), RunError> {
+    if let Some(limit) = plan.max_open_files() {
+        checked(
+            "set the guest open-file limit",
+            setrlimit(
+                Resource::Nofile,
+                Rlimit {
+                    current: Some(limit.get()),
+                    maximum: Some(limit.get()),
+                },
+            )
+            .map_err(io::Error::from),
+        )?;
+    }
+    Ok(())
 }
 
 fn bind_mounts(plan: &Plan, new_root: &Path) -> Result<(), RunError> {

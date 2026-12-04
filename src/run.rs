@@ -5,6 +5,7 @@ use std::{
     fs,
     hash::{BuildHasher, Hasher},
     io,
+    num::NonZeroU64,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
@@ -13,7 +14,7 @@ use std::{
 /// Internal subcommand that runs inside the new namespaces. It is not a user-facing command.
 pub const ENTER_SUBCOMMAND: &str = "__enter";
 
-const USAGE: &str = "usage: carcel run [--bind SRC DST | --ro-bind SRC DST]... -- PROGRAM [ARG]...";
+const USAGE: &str = "usage: carcel run [--max-open-files COUNT] [--bind SRC DST | --ro-bind SRC DST]... -- PROGRAM [ARG]...";
 
 /// Exit status reported when a guest ends with neither an exit code nor a signal. Unix always
 /// reports one of the two, so this is a fail-closed fallback that is not expected in practice.
@@ -28,6 +29,13 @@ struct Directive {
     target: String,
 }
 
+struct ParsedRun {
+    directives: Vec<Directive>,
+    max_open_files: Option<NonZeroU64>,
+    guest: OsString,
+    guest_arguments: Vec<OsString>,
+}
+
 /// Starts `PROGRAM` under fresh namespaces built from the bind directives and returns its status.
 ///
 /// The directives are validated before any namespace exists. The launcher then re-executes
@@ -40,12 +48,21 @@ struct Directive {
 /// Returns an I/O error for malformed arguments, invalid or conflicting directives, a missing
 /// `unshare`, or a failed staging directory.
 pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<i32> {
-    let (directives, guest, guest_arguments) = parse(arguments)?;
-    build_plan(&directives)?;
+    let ParsedRun {
+        directives,
+        max_open_files,
+        guest,
+        guest_arguments,
+    } = parse(arguments)?;
+    build_plan(&directives, max_open_files)?;
 
     let staging = StagingRoot::create()?;
     let self_exe = std::env::current_exe()?;
     let mut enter_arguments = vec![OsString::from(ENTER_SUBCOMMAND), staging.path().into()];
+    if let Some(limit) = max_open_files {
+        enter_arguments.push(OsString::from("--max-open-files"));
+        enter_arguments.push(OsString::from(limit.get().to_string()));
+    }
     enter_arguments.extend(encode(&directives));
     enter_arguments.push(OsString::from("--"));
     enter_arguments.push(guest);
@@ -65,8 +82,13 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<i32> {
 /// policy installation, or a guest that cannot be started.
 pub fn enter(mut arguments: impl Iterator<Item = OsString>) -> io::Result<i32> {
     let new_root = PathBuf::from(arguments.next().ok_or_else(usage)?);
-    let (directives, guest, guest_arguments) = parse(arguments)?;
-    let plan = build_plan(&directives)?;
+    let ParsedRun {
+        directives,
+        max_open_files,
+        guest,
+        guest_arguments,
+    } = parse(arguments)?;
+    let plan = build_plan(&directives, max_open_files)?;
 
     let mut command = Command::new(guest);
     command
@@ -105,8 +127,14 @@ impl Drop for StagingRoot {
     }
 }
 
-fn build_plan(directives: &[Directive]) -> io::Result<sandbox_run::Plan> {
+fn build_plan(
+    directives: &[Directive],
+    max_open_files: Option<NonZeroU64>,
+) -> io::Result<sandbox_run::Plan> {
     let mut builder = PlanBuilder::new();
+    if let Some(limit) = max_open_files {
+        builder.max_open_files(limit);
+    }
     for directive in directives {
         if directive.read_only {
             builder.read_only_bind(&directive.source, &directive.target)?;
@@ -139,21 +167,38 @@ fn exit_code(status: &ExitStatus) -> i32 {
         .unwrap_or(FAILURE_STATUS)
 }
 
-fn parse(
-    mut arguments: impl Iterator<Item = OsString>,
-) -> io::Result<(Vec<Directive>, OsString, Vec<OsString>)> {
+fn parse(mut arguments: impl Iterator<Item = OsString>) -> io::Result<ParsedRun> {
     let mut directives = Vec::new();
+    let mut max_open_files = None;
     loop {
         let option = arguments.next().ok_or_else(usage)?;
         match option.to_str() {
             Some("--") => break,
             Some("--bind") => directives.push(take_directive(&mut arguments, false)?),
             Some("--ro-bind") => directives.push(take_directive(&mut arguments, true)?),
+            Some("--max-open-files") => {
+                if max_open_files.is_some() {
+                    return Err(usage());
+                }
+                let value = arguments.next().ok_or_else(usage)?;
+                max_open_files = Some(parse_limit(value)?);
+            }
             _ => return Err(usage()),
         }
     }
     let guest = arguments.next().ok_or_else(usage)?;
-    Ok((directives, guest, arguments.collect()))
+    Ok(ParsedRun {
+        directives,
+        max_open_files,
+        guest,
+        guest_arguments: arguments.collect(),
+    })
+}
+
+fn parse_limit(value: OsString) -> io::Result<NonZeroU64> {
+    let text = value.into_string().map_err(|_| usage())?;
+    let parsed = text.parse::<u64>().map_err(|_| usage())?;
+    NonZeroU64::new(parsed).ok_or_else(usage)
 }
 
 fn take_directive(

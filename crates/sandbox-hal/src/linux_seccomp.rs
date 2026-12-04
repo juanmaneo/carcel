@@ -115,6 +115,8 @@ pub enum Syscall {
     CloseRange,
     /// `prctl(2)`.
     Prctl,
+    /// `prlimit64(2)`.
+    Prlimit64,
 }
 
 impl Syscall {
@@ -167,6 +169,7 @@ impl Syscall {
             Self::Quotactl => libc::SYS_quotactl as u32,
             Self::CloseRange => libc::SYS_close_range as u32,
             Self::Prctl => libc::SYS_prctl as u32,
+            Self::Prlimit64 => libc::SYS_prlimit64 as u32,
         }
     }
 }

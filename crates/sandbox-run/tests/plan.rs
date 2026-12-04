@@ -1,5 +1,5 @@
 use sandbox_run::{MountKind, PlanBuilder, RunError};
-use std::path::Path;
+use std::{num::NonZeroU64, path::Path};
 
 #[test]
 fn accepts_disjoint_targets_and_keeps_order_and_kinds() {
@@ -26,6 +26,29 @@ fn accepts_disjoint_targets_and_keeps_order_and_kinds() {
         "the second bind is writable"
     );
     assert_eq!(mounts[1].target.components(), ["scratch"]);
+}
+
+#[test]
+fn open_file_limit_is_optional_and_retained_in_the_plan() {
+    let empty = PlanBuilder::new()
+        .build()
+        .expect("an empty plan should build");
+    assert_eq!(
+        empty.max_open_files(),
+        None,
+        "plans should leave the host file-descriptor limit unchanged by default"
+    );
+
+    let mut builder = PlanBuilder::new();
+    builder.max_open_files(NonZeroU64::new(64).expect("64 is non-zero"));
+    let configured = builder
+        .build()
+        .expect("a plan with a file-descriptor limit should build");
+    assert_eq!(
+        configured.max_open_files(),
+        Some(NonZeroU64::new(64).expect("64 is non-zero")),
+        "the configured file-descriptor limit should be retained"
+    );
 }
 
 #[test]
