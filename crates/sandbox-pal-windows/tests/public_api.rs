@@ -1,7 +1,7 @@
 #![cfg(not(windows))]
 
 use sandbox_pal::Pal;
-use sandbox_pal_windows::{WindowsDir, WindowsFile, WindowsPal};
+use sandbox_pal_windows::{WindowsDir, WindowsFile, WindowsPal, WindowsSocket};
 use sandbox_types::{OpenOptions, PalSeekFrom};
 use std::io;
 
@@ -38,4 +38,11 @@ fn constructor_and_every_pal_operation_fail_closed_as_unsupported() {
     assert_unsupported(pal.monotonic_time());
     assert_unsupported(pal.wall_time());
     assert_unsupported(pal.random(&mut [0; 1]));
+    let address = "127.0.0.1:80"
+        .parse()
+        .expect("the socket fixture address should be valid");
+    let socket = WindowsSocket;
+    assert_unsupported(pal.connect(address));
+    assert_unsupported(pal.send(&socket, b"data"));
+    assert_unsupported(pal.recv(&socket, &mut [0; 4]));
 }

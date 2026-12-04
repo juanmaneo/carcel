@@ -34,6 +34,11 @@ fn an_allowlisted_connection_round_trips_bytes_through_the_pal() {
     let socket = view
         .connect(peer())
         .expect("the allowlisted peer should accept a connection");
+    assert_eq!(
+        format!("{socket:?}"),
+        "SandboxSocket { .. }",
+        "socket debug output should not expose its inner capability"
+    );
     let sent = view
         .send(&socket, b"ping")
         .expect("send should reach the PAL");
