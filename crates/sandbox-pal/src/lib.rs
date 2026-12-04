@@ -1,13 +1,17 @@
 use sandbox_types::{OpenOptions, PalSeekFrom, Stat};
 use std::{
     io,
+    net::SocketAddr,
     time::{Duration, SystemTime},
 };
 
 /// Narrow host interface. Path methods accept one component relative to an opaque directory handle.
+///
+/// A socket value owns its connection and closes it when it is dropped.
 pub trait Pal: Send + Sync + 'static {
     type File: Send + Sync + 'static;
     type Dir: Clone + Send + Sync + 'static;
+    type Socket: Send + Sync + 'static;
 
     fn root_dir(&self) -> io::Result<Self::Dir>;
     fn open_at(
@@ -36,4 +40,29 @@ pub trait Pal: Send + Sync + 'static {
     fn monotonic_time(&self) -> io::Result<Duration>;
     fn wall_time(&self) -> io::Result<SystemTime>;
     fn random(&self, out: &mut [u8]) -> io::Result<()>;
+
+    /// Opens a connection to `addr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the host's error when the connection cannot be made, such as
+    /// [`io::ErrorKind::ConnectionRefused`].
+    fn connect(&self, addr: SocketAddr) -> io::Result<Self::Socket>;
+
+    /// Sends bytes from `buf` on `socket` and returns how many bytes the host accepted. The count
+    /// may be less than `buf.len()`, and a count of 0 is returned only when `buf` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns the host's error when the send fails.
+    fn send(&self, socket: &Self::Socket, buf: &[u8]) -> io::Result<usize>;
+
+    /// Receives bytes from `socket` into `buf` and returns how many bytes were written. A return
+    /// value of 0 means the peer closed the connection, or `buf` is empty. The count never exceeds
+    /// `buf.len()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the host's error when the receive fails.
+    fn recv(&self, socket: &Self::Socket, buf: &mut [u8]) -> io::Result<usize>;
 }

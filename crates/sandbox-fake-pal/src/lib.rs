@@ -3,8 +3,9 @@ use sandbox_types::{
     NodeKind, ObjectId, OpenOptions, PalSeekFrom, Stat, lock_unpoisoned, validate_component,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io,
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -32,6 +33,7 @@ pub struct FakePal {
     next_id: Arc<Mutex<u128>>,
     calls: Arc<Mutex<u64>>,
     random_state: Arc<Mutex<u64>>,
+    listeners: Arc<Mutex<BTreeMap<SocketAddr, Listener>>>,
 }
 
 /// Directory handle issued by [`FakePal`].
@@ -41,6 +43,20 @@ pub struct FakeDir(Arc<Mutex<Node>>);
 /// File handle issued by [`FakePal`].
 #[derive(Clone)]
 pub struct FakeFile(Arc<Mutex<Node>>);
+
+/// Socket issued by [`FakePal::connect`]. Its bytes come from the listener's script, and bytes it
+/// sends are kept by the listener.
+#[derive(Debug)]
+pub struct FakeSocket {
+    inbound: Mutex<VecDeque<u8>>,
+    sent: Arc<Mutex<Vec<u8>>>,
+}
+
+#[derive(Default)]
+struct Listener {
+    inbound: Vec<u8>,
+    sent: Arc<Mutex<Vec<u8>>>,
+}
 
 struct Node {
     id: ObjectId,
@@ -70,12 +86,31 @@ impl FakePal {
             next_id: Arc::new(Mutex::new(2)),
             calls: Arc::new(Mutex::new(0)),
             random_state: Arc::new(Mutex::new(0x5eed_cafe_d00d_f00d)),
+            listeners: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
     /// Returns how many PAL operations this fake has executed, for "PAL was never called" checks.
     pub fn call_count(&self) -> u64 {
         *lock_unpoisoned(&self.calls)
+    }
+
+    /// Makes `addr` accept connections. Each later connection to `addr` reads `inbound` in order,
+    /// then reports end of stream. Calling this again replaces `inbound` for connections made
+    /// afterwards, but the bytes already sent to `addr` are kept.
+    pub fn listen(&self, addr: SocketAddr, inbound: &[u8]) {
+        lock_unpoisoned(&self.listeners)
+            .entry(addr)
+            .or_default()
+            .inbound = inbound.to_vec();
+    }
+
+    /// Returns every byte sent to `addr` through a socket, in order. Returns an empty vector when
+    /// nothing was sent to `addr`.
+    pub fn sent_to(&self, addr: SocketAddr) -> Vec<u8> {
+        lock_unpoisoned(&self.listeners)
+            .get(&addr)
+            .map_or_else(Vec::new, |listener| lock_unpoisoned(&listener.sent).clone())
     }
 
     /// Creates a regular file with `data` at a slash-separated path whose parents already exist.
@@ -138,6 +173,7 @@ impl Default for FakePal {
 impl Pal for FakePal {
     type File = FakeFile;
     type Dir = FakeDir;
+    type Socket = FakeSocket;
 
     fn root_dir(&self) -> io::Result<Self::Dir> {
         self.count();
@@ -345,6 +381,32 @@ impl Pal for FakePal {
         }
         Ok(())
     }
+
+    fn connect(&self, addr: SocketAddr) -> io::Result<Self::Socket> {
+        self.count();
+        let listeners = lock_unpoisoned(&self.listeners);
+        let listener = listeners.get(&addr).ok_or_else(refused)?;
+        Ok(FakeSocket {
+            inbound: Mutex::new(listener.inbound.iter().copied().collect()),
+            sent: Arc::clone(&listener.sent),
+        })
+    }
+
+    fn send(&self, socket: &Self::Socket, buf: &[u8]) -> io::Result<usize> {
+        self.count();
+        lock_unpoisoned(&socket.sent).extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn recv(&self, socket: &Self::Socket, buf: &mut [u8]) -> io::Result<usize> {
+        self.count();
+        let mut inbound = lock_unpoisoned(&socket.inbound);
+        let len = buf.len().min(inbound.len());
+        for (slot, byte) in buf.iter_mut().zip(inbound.drain(..len)) {
+            *slot = byte;
+        }
+        Ok(len)
+    }
 }
 
 fn invalid() -> io::Error {
@@ -353,6 +415,10 @@ fn invalid() -> io::Error {
 
 fn not_found() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "not found")
+}
+
+fn refused() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused")
 }
 
 fn file_too_large() -> io::Error {

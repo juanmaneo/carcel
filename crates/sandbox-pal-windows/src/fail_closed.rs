@@ -1,9 +1,14 @@
 //! Non-Windows stand-in: every constructor and operation returns `io::ErrorKind::Unsupported`.
+//!
+//! The real PAL depends on Win32 path, handle, and socket behaviour that only exists on Windows
+//! hosts. This stand-in therefore refuses every operation rather than approximating it with the
+//! host's own behaviour, so code built on a non-Windows host can never reach the host through it.
 
 use sandbox_pal::Pal;
 use sandbox_types::{OpenOptions, PalSeekFrom, Stat};
 use std::{
     io,
+    net::SocketAddr,
     path::Path,
     time::{Duration, SystemTime},
 };
@@ -19,6 +24,10 @@ pub struct WindowsDir;
 /// Placeholder file handle that is never produced by a successful operation.
 #[derive(Debug)]
 pub struct WindowsFile;
+
+/// Placeholder socket that is never produced by a successful operation.
+#[derive(Debug)]
+pub struct WindowsSocket;
 
 impl WindowsPal {
     /// Refuses to create a PAL because the Windows implementation is unavailable on this host.
@@ -41,6 +50,7 @@ fn unsupported<T>() -> io::Result<T> {
 impl Pal for WindowsPal {
     type File = WindowsFile;
     type Dir = WindowsDir;
+    type Socket = WindowsSocket;
 
     fn root_dir(&self) -> io::Result<Self::Dir> {
         unsupported()
@@ -99,6 +109,15 @@ impl Pal for WindowsPal {
         unsupported()
     }
     fn random(&self, _out: &mut [u8]) -> io::Result<()> {
+        unsupported()
+    }
+    fn connect(&self, _addr: SocketAddr) -> io::Result<Self::Socket> {
+        unsupported()
+    }
+    fn send(&self, _socket: &Self::Socket, _buf: &[u8]) -> io::Result<usize> {
+        unsupported()
+    }
+    fn recv(&self, _socket: &Self::Socket, _buf: &mut [u8]) -> io::Result<usize> {
         unsupported()
     }
 }

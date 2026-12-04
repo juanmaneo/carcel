@@ -18,6 +18,7 @@ use std::{
     fmt::Display,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom as StdSeekFrom, Write},
+    net::{SocketAddr, TcpStream},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -55,6 +56,10 @@ pub struct WindowsDir {
 /// An opaque file handle owned by [`WindowsPal`].
 #[derive(Debug)]
 pub struct WindowsFile(Mutex<File>);
+
+/// An opaque connected socket owned by [`WindowsPal`]. Dropping it closes the connection.
+#[derive(Debug)]
+pub struct WindowsSocket(TcpStream);
 
 impl WindowsPal {
     /// Opens the directory that acts as this PAL's virtual root.
@@ -98,6 +103,7 @@ impl WindowsDir {
 impl Pal for WindowsPal {
     type File = WindowsFile;
     type Dir = WindowsDir;
+    type Socket = WindowsSocket;
 
     fn root_dir(&self) -> io::Result<Self::Dir> {
         let dir = WindowsDir {
@@ -247,6 +253,18 @@ impl Pal for WindowsPal {
     fn random(&self, out: &mut [u8]) -> io::Result<()> {
         // std has no entropy API on Windows; getrandom wraps the system's ProcessPrng.
         getrandom::fill(out).map_err(io::Error::other)
+    }
+
+    fn connect(&self, addr: SocketAddr) -> io::Result<Self::Socket> {
+        context(TcpStream::connect(addr), "connect to", addr).map(WindowsSocket)
+    }
+
+    fn send(&self, socket: &Self::Socket, buf: &[u8]) -> io::Result<usize> {
+        context((&socket.0).write(buf), "send", "socket")
+    }
+
+    fn recv(&self, socket: &Self::Socket, buf: &mut [u8]) -> io::Result<usize> {
+        context((&socket.0).read(buf), "receive", "socket")
     }
 }
 

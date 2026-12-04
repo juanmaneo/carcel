@@ -1,4 +1,4 @@
-//! Unix PAL backed by rustix descriptor-relative filesystem calls.
+//! Unix PAL backed by rustix descriptor-relative filesystem calls and std TCP streams.
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use sandbox_pal::Pal;
 use sandbox_types::{
@@ -7,6 +7,7 @@ use sandbox_types::{
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom as StdSeekFrom, Write},
+    net::{SocketAddr, TcpStream},
     os::fd::{AsFd, OwnedFd},
     path::Path,
     sync::{Arc, Mutex},
@@ -32,6 +33,10 @@ pub struct UnixDir(Arc<OwnedFd>);
 #[derive(Debug)]
 pub struct UnixFile(Mutex<File>);
 
+/// An opaque connected socket owned by [`UnixPal`]. Dropping it closes the connection.
+#[derive(Debug)]
+pub struct UnixSocket(TcpStream);
+
 impl UnixPal {
     /// Opens the directory that acts as this PAL's virtual root.
     ///
@@ -53,6 +58,7 @@ impl UnixPal {
 impl Pal for UnixPal {
     type File = UnixFile;
     type Dir = UnixDir;
+    type Socket = UnixSocket;
     fn root_dir(&self) -> io::Result<Self::Dir> {
         fs::openat(
             self.root.0.as_fd(),
@@ -179,6 +185,17 @@ impl Pal for UnixPal {
         // Unlike rustix's Linux-only getrandom, the device also works on macOS.
         // read_exact prevents a short read from being reported as success.
         File::open("/dev/urandom").and_then(|mut device| device.read_exact(out))
+    }
+    fn connect(&self, addr: SocketAddr) -> io::Result<Self::Socket> {
+        TcpStream::connect(addr)
+            .map(UnixSocket)
+            .map_err(|err| io::Error::new(err.kind(), format!("connect to {addr}: {err}")))
+    }
+    fn send(&self, socket: &Self::Socket, buf: &[u8]) -> io::Result<usize> {
+        (&socket.0).write(buf)
+    }
+    fn recv(&self, socket: &Self::Socket, buf: &mut [u8]) -> io::Result<usize> {
+        (&socket.0).read(buf)
     }
 }
 
