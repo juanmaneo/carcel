@@ -8,7 +8,7 @@ use sandbox_types::lock_unpoisoned;
 use std::{
     io,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -50,9 +50,17 @@ pub enum QuotaError {
     /// The file would grow past the per-file size limit.
     #[error("file size quota exceeded")]
     FileSize,
-    /// The write budget cannot hold the requested bytes, including when the sum overflows.
+    /// The write budget cannot hold the requested bytes.
     #[error("write quota exceeded")]
     Written,
+    /// The PAL reported more bytes accepted than the write reserved.
+    #[error("write reported {accepted} bytes accepted for a {requested}-byte reservation")]
+    Overreport {
+        /// Bytes reserved for the write.
+        requested: u64,
+        /// Bytes the PAL reported as accepted.
+        accepted: u64,
+    },
 }
 
 impl From<QuotaError> for io::Error {
@@ -63,6 +71,7 @@ impl From<QuotaError> for io::Error {
             QuotaError::Operations | QuotaError::OpenHandles => io::ErrorKind::Other,
             QuotaError::FileSize => io::ErrorKind::FileTooLarge,
             QuotaError::Written => io::ErrorKind::StorageFull,
+            QuotaError::Overreport { .. } => io::ErrorKind::InvalidData,
         };
         io::Error::new(kind, error)
     }
@@ -121,19 +130,53 @@ impl Quota {
         }
     }
 
-    /// Adds `bytes` to the lifetime write total. A rejected charge leaves the total unchanged.
+    /// Reserves `requested` bytes of the lifetime write budget for one write. The budget stays
+    /// locked until the reservation is committed or dropped, so concurrent writes cannot both pass
+    /// the check. Dropping a reservation without committing it charges nothing.
     ///
     /// # Errors
     ///
-    /// Returns [`QuotaError::Written`] when the new total would exceed `limits.max_bytes_written`
-    /// or would overflow `u64`.
-    pub fn charge_written(&self, bytes: u64, limits: &Limits) -> Result<(), QuotaError> {
-        let mut written = lock_unpoisoned(&self.0.written);
-        let next = written
-            .checked_add(bytes)
-            .filter(|next| *next <= limits.max_bytes_written)
-            .ok_or(QuotaError::Written)?;
-        *written = next;
+    /// Returns [`QuotaError::Written`] when `requested` exceeds the bytes left under
+    /// `limits.max_bytes_written`.
+    pub fn reserve_write(
+        &self,
+        requested: u64,
+        limits: &Limits,
+    ) -> Result<WriteReservation<'_>, QuotaError> {
+        let written = lock_unpoisoned(&self.0.written);
+        // `limits` is passed per call, so it may now be smaller than the total already charged.
+        // That leaves no budget rather than underflowing.
+        let remaining = limits.max_bytes_written.saturating_sub(*written);
+        if requested > remaining {
+            return Err(QuotaError::Written);
+        }
+        Ok(WriteReservation { written, requested })
+    }
+}
+
+/// Write budget held by [`Quota::reserve_write`]. Only [`WriteReservation::commit`] charges it.
+#[derive(Debug)]
+pub struct WriteReservation<'a> {
+    written: MutexGuard<'a, u64>,
+    requested: u64,
+}
+
+impl WriteReservation<'_> {
+    /// Charges the bytes the PAL accepted. Bytes that were reserved but not accepted stay uncharged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuotaError::Overreport`] when `accepted` exceeds the reserved byte count. Nothing
+    /// is charged then.
+    pub fn commit(mut self, accepted: u64) -> Result<(), QuotaError> {
+        if accepted > self.requested {
+            return Err(QuotaError::Overreport {
+                requested: self.requested,
+                accepted,
+            });
+        }
+        // Cannot saturate: `accepted <= requested <= limit - total`, so the sum stays within the limit.
+        *self.written = self.written.saturating_add(accepted);
         Ok(())
     }
 }
