@@ -69,11 +69,16 @@ const GUEST_DENIED: &[Syscall] = &[
 ];
 
 /// Builds the planned root under `new_root`, switches the process into it, and runs `guest`
-/// under the seccomp policy that denies [`GUEST_DENIED`] with `EPERM`.
+/// under the seccomp policy that denies [`GUEST_DENIED`] with `EPERM` and prevents the guest
+/// from creating processes. `clone3` is denied with `ENOSYS` to let glibc fall back to `clone`;
+/// thread clones are allowed unless they request namespace flags. In-place `execve` and
+/// `execveat` remain allowed, so the guest may replace its image with another executable in its
+/// filesystem view.
 ///
 /// Must run in fresh user and mount namespaces, like [`enter_namespace`]. The policy is
-/// installed after the namespace setup, because the setup itself needs the denied calls. It is
-/// inherited by `guest` and cannot be removed.
+/// installed after the namespace setup, because the setup itself needs the denied calls. The
+/// process policy is installed in the guest child immediately before exec, so the launcher can
+/// still spawn that child. The filters cannot be removed once installed.
 ///
 /// # Errors
 ///
@@ -95,6 +100,7 @@ pub fn enter(plan: &Plan, new_root: &Path, mut guest: Command) -> Result<ExitSta
             )
         })
         .and_then(|()| {
+            sandbox_hal::deny_child_process_creation(&mut guest, EPERM);
             guest
                 .status()
                 .map_err(|source| RunError::GuestStart { source })

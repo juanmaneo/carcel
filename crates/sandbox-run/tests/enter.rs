@@ -16,7 +16,7 @@ use std::io;
 use std::num::NonZeroU16;
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static FIXTURE_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -59,11 +59,8 @@ const DONE_PREFIX: &str = "scenario-ok:";
 /// `EPERM` on Linux. It is the errno the guest policy uses, so denied calls read as "Operation
 /// not permitted".
 const EPERM: NonZeroU16 = NonZeroU16::MIN;
-
-/// Guest program for the policy scenario. It reports whether `unshare` and `mount` succeed, and
-/// on failure their exit status: `unshare` exits 1 and `mount` exits 32 when the kernel refuses
-/// the call, while a missing program exits 127 and fails the marker check.
-const GUEST_SCRIPT: &str = r"printf 'guest-started\n'; if unshare --user true; then printf 'unshare-allowed\n'; else printf 'unshare-denied:%s\n' $?; fi; if mount -t tmpfs tmpfs /rw; then printf 'mount-allowed\n'; else printf 'mount-denied:%s\n' $?; fi";
+const GUEST_THREAD_ENV: &str = "CARCEL_ENTER_GUEST_THREAD";
+const GUEST_THREAD_MARKER: &str = "guest-thread-ok";
 
 /// Failures of the child entry point. Each one means the scenario did not run as the parent
 /// expects, so the child exits non-zero and the parent test fails.
@@ -88,8 +85,6 @@ enum ChildError {
     Plan(#[from] RunError),
     #[error("the scenario could not run the enter step")]
     Enter(#[source] RunError),
-    #[error("the guest did not exit successfully: {0}")]
-    GuestFailed(ExitStatus),
     #[error("expected `{expected}`, but enter_namespace returned {outcome}")]
     Unexpected {
         expected: &'static str,
@@ -229,26 +224,80 @@ fn child_missing_guest(base: &Path) -> Result<(), ChildError> {
     }
 }
 
-/// Runs the guest script under the policy with the system directories bound, and requires the
-/// guest itself to exit successfully.
-fn child_guest_policy(base: &Path) -> Result<(), ChildError> {
+/// Creates a root containing the system binaries used by direct guest commands.
+fn system_plan(base: &Path) -> Result<Plan, ChildError> {
     let mut builder = PlanBuilder::new();
     for system_dir in ["/usr", "/bin", "/lib", "/lib64"] {
         builder.read_only_bind(system_dir, system_dir)?;
     }
     builder.bind(base.join("rw"), "/rw")?;
     add_profile_directory(&mut builder)?;
+    Ok(builder.build()?)
+}
+
+fn child_guest_tool(
+    base: &Path,
+    program: &str,
+    arguments: &[&str],
+    expected_code: i32,
+) -> Result<(), ChildError> {
+    let mut guest = Command::new(program);
+    guest.args(arguments);
+    let status =
+        enter(&system_plan(base)?, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    assert_eq!(
+        status.code(),
+        Some(expected_code),
+        "guest command should be denied with its expected status"
+    );
+    Ok(())
+}
+
+fn child_guest_fork_denied(base: &Path) -> Result<(), ChildError> {
     let mut guest = Command::new("/bin/sh");
-    guest
-        .args(["-c", GUEST_SCRIPT])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin");
-    let status = enter(&builder.build()?, &base.join("root"), guest).map_err(ChildError::Enter)?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(ChildError::GuestFailed(status))
+    guest.args(["-c", "sh -c true; true"]);
+    let status =
+        enter(&system_plan(base)?, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    assert!(
+        !status.success(),
+        "guest shell must fail when fork is denied"
+    );
+    Ok(())
+}
+
+fn child_guest_plain_command(base: &Path) -> Result<(), ChildError> {
+    let status = enter(
+        &system_plan(base)?,
+        &base.join("root"),
+        Command::new("/bin/true"),
+    )
+    .map_err(ChildError::Enter)?;
+    assert!(status.success(), "plain guest command should run");
+    Ok(())
+}
+
+fn child_guest_thread(base: &Path) -> Result<(), ChildError> {
+    let executable = current_exe();
+    let executable_dir = executable
+        .parent()
+        .expect("test executable should have a parent directory");
+    let executable_name = executable
+        .file_name()
+        .expect("test executable should have a file name");
+    let mut builder = PlanBuilder::new();
+    for system_dir in ["/usr", "/bin", "/lib", "/lib64"] {
+        builder.read_only_bind(system_dir, system_dir)?;
     }
+    builder.read_only_bind(executable_dir, "/test")?;
+    add_profile_directory(&mut builder)?;
+    let mut guest = Command::new(Path::new("/test").join(executable_name));
+    guest
+        .args(["--exact", "guest_thread_entry", "--ignored", "--nocapture"])
+        .env_clear()
+        .env(GUEST_THREAD_ENV, GUEST_THREAD_MARKER);
+    let status = enter(&builder.build()?, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    assert!(status.success(), "guest thread program should run");
+    Ok(())
 }
 
 #[test]
@@ -341,22 +390,50 @@ fn missing_guest_is_a_guest_start_error() {
 }
 
 #[test]
-fn guest_runs_under_the_seccomp_policy() {
-    let fixture = prepare_fixture("guest_policy");
+fn guest_policy_denies_unshare() {
+    run_scenario("guest_unshare_denied");
+}
+
+#[test]
+fn guest_policy_denies_mount() {
+    run_scenario("guest_mount_denied");
+}
+
+#[test]
+fn guest_policy_denies_fork_with_eperm() {
+    let fixture = prepare_fixture("guest_fork_denied");
     let output = scenario_output(
         launch_command(&current_exe(), &child_arguments()),
-        "guest_policy",
+        "guest_fork_denied",
         fixture.path(),
     );
-    assert_scenario_ran("guest_policy", &output);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_scenario_ran("guest_fork_denied", &output);
     assert!(
-        stdout.contains("guest-started")
-            && stdout.contains("unshare-denied:1")
-            && stdout.contains("mount-denied:32"),
-        "the guest must run and be denied unshare and mount; stdout: {stdout}; stderr: {}",
+        String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
+        "the guest fork should report EPERM; stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn guest_policy_allows_a_plain_command() {
+    run_scenario("guest_plain");
+}
+
+#[test]
+fn guest_policy_allows_threads() {
+    run_scenario("guest_thread");
+}
+
+#[test]
+#[ignore = "re-executed by the scenario tests with CARCEL_ENTER_SCENARIO set"]
+fn guest_thread_entry() {
+    assert_eq!(
+        env::var(GUEST_THREAD_ENV).expect("guest thread marker should be set"),
+        GUEST_THREAD_MARKER
+    );
+    let thread = std::thread::spawn(|| 42);
+    assert_eq!(thread.join().expect("guest thread should join"), 42);
 }
 
 #[test]
@@ -431,7 +508,20 @@ fn child_entry() -> Result<(), ChildError> {
             child_deny_then_enter(&base, Syscall::Prctl, "install the guest seccomp policy")?
         }
         "missing_guest" => child_missing_guest(&base)?,
-        "guest_policy" => child_guest_policy(&base)?,
+        "guest_unshare_denied" => {
+            child_guest_tool(&base, "/usr/bin/unshare", &["--user", "true"], 1)?
+        }
+        "guest_mount_denied" => {
+            child_guest_tool(
+                &base,
+                "/usr/bin/mount",
+                &["-t", "tmpfs", "tmpfs", "/rw"],
+                32,
+            )?;
+        }
+        "guest_fork_denied" => child_guest_fork_denied(&base)?,
+        "guest_plain" => child_guest_plain_command(&base)?,
+        "guest_thread" => child_guest_thread(&base)?,
         "outside_mount_namespace" => child_expect_failure(
             &data_plan(&base.join("ro"))?,
             &base.join("root"),
