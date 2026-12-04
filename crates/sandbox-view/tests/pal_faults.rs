@@ -22,6 +22,8 @@ enum Fault {
     SendOverReport,
     Recv,
     RecvOverReport,
+    WallTime,
+    MonotonicTime,
 }
 
 /// Test-only PAL decorator. It forwards every call to the fake PAL and fails
@@ -121,9 +123,11 @@ impl Pal for FaultyPal {
         self.inner.sleep(duration)
     }
     fn monotonic_time(&self) -> io::Result<Duration> {
+        self.check(Fault::MonotonicTime, "monotonic time")?;
         self.inner.monotonic_time()
     }
     fn wall_time(&self) -> io::Result<SystemTime> {
+        self.check(Fault::WallTime, "wall time")?;
         self.inner.wall_time()
     }
     fn random(&self, out: &mut [u8]) -> io::Result<()> {
@@ -325,6 +329,32 @@ fn faulty_network_sandbox(fault: Fault) -> Sandbox<FaultyPal> {
     )
     .expect("sandbox should open the faulty PAL root")
     .with_network(NetworkPolicy::default().allow(peer()))
+}
+
+#[test]
+fn wall_time_propagates_pal_failure() {
+    let view = faulty_sandbox(Fault::WallTime);
+    let error = view
+        .wall_time()
+        .expect_err("wall time should fail when the PAL clock fails");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::TimedOut,
+        "the PAL wall-clock error kind should reach the caller"
+    );
+}
+
+#[test]
+fn monotonic_time_propagates_pal_failure() {
+    let view = faulty_sandbox(Fault::MonotonicTime);
+    let error = view
+        .monotonic_time()
+        .expect_err("monotonic time should fail when the PAL clock fails");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::TimedOut,
+        "the PAL monotonic-clock error kind should reach the caller"
+    );
 }
 
 #[test]

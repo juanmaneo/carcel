@@ -1,8 +1,14 @@
 use sandbox_fake_pal::FakePal;
-use sandbox_jail::{Limits, NetworkPolicy, SleepPolicy};
+use sandbox_jail::{
+    ClockPolicy, Hostname, HostnamePolicy, Limits, NetworkPolicy, SleepPolicy, WallClock,
+};
 use sandbox_types::{Credentials, VirtualGid, VirtualUid};
 use sandbox_view::Sandbox;
-use std::{io::ErrorKind, net::SocketAddr, time::Duration};
+use std::{
+    io::ErrorKind,
+    net::SocketAddr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 fn credentials() -> Credentials {
     Credentials {
@@ -137,6 +143,109 @@ fn exhausted_operation_quota_denies_sleep_before_the_pal() {
         pal.call_count(),
         before,
         "quota denial must not call the PAL"
+    );
+}
+
+#[test]
+fn wall_clock_policy_applies_fixed_time_to_the_pal_clock() {
+    let pal = FakePal::new();
+    let fixed = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let sandbox = sandbox(pal).with_clock(ClockPolicy::new(WallClock::Fixed(fixed)));
+
+    assert_eq!(
+        sandbox
+            .wall_time()
+            .expect("the PAL wall clock should be readable"),
+        fixed,
+        "a fixed wall-clock policy should hide the PAL time"
+    );
+}
+
+#[test]
+fn default_wall_clock_policy_exposes_the_pal_time() {
+    let sandbox = sandbox(FakePal::new());
+
+    assert_eq!(
+        sandbox
+            .wall_time()
+            .expect("the PAL wall clock should be readable"),
+        UNIX_EPOCH,
+        "the default clock policy should expose PAL wall time"
+    );
+}
+
+#[test]
+fn monotonic_time_is_host_driven() {
+    let sandbox = sandbox(FakePal::new()).with_clock(ClockPolicy::new(WallClock::Fixed(
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+    )));
+
+    assert_eq!(
+        sandbox
+            .monotonic_time()
+            .expect("the PAL monotonic clock should be readable"),
+        Duration::ZERO,
+        "a fixed wall-clock policy should not freeze monotonic time"
+    );
+}
+
+#[test]
+fn hostname_policy_exposes_default_and_configured_names() {
+    let default = sandbox(FakePal::new());
+    assert_eq!(
+        default
+            .hostname()
+            .expect("the default hostname should be available")
+            .as_str(),
+        "sandbox",
+        "the default sandbox hostname should be exposed"
+    );
+
+    let configured_hostname =
+        Hostname::new("guest.example").expect("the configured hostname fixture should be valid");
+    let configured =
+        sandbox(FakePal::new()).with_hostname(HostnamePolicy::new(configured_hostname.clone()));
+    assert_eq!(
+        configured
+            .hostname()
+            .expect("the configured hostname should be available"),
+        &configured_hostname,
+        "the configured guest hostname should be exposed"
+    );
+}
+
+#[test]
+fn clock_and_hostname_queries_obey_the_operation_quota() {
+    let pal = FakePal::new();
+    let limits = Limits {
+        max_operations: 0,
+        ..Limits::default()
+    };
+    let sandbox = Sandbox::new(pal, credentials(), limits).expect("sandbox root");
+
+    assert_eq!(
+        sandbox
+            .wall_time()
+            .expect_err("wall time should be denied after quota exhaustion")
+            .kind(),
+        ErrorKind::Other,
+        "the wall clock should report quota exhaustion"
+    );
+    assert_eq!(
+        sandbox
+            .monotonic_time()
+            .expect_err("monotonic time should be denied after quota exhaustion")
+            .kind(),
+        ErrorKind::Other,
+        "the monotonic clock should report quota exhaustion"
+    );
+    assert_eq!(
+        sandbox
+            .hostname()
+            .expect_err("hostname should be denied after quota exhaustion")
+            .kind(),
+        ErrorKind::Other,
+        "hostname lookup should report quota exhaustion"
     );
 }
 

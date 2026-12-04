@@ -1,5 +1,6 @@
 use sandbox_jail::{
-    HandlePermit, Limits, NetworkPolicy, Quota, QuotaError, SleepPolicy, SocketPermit,
+    ClockPolicy, HandlePermit, Hostname, HostnamePolicy, Limits, NetworkPolicy, Quota, QuotaError,
+    SleepPolicy, SocketPermit,
 };
 use sandbox_pal::Pal;
 use sandbox_perm::check;
@@ -12,7 +13,7 @@ use std::{
     fmt, io,
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 #[derive(Clone)]
@@ -209,6 +210,8 @@ pub struct Sandbox<P: Pal> {
     quota: Quota,
     network: NetworkPolicy,
     sleep_policy: SleepPolicy,
+    clock: ClockPolicy,
+    hostname: HostnamePolicy,
 }
 
 impl<P: Pal> Sandbox<P> {
@@ -237,6 +240,8 @@ impl<P: Pal> Sandbox<P> {
             // Fail closed: a sandbox without explicit policy has no network and no sleeps.
             network: NetworkPolicy::default(),
             sleep_policy: SleepPolicy::new(Duration::ZERO),
+            clock: ClockPolicy::default(),
+            hostname: HostnamePolicy::default(),
         })
     }
 
@@ -252,6 +257,51 @@ impl<P: Pal> Sandbox<P> {
     pub fn with_sleep(mut self, sleep: SleepPolicy) -> Self {
         self.sleep_policy = sleep;
         self
+    }
+
+    /// Replaces the wall-clock policy. The default exposes host wall time.
+    #[must_use]
+    pub fn with_clock(mut self, clock: ClockPolicy) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Replaces the hostname exposed through [`Sandbox::hostname`]. The default is `sandbox`.
+    #[must_use]
+    pub fn with_hostname(mut self, hostname: HostnamePolicy) -> Self {
+        self.hostname = hostname;
+        self
+    }
+
+    /// Returns the guest-visible hostname and charges one operation.
+    ///
+    /// # Errors
+    /// Returns the operation quota error when the operation budget is spent.
+    pub fn hostname(&self) -> io::Result<&Hostname> {
+        self.quota.check_operation(&self.limits)?;
+        Ok(self.hostname.hostname())
+    }
+
+    /// Returns wall-clock time after applying the configured clock policy.
+    ///
+    /// # Errors
+    /// Returns the operation quota error when the operation budget is spent, or propagates a PAL
+    /// error when host wall time cannot be read.
+    pub fn wall_time(&self) -> io::Result<SystemTime> {
+        self.quota.check_operation(&self.limits)?;
+        let host_now = self.pal.wall_time()?;
+        Ok(self.clock.wall_time(host_now))
+    }
+
+    /// Returns host-driven monotonic time and charges one operation. Monotonic time is not frozen
+    /// by the wall-clock policy so guest timeouts and progress continue to work.
+    ///
+    /// # Errors
+    /// Returns the operation quota error when the operation budget is spent, or propagates a PAL
+    /// error when monotonic time cannot be read.
+    pub fn monotonic_time(&self) -> io::Result<Duration> {
+        self.quota.check_operation(&self.limits)?;
+        self.pal.monotonic_time()
     }
 
     /// Opens a connection to `addr` when the network policy allows it. The connection holds one
