@@ -2,7 +2,10 @@
 
 mod policy;
 
-pub use policy::{NetworkPolicy, PolicyError, SleepPolicy};
+pub use policy::{
+    ClockPolicy, Hostname, HostnameError, HostnamePolicy, NetworkPolicy, PolicyError, SleepPolicy,
+    WallClock,
+};
 
 use sandbox_types::lock_unpoisoned;
 use std::{
