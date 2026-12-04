@@ -47,15 +47,27 @@ fn assert_scenario_ran(scenario: &str, output: &Output) {
 
 #[test]
 fn nested_shell_cannot_fork_but_plain_executable_runs() {
+    // Without the policy the nested shell runs, so the denial below is caused by the policy. The
+    // message is not compared because shells word a failed fork differently (dash: "Cannot fork").
+    const NESTED: &str = "sh -c 'echo nested-ran'; true";
+    let mut control = Command::new("/bin/sh");
+    control.args(["-c", NESTED]);
+    let control_output = control.output().expect("control shell should start");
+    assert!(
+        String::from_utf8_lossy(&control_output.stdout).contains("nested-ran"),
+        "without the policy the nested shell should run; stdout: {}",
+        String::from_utf8_lossy(&control_output.stdout)
+    );
+
     let mut shell = Command::new("/bin/sh");
-    shell.args(["-c", "sh -c true; true"]);
+    shell.args(["-c", NESTED]);
     deny_child_process_creation(&mut shell, EPERM);
     let output = shell.output().expect("shell should start");
     assert!(!output.status.success(), "the shell must not fork a child");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
-        "fork denial should report EPERM; stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+        !String::from_utf8_lossy(&output.stdout).contains("nested-ran"),
+        "the nested shell must not run; stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
     );
 
     let mut plain = Command::new("/bin/true");
