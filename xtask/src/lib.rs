@@ -2,6 +2,7 @@
 
 pub mod coverage;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -49,6 +50,7 @@ pub fn run(task: &str, root: &Path) -> Result<(), XtaskError> {
         "security" => security(root),
         "coverage" => coverage(root),
         "ci" => security(root).and_then(|()| coverage(root)),
+        "clean-profraw" => clean_profraw(root),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -70,7 +72,7 @@ pub fn workspace_root() -> Result<&'static Path, XtaskError> {
 
 fn print_help() {
     println!(
-        "Usage: cargo xtask <task>\n\nTasks:\n  security  Run cargo-deny and cargo-audit\n  coverage  Run workspace tests and require 100% file, line, and region coverage\n  ci        Run security and coverage gates"
+        "Usage: cargo xtask <task>\n\nTasks:\n  security       Run cargo-deny and cargo-audit\n  coverage       Run workspace tests and require 100% file, line, and region coverage\n  ci             Run security and coverage gates\n  clean-profraw  Remove *.profraw coverage profiles under the workspace"
     );
 }
 
@@ -113,6 +115,40 @@ fn coverage(root: &Path) -> Result<(), XtaskError> {
         0 => Ok(()),
         missed => Err(XtaskError::CoverageBelowThreshold { missed }),
     }
+}
+
+fn clean_profraw(root: &Path) -> Result<(), XtaskError> {
+    let mut removed = 0;
+    remove_profraw(root, &mut removed)?;
+    println!("Removed {removed} profraw file(s).");
+    Ok(())
+}
+
+/// Entries that cannot be listed or typed are skipped, because the sweep only deletes files that
+/// are never needed again; a directory that cannot be listed still fails the task.
+fn remove_profraw(dir: &Path, removed: &mut usize) -> Result<(), XtaskError> {
+    for entry in fs::read_dir(dir).map_err(io_at(dir))?.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            if !is_skipped_directory(&path) {
+                remove_profraw(&path, removed)?;
+            }
+        } else if path.extension() == Some(OsStr::new("profraw")) {
+            fs::remove_file(&path).map_err(io_at(&path))?;
+            *removed += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Version control metadata and build output never hold profiles worth removing.
+fn is_skipped_directory(path: &Path) -> bool {
+    matches!(path.file_name(), Some(name) if name == OsStr::new(".git") || name == OsStr::new("target"))
+}
+
+fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> XtaskError {
+    let path = path.to_path_buf();
+    move |source| XtaskError::Io { path, source }
 }
 
 fn print_coverage(report: &coverage::CoverageReport) {

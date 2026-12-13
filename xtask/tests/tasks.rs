@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use xtask::XtaskError;
 
@@ -225,6 +225,87 @@ mod fake_cargo {
             "a missing report should be reported as an access error"
         );
     }
+}
+
+fn clean_fixture(name: &str) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    if root.exists() {
+        std::fs::remove_dir_all(&root).expect("the old fixture should be removable");
+    }
+    let nested = root.join("crates/inner");
+    std::fs::create_dir_all(root.join(".git")).expect("the git directory should be creatable");
+    std::fs::create_dir_all(&nested).expect("the nested directory should be creatable");
+    std::fs::write(root.join("default_1.profraw"), b"").expect("profraw should be writable");
+    std::fs::write(nested.join("default_2.profraw"), b"").expect("profraw should be writable");
+    std::fs::write(root.join(".git/keep.profraw"), b"").expect("git profraw should be writable");
+    std::fs::create_dir_all(root.join("target")).expect("the target directory should be creatable");
+    std::fs::write(root.join("target/build.profraw"), b"")
+        .expect("target profraw should be writable");
+    std::fs::write(nested.join("Cargo.lock"), b"").expect("source file should be writable");
+    root
+}
+
+#[test]
+fn clean_profraw_removes_profiles_and_skips_git_and_target() {
+    let root = clean_fixture("clean-profraw");
+
+    xtask::run("clean-profraw", &root).expect("cleaning should succeed");
+
+    assert!(
+        !root.join("default_1.profraw").exists(),
+        "top-level profile should be removed"
+    );
+    assert!(
+        !root.join("crates/inner/default_2.profraw").exists(),
+        "nested profile should be removed"
+    );
+    assert!(
+        root.join(".git/keep.profraw").exists(),
+        "profiles inside .git should be kept"
+    );
+    assert!(
+        root.join("target/build.profraw").exists(),
+        "profiles inside target should be kept"
+    );
+    assert!(
+        root.join("crates/inner/Cargo.lock").exists(),
+        "other files should be kept"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_profraw_reports_a_profile_it_cannot_remove() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("clean-locked");
+    let locked = root.join("locked");
+    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&locked).expect("the locked directory should be creatable");
+    std::fs::write(locked.join("default_3.profraw"), b"").expect("profraw should be writable");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500))
+        .expect("the directory should become read-only");
+
+    let result = xtask::run("clean-profraw", &root);
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))
+        .expect("the directory should be restored for cleanup");
+    assert!(
+        matches!(result, Err(XtaskError::Io { .. })),
+        "a profile that cannot be removed should be an access error, got {result:?}"
+    );
+}
+
+#[test]
+fn clean_profraw_reports_an_unreadable_directory() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("clean-missing-root");
+    let _ = std::fs::remove_dir_all(&root);
+    let result = xtask::run("clean-profraw", &root);
+    assert!(
+        matches!(result, Err(XtaskError::Io { .. })),
+        "a missing root should be an access error, got {result:?}"
+    );
 }
 
 #[test]
