@@ -202,14 +202,9 @@ fn run_scenario(scenario: &str) -> Fixture {
 
 fn run_scenario_with_ignored_sigchld(scenario: &str) -> Fixture {
     let fixture = prepare_fixture(scenario);
-    let mut arguments = vec![
-        OsString::from("-c"),
-        OsString::from("trap '' CHLD; exec \"$@\""),
-        OsString::from("sh"),
-        current_exe().into(),
-    ];
+    let mut arguments = vec![OsString::from("--ignore-signal=CHLD"), current_exe().into()];
     arguments.extend(child_arguments());
-    let command = launch_command(Path::new("/bin/sh"), &arguments);
+    let command = launch_command(Path::new("/usr/bin/env"), &arguments);
     let output = scenario_output(command, scenario, fixture.path());
     assert_scenario_ran(scenario, &output);
     fixture

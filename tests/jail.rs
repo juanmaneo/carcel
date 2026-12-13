@@ -1501,12 +1501,14 @@ fn launch_and_relay_shutdown_failures_are_both_reported() {
         Fixture::new("egress-launch-shutdown-error").expect("the fixture should be created");
     let config = fixture.file("policy.toml");
     write_policy(&config, "[egress]\nallow = [\"example.com:443\"]\n");
-    // A SIG_IGN disposition for SIGCHLD survives `exec`, so the kernel reaps carcel's children
-    // without keeping their status, and each `Child::wait` on them fails with ECHILD. The launch
-    // and the relay shutdown then both fail, with no dependence on timing. The guest may still run
-    // before carcel loses its status, so the guest is `/bin/true`, which prints nothing.
-    let output = Command::new("/bin/sh")
-        .args(["-c", "trap '' CHLD; exec \"$@\"", "sh"])
+    // Give carcel an ignored SIGCHLD disposition. The kernel then reaps the launcher and the
+    // relay without keeping a status, so each `Child::wait` fails with ECHILD and both the
+    // launch and the relay shutdown report an error. `env --ignore-signal=CHLD` sets the
+    // disposition portably; a shell `trap '' CHLD` is not reliable because dash resets it to
+    // the default instead of ignoring it. The guest may still run before carcel loses its
+    // status, so it is `/bin/true`, which prints nothing.
+    let output = Command::new("/usr/bin/env")
+        .args(["--ignore-signal=CHLD"])
         .arg(env!("CARGO_BIN_EXE_carcel"))
         .args(["jail", "--config"])
         .arg(&config)
