@@ -1,5 +1,8 @@
 # carcel
 
+> [!WARNING]
+> **Work in progress.** Nothing here is stable yet: APIs, layout, and behavior can change at any time.
+
 A Rust workspace exploring a composable sandbox/libOS architecture. The current runnable PoC is a **policy-layer demonstration**, not a host-enforced container or a complete VM.
 
 ## Minimal Unix PoC
