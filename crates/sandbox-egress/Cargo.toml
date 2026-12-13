@@ -1,0 +1,11 @@
+[package]
+name = "sandbox-egress"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+thiserror = "2"

@@ -1,10 +1,12 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    fs,
+    fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    time::SystemTime,
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 const SYSTEM_BINDS: [(&str, &str); 4] = [
@@ -87,6 +89,19 @@ fn run_program(
     host_env: Option<(&str, &str)>,
     max_open_files: Option<u64>,
 ) -> Output {
+    run_command(root, guest, arguments, host_env, max_open_files)
+        .output()
+        .expect("test should be able to start the carcel binary")
+}
+
+/// The `carcel run` command for `guest` under `root`, which the caller starts.
+fn run_command(
+    root: &Path,
+    guest: &str,
+    arguments: &[&str],
+    host_env: Option<(&str, &str)>,
+    max_open_files: Option<u64>,
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_carcel"));
     if let Some((name, value)) = host_env {
         command.env(name, value);
@@ -98,6 +113,35 @@ fn run_program(
     command.arg("--ro-bind").arg(root.join("data")).arg("/data");
     // Under coverage the launcher process writes its profile at exit, after the host root is
     // detached, so the profile directory must stay reachable at the same path.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE")
+        && let Some(dir) = Path::new(&profile).parent()
+    {
+        command.arg("--bind").arg(dir).arg(dir);
+    }
+    for (source, target) in SYSTEM_BINDS {
+        command.arg("--ro-bind").arg(source).arg(target);
+    }
+    command
+        .arg("--")
+        .arg(guest)
+        .args(arguments)
+        .stdin(Stdio::null());
+    command
+}
+
+/// Runs `carcel run` like `run_program`, with `options` placed before the `--` separator.
+fn run_program_with_options(
+    root: &Path,
+    options: &[&str],
+    host_env: (&str, &str),
+    guest: &str,
+    arguments: &[&str],
+) -> Output {
+    let (name, value) = host_env;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_carcel"));
+    command.env(name, value).arg("run").args(options);
+    command.arg("--ro-bind").arg(root.join("data")).arg("/data");
+    // Keeps the coverage profile directory reachable, as explained in `run_program`.
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE")
         && let Some(dir) = Path::new(&profile).parent()
     {
@@ -131,6 +175,34 @@ fn require_namespaces(output: &Output) {
 fn is_namespace_denied(output: &Output) -> bool {
     !output.status.success()
         && String::from_utf8_lossy(&output.stderr).contains("unshare: unshare failed")
+}
+
+/// Polls `temp` until `carcel run` creates its staging root. Returns `None` when the launcher exits
+/// first, so a failed launch is reported by the caller instead of waiting forever. The launcher is
+/// killed after ten seconds, so a hang fails the test.
+fn wait_for_staging_root(child: &mut Child, temp: &Path) -> io::Result<Option<PathBuf>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        for listed in fs::read_dir(temp)? {
+            let entry = listed?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("carcel-run-")
+            {
+                return Ok(Some(entry.path()));
+            }
+        }
+        if child.try_wait()?.is_some() {
+            return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -327,6 +399,154 @@ fn guest_starts_with_clean_environment_and_fixed_path() {
 }
 
 #[test]
+fn explicit_environment_is_applied_and_path_remains_fixed() {
+    let root = fixture();
+    let script = after_start(
+        "test \"$HTTP_PROXY\" = http://127.0.0.1:3128 && test \"$CARCEL_TEST_VALUE\" = 'first=second' && test \"$PATH\" = /usr/bin:/bin",
+    );
+    let output = run_program_with_options(
+        &root,
+        &[
+            "--set-env",
+            "HTTP_PROXY=http://127.0.0.1:3128",
+            "--set-env",
+            "CARCEL_TEST_VALUE=first=second",
+        ],
+        ("HTTP_PROXY", "host-value"),
+        "/bin/sh",
+        &["-c", &script],
+    );
+    remove_fixture(&root);
+    require_namespaces(&output);
+    assert!(
+        output.status.success(),
+        "explicit values should reach the guest and PATH stay fixed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, GUEST_STARTED, "the guest should run");
+}
+
+#[test]
+fn passed_variable_unset_on_the_host_is_absent_from_the_guest() {
+    let root = fixture();
+    let script = after_start("test -z \"${CARCEL_RUN_UNSET+x}\" && echo unset-omitted");
+    let output = run_program_with_options(
+        &root,
+        &["--env", "CARCEL_RUN_UNSET"],
+        ("CARCEL_RUN_OTHER", "host-value"),
+        "/bin/sh",
+        &["-c", &script],
+    );
+    remove_fixture(&root);
+    require_namespaces(&output);
+    assert!(
+        output.status.success(),
+        "the guest should run when a passed name is unset on the host; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout, b"guest-started\nunset-omitted\n",
+        "a passed name that is unset on the host should be absent in the guest"
+    );
+}
+
+#[test]
+fn loopback_option_enables_guest_local_connections() {
+    let root = fixture();
+    let guest = "/usr/bin/python3";
+    let script = "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(1); c=socket.socket(); c.connect(s.getsockname()); a,_=s.accept(); c.sendall(b'x'); assert a.recv(1)==b'x'";
+    let output = run_program_with_options(
+        &root,
+        &["--loopback"],
+        ("CARCEL_UNUSED", "host-only"),
+        guest,
+        &["-c", script],
+    );
+    remove_fixture(&root);
+    require_namespaces(&output);
+    assert!(
+        output.status.success(),
+        "loopback should allow guest-local connections; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn helper_readiness_gates_guest_and_helper_stops_at_eof() {
+    let root = fixture();
+    let output = run_program_with_options(
+        &root,
+        &[
+            "--helper",
+            "/bin/sh",
+            "--helper-arg",
+            "-c",
+            "--helper-arg",
+            "printf 'ready\\n'; IFS= read -r line || true",
+        ],
+        ("CARCEL_UNUSED", "host-only"),
+        "/bin/sh",
+        &["-c", &after_start(":")],
+    );
+    remove_fixture(&root);
+    require_namespaces(&output);
+    assert!(
+        output.status.success(),
+        "the guest should start after its helper is ready and the helper should stop at EOF; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout, GUEST_STARTED,
+        "the guest should run after readiness"
+    );
+}
+
+#[test]
+fn helper_nonzero_exit_fails_the_run() {
+    let root = fixture();
+    let output = run_program_with_options(
+        &root,
+        &[
+            "--helper",
+            "/bin/sh",
+            "--helper-arg",
+            "-c",
+            "--helper-arg",
+            "printf 'ready\\n'; exit 3",
+        ],
+        ("CARCEL_UNUSED", "host-only"),
+        "/bin/true",
+        &[],
+    );
+    remove_fixture(&root);
+    require_namespaces(&output);
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("exited with exit status: 3"),
+        "a nonzero helper status should fail the run; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn relative_helper_program_is_rejected() {
+    let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+        .args(["run", "--helper", "relative/helper", "--", "/bin/true"])
+        .output()
+        .expect("test should be able to start the carcel binary");
+    assert!(
+        !output.status.success(),
+        "a helper with a relative program path should be rejected: {output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("helper program `relative/helper` must be an absolute path"),
+        "the error should name the rejected helper program; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn guest_exit_status_is_returned() {
     let root = fixture();
     let output = run_sh(&root, &after_start("exit 7"));
@@ -399,6 +619,40 @@ fn missing_unshare_cleans_up_staging_root() {
     assert_eq!(
         staging_count, 0,
         "a failed launch should leave no staging root"
+    );
+}
+
+#[test]
+fn staging_root_is_owner_only_while_the_guest_runs_and_removed_after() {
+    let root = fixture();
+    let temp = root.join("tmp");
+    fs::create_dir(&temp).expect("test should create a fresh TMPDIR");
+    let mut child = run_command(&root, "/bin/sleep", &["2"], None, None)
+        .env("TMPDIR", &temp)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("test should be able to start the carcel binary");
+    let staging = wait_for_staging_root(&mut child, &temp)
+        .expect("the TMPDIR should stay readable while carcel runs")
+        .expect("carcel run should create its staging root while the guest runs");
+    let mode = fs::metadata(&staging)
+        .expect("the staging root should be readable while the guest runs")
+        .mode()
+        & 0o777;
+    let output = child
+        .wait_with_output()
+        .expect("carcel run should finish after its guest");
+    let leftover = staging.exists();
+    remove_fixture(&root);
+    require_namespaces(&output);
+    assert_eq!(
+        mode, 0o700,
+        "the staging root should be created with mode 0700 while the guest runs"
+    );
+    assert!(
+        !leftover,
+        "the staging root should be removed after the run"
     );
 }
 
@@ -587,4 +841,167 @@ fn malformed_launcher_commands_report_usage_before_namespace_creation() {
             "malformed invocation {arguments:?} should fail with usage: {output:?}"
         );
     }
+}
+
+#[test]
+fn malformed_tmpfs_cwd_env_and_process_arguments_are_usage_errors() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    // A case with a complete command line ends with `-- /bin/true`, so the option it names is
+    // its only error. A case with a missing value omits `--`, which would be read as the value.
+    let cases: &[&[&[u8]]] = &[
+        &[b"run", b"--tmpfs"],
+        &[b"run", b"--tmpfs", b"/scratch"],
+        &[b"run", b"--tmpfs", b"/scratch", b"0", b"--", b"/bin/true"],
+        &[b"run", b"--tmpfs", b"/scratch", b"big", b"--", b"/bin/true"],
+        &[b"run", b"--tmpfs", b"/scratch", b"-1", b"--", b"/bin/true"],
+        &[b"run", b"--tmpfs", b"/\xff", b"64", b"--", b"/bin/true"],
+        &[
+            b"run",
+            b"--tmpfs",
+            b"/scratch",
+            b"\xff",
+            b"--",
+            b"/bin/true",
+        ],
+        &[b"run", b"--max-processes"],
+        &[b"run", b"--max-processes", b"0", b"--", b"/bin/true"],
+        &[b"run", b"--max-processes", b"many", b"--", b"/bin/true"],
+        &[b"run", b"--max-processes", b"\xff", b"--", b"/bin/true"],
+        &[
+            b"run",
+            b"--max-processes",
+            b"16",
+            b"--max-processes",
+            b"32",
+            b"--",
+            b"/bin/true",
+        ],
+        &[b"run", b"--cwd"],
+        &[b"run", b"--cwd", b"relative/dir", b"--", b"/bin/true"],
+        &[
+            b"run",
+            b"--cwd",
+            b"/a",
+            b"--cwd",
+            b"/b",
+            b"--",
+            b"/bin/true",
+        ],
+        &[b"run", b"--env"],
+        &[b"run", b"--env", b"PATH", b"--", b"/bin/true"],
+        &[b"run", b"--env", b"A=B", b"--", b"/bin/true"],
+        &[b"run", b"--env", b"", b"--", b"/bin/true"],
+        &[b"run", b"--env", b"HTTP_PROXY", b"--", b"/bin/true"],
+        &[b"run", b"--env", b"https_proxy", b"--", b"/bin/true"],
+        &[b"run", b"--env", b"\xff", b"--", b"/bin/true"],
+        &[b"run", b"--set-env"],
+        &[b"run", b"--set-env", b"NO_EQUALS", b"--", b"/bin/true"],
+        &[b"run", b"--set-env", b"=empty", b"--", b"/bin/true"],
+        &[b"run", b"--set-env", b"PATH=/bad", b"--", b"/bin/true"],
+        &[b"run", b"--set-env", b"\xff", b"--", b"/bin/true"],
+        &[b"run", b"--loopback", b"--loopback", b"--", b"/bin/true"],
+        &[b"run", b"--helper"],
+        &[b"run", b"--helper-arg", b"arg", b"--", b"/bin/true"],
+        &[b"run", b"--helper", b"/bin/sh", b"--helper-arg"],
+        &[b"run", b"--ro-bind"],
+        &[b"run", b"--ro-bind", b"/tmp"],
+    ];
+    for arguments in cases {
+        let words: Vec<&OsStr> = arguments
+            .iter()
+            .map(|word| OsStr::from_bytes(word))
+            .collect();
+        let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+            .args(&words)
+            .output()
+            .expect("test should be able to start the carcel binary");
+        assert!(
+            !output.status.success(),
+            "malformed arguments should fail: {words:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("usage: carcel run"),
+            "malformed arguments should print usage: {words:?}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn invalid_tmpfs_target_is_rejected_before_namespaces() {
+    let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+        .args(["run", "--tmpfs", "/..", "64", "--", "/bin/true"])
+        .output()
+        .expect("test should be able to start the carcel binary");
+    assert!(
+        !output.status.success(),
+        "a tmpfs with a parent-traversal target should be rejected: {output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid mount target `/..`"),
+        "the error should name the rejected tmpfs target; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn tmpfs_mount_conflicting_with_a_bind_is_rejected_before_namespaces() {
+    let root = fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+        .arg("run")
+        .arg("--bind")
+        .arg(root.join("data"))
+        .arg("/data")
+        .args(["--tmpfs", "/data", "64", "--", "/bin/true"])
+        .output()
+        .expect("test should be able to start the carcel binary");
+    remove_fixture(&root);
+    assert!(
+        !output.status.success(),
+        "a tmpfs on the target of a bind should be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("conflicts with another mount"),
+        "the error should report the tmpfs conflicting with the bind; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn guest_gets_tmpfs_working_directory_environment_and_process_limit() {
+    let root = fixture();
+    // `ulimit -u` is a bash builtin, and `/bin/sh` is not guaranteed to be bash.
+    let script = after_start(
+        "pwd; printf '%s\\n' \"$CARCEL_RUN_PASSED\"; ulimit -u; \
+         echo scratch-data > /scratch/file && echo scratch-ok; /bin/true && echo child-ok",
+    );
+    let output = run_program_with_options(
+        &root,
+        &[
+            "--tmpfs",
+            "/scratch",
+            "65536",
+            "--cwd",
+            "/data",
+            "--env",
+            "CARCEL_RUN_PASSED",
+            "--max-processes",
+            "16",
+        ],
+        ("CARCEL_RUN_PASSED", "passed-value"),
+        "/bin/bash",
+        &["-c", &script],
+    );
+    remove_fixture(&root);
+    require_namespaces(&output);
+    assert!(
+        output.status.success(),
+        "every step of the guest script should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout, b"guest-started\n/data\npassed-value\n16\nscratch-ok\nchild-ok\n",
+        "the guest should start in /data with the passed variable, a 16-process limit, a writable tmpfs, and a working child process"
+    );
 }

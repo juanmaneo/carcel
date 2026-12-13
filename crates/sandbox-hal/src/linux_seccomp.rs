@@ -65,6 +65,12 @@ pub enum Syscall {
     ProcessVmReadv,
     /// `process_vm_writev(2)`.
     ProcessVmWritev,
+    /// `pidfd_open(2)`.
+    PidfdOpen,
+    /// `pidfd_getfd(2)`.
+    PidfdGetfd,
+    /// `kcmp(2)`.
+    Kcmp,
     /// `keyctl(2)`.
     Keyctl,
     /// `add_key(2)`.
@@ -144,6 +150,9 @@ impl Syscall {
             Self::Ptrace => libc::SYS_ptrace as u32,
             Self::ProcessVmReadv => libc::SYS_process_vm_readv as u32,
             Self::ProcessVmWritev => libc::SYS_process_vm_writev as u32,
+            Self::PidfdOpen => libc::SYS_pidfd_open as u32,
+            Self::PidfdGetfd => libc::SYS_pidfd_getfd as u32,
+            Self::Kcmp => libc::SYS_kcmp as u32,
             Self::Keyctl => libc::SYS_keyctl as u32,
             Self::AddKey => libc::SYS_add_key as u32,
             Self::RequestKey => libc::SYS_request_key as u32,
@@ -191,6 +200,12 @@ pub fn deny_syscalls(syscalls: &[Syscall], errno: NonZeroU16) -> io::Result<()> 
     install_denial(&mut filter_program(syscalls, errno))
 }
 
+/// The `ioctl(2)` request that pushes a byte into a terminal's input queue. A guest that could
+/// issue it would type into the terminal of whoever started carcel.
+// libc declares the request as `c_ulong` on glibc and as `c_int` on musl. Both hold 0x5412, so
+// the cast to the filter's `u32` width is lossless.
+pub const TIOCSTI: u32 = libc::TIOCSTI as u32;
+
 /// Denies every `ioctl(2)` call whose request is `request` for the calling thread and for every
 /// process it starts later.
 ///
@@ -220,7 +235,28 @@ pub fn deny_ioctl(request: u32, errno: NonZeroU16) -> io::Result<()> {
 /// This function performs no fallible work. Errors installing the filter are reported by the
 /// subsequent command spawn.
 pub fn deny_child_process_creation(command: &mut Command, errno: NonZeroU16) {
-    let mut program = process_program(errno);
+    restrict_child(command, process_program(errno));
+}
+
+/// Restricts a command's child so it cannot create a namespace. Unlike
+/// [`deny_child_process_creation`], it still forks and starts threads.
+///
+/// A clone whose flags include a namespace flag, or any flag above the low 32 bits, returns
+/// `errno`. clone3 returns ENOSYS so glibc falls back to clone, because clone3 passes its flags
+/// in memory that the filter cannot read. `unshare(2)` and `setns(2)` are not covered; deny them
+/// with [`deny_syscalls`]. As for [`deny_child_process_creation`], the restriction persists across
+/// exec.
+///
+/// # Errors
+///
+/// This function performs no fallible work. Errors installing the filter are reported by the
+/// subsequent command spawn.
+pub fn deny_namespace_creation(command: &mut Command, errno: NonZeroU16) {
+    restrict_child(command, namespace_program(errno));
+}
+
+/// Installs `program` in the child that `command` starts, before the child executes its image.
+fn restrict_child(command: &mut Command, mut program: Vec<libc::sock_filter>) {
     // SAFETY: The program is built before fork and contains only plain data. The hook only
     // sets no_new_privs and installs that fixed-size program; its successful path allocates
     // nothing and takes no locks. The fixed program fits the filter length field. Standard
@@ -243,13 +279,32 @@ fn process_program(errno: NonZeroU16) -> Vec<libc::sock_filter> {
         jump(BPF_JEQ_K, libc::SYS_clone3 as u32, 0, 1),
         statement(BPF_RET_K, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
         jump(BPF_JEQ_K, libc::SYS_clone as u32, 0, 7),
-        statement(BPF_LD_W_ABS, 16),
+        statement(BPF_LD_W_ABS, CLONE_FLAGS_LOW_OFFSET),
         jump(BPF_JSET_K, 0x0001_0000, 0, 3),
-        jump(BPF_JSET_K, 0x7e02_0080, 2, 0),
-        statement(BPF_LD_W_ABS, 20),
+        jump(BPF_JSET_K, CLONE_NAMESPACE_FLAGS, 2, 0),
+        statement(BPF_LD_W_ABS, CLONE_FLAGS_HIGH_OFFSET),
         jump(BPF_JEQ_K, 0, 1, 0),
         statement(BPF_RET_K, deny),
         statement(BPF_RET_K, libc::SECCOMP_RET_ALLOW),
+        statement(BPF_RET_K, libc::SECCOMP_RET_ALLOW),
+    ]);
+    program
+}
+
+/// Builds the BPF program for [`deny_namespace_creation`]. It differs from [`process_program`]
+/// by allowing fork and clone calls without namespace flags, so the child can still run commands.
+fn namespace_program(errno: NonZeroU16) -> Vec<libc::sock_filter> {
+    let deny = libc::SECCOMP_RET_ERRNO | u32::from(errno.get());
+    let mut program = prologue(deny);
+    program.extend([
+        jump(BPF_JEQ_K, libc::SYS_clone3 as u32, 0, 1),
+        statement(BPF_RET_K, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
+        jump(BPF_JEQ_K, libc::SYS_clone as u32, 0, 5),
+        statement(BPF_LD_W_ABS, CLONE_FLAGS_LOW_OFFSET),
+        jump(BPF_JSET_K, CLONE_NAMESPACE_FLAGS, 2, 0),
+        statement(BPF_LD_W_ABS, CLONE_FLAGS_HIGH_OFFSET),
+        jump(BPF_JEQ_K, 0, 1, 0),
+        statement(BPF_RET_K, deny),
         statement(BPF_RET_K, libc::SECCOMP_RET_ALLOW),
     ]);
     program
@@ -367,6 +422,13 @@ const IOCTL_REQUEST_OFFSET: u32 = 24;
 /// The `ioctl` system call number, which the request filter matches. Linux system call numbers
 /// are small non-negative constants, so the cast is lossless.
 const SYS_IOCTL: u32 = libc::SYS_ioctl as u32;
+/// Namespace flags of `clone(2)`: CLONE_NEWTIME, CLONE_NEWNS, CLONE_NEWCGROUP, CLONE_NEWUTS,
+/// CLONE_NEWIPC, CLONE_NEWUSER, CLONE_NEWPID and CLONE_NEWNET.
+const CLONE_NAMESPACE_FLAGS: u32 = 0x7e02_0080;
+/// Offset of the low 32 bits of `clone(2)` flags, which are `seccomp_data.args[0]`.
+const CLONE_FLAGS_LOW_OFFSET: u32 = 16;
+/// Offset of the high 32 bits of `clone(2)` flags, which are `seccomp_data.args[0]`.
+const CLONE_FLAGS_HIGH_OFFSET: u32 = 20;
 /// Set in the number of every x32 system call on x86_64.
 #[cfg(target_arch = "x86_64")]
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;

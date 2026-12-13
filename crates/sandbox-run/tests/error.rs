@@ -1,5 +1,7 @@
 use sandbox_run::{PlanBuilder, RunError};
 use std::io;
+use std::path::PathBuf;
+use std::process::{Command, ExitStatus};
 
 #[test]
 fn unsupported_is_reported_as_unsupported_io_error() {
@@ -129,4 +131,107 @@ fn nested_mount_targets_are_rejected_at_build() {
             .contains("conflicts with another mount"),
         "the message should report the conflict; got `{io_error}`"
     );
+}
+
+#[test]
+fn relative_helper_is_reported_as_invalid_input() {
+    let error = io::Error::from(RunError::RelativeHelper {
+        program: PathBuf::from("bin/helper"),
+    });
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::InvalidInput,
+        "a relative helper path is a caller input error"
+    );
+    assert!(
+        error.to_string().contains("must be an absolute path"),
+        "the message should explain the rejected helper path; got `{error}`"
+    );
+}
+
+#[test]
+fn helper_start_keeps_the_cause_kind() {
+    let error = io::Error::from(RunError::HelperStart {
+        program: PathBuf::from("/bin/helper"),
+        source: io::Error::new(io::ErrorKind::NotFound, "missing executable"),
+    });
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::NotFound,
+        "helper startup should retain the operating-system error kind"
+    );
+    assert!(
+        error.to_string().contains("missing executable"),
+        "the helper error should preserve its cause; got `{error}`"
+    );
+}
+
+#[test]
+fn helper_not_ready_is_unexpected_eof() {
+    let error = io::Error::from(RunError::HelperNotReady {
+        program: PathBuf::from("/bin/helper"),
+    });
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof,
+        "a helper that does not become ready is an unexpected EOF"
+    );
+}
+
+#[test]
+fn helper_failure_is_reported_as_other() {
+    let status = failing_status();
+    assert_eq!(
+        status.code(),
+        Some(3),
+        "the fixture should exit with code 3"
+    );
+    let error = io::Error::from(RunError::HelperFailed {
+        program: PathBuf::from("/bin/helper"),
+        status,
+    });
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::Other,
+        "a non-zero helper status should be an Other error"
+    );
+    assert!(
+        error.to_string().contains("exit status: 3"),
+        "the helper's exit status should reach the message; got `{error}`"
+    );
+}
+
+#[test]
+fn guest_and_helper_failures_keep_both_causes() {
+    let error = io::Error::from(RunError::GuestAndHelper {
+        guest: Box::new(RunError::GuestStart {
+            source: io::Error::new(io::ErrorKind::NotFound, "missing guest"),
+        }),
+        helper: Box::new(RunError::HelperFailed {
+            program: PathBuf::from("/bin/helper"),
+            status: failing_status(),
+        }),
+    });
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::Other,
+        "two simultaneous launch failures should use Other"
+    );
+    assert!(
+        error.to_string().contains("missing guest") && error.to_string().contains("exit status: 3"),
+        "both failures should reach the message; got `{error}`"
+    );
+}
+
+fn failing_status() -> ExitStatus {
+    Command::new(std::env::current_exe().expect("the test executable should be known"))
+        .args(["--exact", "helper_exit_child", "--ignored", "--nocapture"])
+        .status()
+        .expect("the status fixture should start")
+}
+
+#[test]
+#[ignore = "started by error conversion tests to obtain a portable non-zero ExitStatus"]
+fn helper_exit_child() {
+    std::process::exit(3);
 }

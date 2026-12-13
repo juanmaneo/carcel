@@ -19,6 +19,7 @@ members = [
     "crates/sandbox-wire",
     "crates/sandbox-run",
     "crates/sandbox-hal",
+    "crates/sandbox-egress",
     "crates/minivm",
     "crates/minivm-vmm",
     "crates/minivm-libos",
@@ -38,8 +39,12 @@ sandbox-view = { path = "crates/sandbox-view", version = "0.1.0" }
 unsafe_code = "forbid"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+sandbox-egress = { path = "crates/sandbox-egress", version = "0.1.0" }
 sandbox-hal = { path = "crates/sandbox-hal", version = "0.1.0" }
 sandbox-jail = { path = "crates/sandbox-jail", version = "0.1.0" }
 sandbox-pal = { path = "crates/sandbox-pal", version = "0.1.0" }
 sandbox-perm = { path = "crates/sandbox-perm", version = "0.1.0" }
 sandbox-run = { path = "crates/sandbox-run", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }

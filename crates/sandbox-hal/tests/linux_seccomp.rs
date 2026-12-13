@@ -19,7 +19,7 @@ const DONE_PREFIX: &str = "scenario-ok:";
 const ENOSYS: u16 = 38;
 const EINVAL: i32 = 22;
 
-const ALL_SYSCALLS: [Syscall; 45] = [
+const ALL_SYSCALLS: [Syscall; 48] = [
     Syscall::Mount,
     Syscall::Umount2,
     Syscall::PivotRoot,
@@ -40,6 +40,9 @@ const ALL_SYSCALLS: [Syscall; 45] = [
     Syscall::Ptrace,
     Syscall::ProcessVmReadv,
     Syscall::ProcessVmWritev,
+    Syscall::PidfdOpen,
+    Syscall::PidfdGetfd,
+    Syscall::Kcmp,
     Syscall::Keyctl,
     Syscall::AddKey,
     Syscall::RequestKey,

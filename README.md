@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Work in progress.** Nothing here is stable yet: APIs, layout, and behavior can change at any time.
 
-A Rust workspace exploring a composable sandbox/libOS architecture. The current runnable PoC is a **policy-layer demonstration**, not a host-enforced container or a complete VM.
+A Rust workspace exploring a composable sandbox/libOS architecture. The Unix PoC below is a **policy-layer demonstration**, not a host-enforced container or a complete VM. On Linux, `carcel jail` runs a command under kernel-enforced namespaces, mounts, and seccomp filters; see the `carcel jail` section.
 
 ## Minimal Unix PoC
 
@@ -38,7 +38,94 @@ cargo run -- /tmp/carcel-root --write /data/message
 
 The CLI constructs the Unix PAL over the supplied root, binds host `data/` read-only at virtual `/data`, binds host `scratch/` read-write at virtual `/scratch`, hides virtual `/secret`, assigns virtual uid/gid `1000`, and routes opens and reads/writes through `view → perm → jail → PAL`. An optional final argument supplies a chmod-style virtual mode specification, parsed by the portable `sandbox_perm::apply_chmod_spec` (octal such as `0600`, or symbolic such as `u+r`). This changes only virtual metadata; it does not change host permissions. `ROOT` must contain both `data/` and `scratch/`.
 
-`ROOT` is an explicit trusted host directory supplied by the operator. This policy CLI does not call `chroot`, create OS namespaces, launch arbitrary guests, or claim confinement from malicious native code. The separate Linux-only `carcel run` launcher applies namespace and mount isolation to a native guest, denies fork/vfork and process-form clone plus mount/unshare syscalls, and starts it with a clean environment and fixed `PATH=/usr/bin:/bin`; selected host environment variables are not passed through. `--max-open-files COUNT` sets matching soft and hard `RLIMIT_NOFILE` values before the guest starts. `execve`/`execveat` remain allowed, so a guest can replace its image with another executable visible in the filesystem. The launcher remains a PoC: descriptors above stderr are marked close-on-exec before the guest starts (requires Linux 5.11 or newer), and CPU, memory, and other resource controls are incomplete; do not treat it as a production boundary for hostile native code.
+`ROOT` is an explicit trusted host directory supplied by the operator. This policy CLI does not call `chroot`, create OS namespaces, launch arbitrary guests, or claim confinement from malicious native code. The separate Linux-only `carcel run` launcher applies namespace and mount isolation to a native guest, denies mount, namespace, and kernel-control syscalls, and starts it with a clean environment and fixed `PATH=/usr/bin:/bin`. Host variables reach the guest only when named with `--env NAME`; `--set-env NAME=VALUE` sets an explicit guest value. Without `--max-processes COUNT` the guest cannot fork, vfork, or create processes through clone; with it, child processes are allowed up to `COUNT` tasks and namespace creation stays denied. `--max-open-files COUNT` sets matching soft and hard `RLIMIT_NOFILE` values before the guest starts. `--cwd DIR` (absolute), `--bind SRC DST`, `--ro-bind SRC DST`, and `--tmpfs DST BYTES` set the working directory and the mounts of the new root. `--loopback` brings up only the new namespace's loopback interface. `--helper PROGRAM` starts a helper before the guest; it must print `ready` followed by a newline, and its stdin is closed when the guest exits. `--helper-arg ARG` adds an argument to the most recently declared helper. `execve`/`execveat` remain allowed, so a guest can replace its image with another executable visible in the filesystem. The launcher remains a PoC: descriptors above stderr are marked close-on-exec before the guest starts (requires Linux 5.11 or newer), and CPU, memory, and other resource controls are incomplete; do not treat it as a production boundary for hostile native code.
+
+## `carcel jail` (Linux)
+
+`carcel jail` runs one command in a jail. The guest sees the project directory at `/project`, and by default it cannot write to it. The jail uses the same namespace, mount, and seccomp code as `carcel run`, driven by a policy whose defaults are read-only.
+
+```sh
+carcel jail PROJECT -- COMMAND [ARG]...
+carcel jail --config jail.toml PROJECT -- COMMAND [ARG]...
+```
+
+```sh
+cargo build
+target/debug/carcel jail ./my-project -- /bin/sh -c 'ls /project; echo x > /project/new'
+```
+
+The write fails with `Read-only file system` unless the policy grants `read-write`. `--config` must come before `PROJECT`.
+
+### What the guest sees
+
+| Guest path | Contents | Access |
+| --- | --- | --- |
+| `/project` | the project directory; the working directory at start | read-only by default |
+| `/tmp` | empty tmpfs, 64 MiB by default; exec allowed | read-write |
+| `/usr`, `/bin`, `/lib`, `/lib64` | the host's directories | read-only |
+| `/dev/zero`, `/dev/random`, `/dev/urandom` | device nodes | read-only |
+| `/dev/null` | device node | read-write |
+| `/run/carcel-egress` | private relay socket; present only when egress is enabled | read-only |
+| `/carcel` | read-only executable used by the bridge helper; present only when egress is enabled | read-only |
+| `127.0.0.1:3128` | local HTTP CONNECT bridge; present only when egress is enabled | loopback only |
+
+Nothing else exists in the guest: there is no `/etc`, `/home`, `/proc`, or `/sys`, and the guest root is read-only. The guest runs as root inside its user namespace, which maps to your uid on the host. The launcher passes an empty environment, except `PATH=/usr/bin:/bin` and the `env.pass` variables that are set on the host.
+
+### Policy file
+
+`--config FILE` reads a TOML policy. Every key is optional, and an unknown key is an error. Without `--config` the defaults below apply.
+
+```toml
+[project]
+access = "read-only"          # "read-only" (default) or "read-write"
+
+[limits]
+max_open_files = 1024         # RLIMIT_NOFILE, soft and hard
+max_processes = 128           # RLIMIT_NPROC; threads count too
+tmp_bytes = 67108864          # size of /tmp in bytes
+
+[env]
+pass = ["LANG"]               # host variables copied into the guest when set
+
+[egress]
+allow = []                     # empty by default: no proxy and no loopback
+
+[[mount]]
+source = "/home/me/datasets"  # absolute host path; symlinks are resolved
+target = "/data"              # absolute guest path
+access = "read-only"          # "read-only" (default) or "read-write"
+```
+
+- `access` accepts only `read-only` and `read-write`. A missing value means read-only, for `[project]` and for each `[[mount]]`.
+- A limit of zero is refused. Child processes are allowed up to `max_processes` tasks in total. `jail` cannot deny them; use `carcel run` without `--max-processes` for that.
+- A mount `source` must be an absolute path that exists. A mount `target` must be an absolute guest path other than `/`, and it cannot equal, contain, or lie inside another target. The fixed targets count, so `target = "/usr/local"` is refused.
+- `env.pass` names cannot be `PATH`, proxy variables, or names containing `=` or NUL. The jail controls `HTTPS_PROXY` when egress is enabled.
+- `[egress].allow` accepts exact `host:port` entries, such as `"api.example.com:443"` or `"203.0.113.8:443"`. A missing or empty list preserves the default: no proxy, no loopback interface, and no network access.
+- A nonempty egress list starts a host-side relay and a jailed loopback bridge. The guest receives `HTTPS_PROXY` and `https_proxy` set to `http://127.0.0.1:3128`; clients must honor one of these variables to use the proxy. Direct outbound connections remain blocked by the network namespace.
+- The relay admits only HTTP `CONNECT` requests whose exact authority is allowlisted. For DNS names it resolves on the host and checks that the TLS ClientHello SNI matches the requested name. ECH is refused because the relay cannot inspect its inner server name. IP-literal entries skip SNI validation.
+- Egress rules are host-and-port filters, not URL, path, account, or tenant filters. DNS names may resolve to private addresses, so an allowed hostname can create SSRF exposure; IP literals can reach exactly the address you allow. Shared CDNs can serve many tenants from one hostname or address. Allow only destinations the guest is trusted to contact.
+- Tools that ignore `HTTPS_PROXY` cannot use egress. Clients that need `/etc` files such as CA bundles or resolver settings may also fail in this minimal root.
+- A policy file inside a tree that the guest can write is refused, because the guest could rewrite the policy that the next run reads.
+- The exit status is the guest's exit code. A guest killed by signal `N` exits with `128 + N`. A launch failure prints the error chain and exits with 1.
+
+### Enforcement and limits
+
+Enforced by the kernel:
+
+- **Filesystem.** Only the trees above are mounted. The host root is detached after `pivot_root`, and the new root is read-only.
+- **Network.** With no egress allowlist, the guest's network namespace has no interface up, so connections fail, including to loopback. With egress enabled, only `lo` is brought up; an in-namespace TCP bridge reaches a host-side Unix-socket relay, which enforces the CONNECT allowlist. No guest interface has a route to the host or the wider network.
+- **Kernel interfaces.** `mount`, `unshare`, `setns`, `pivot_root`, `ptrace`, `bpf`, `io_uring`, module loading, keyrings, and clock or hostname changes return `EPERM`. The full list is `GUEST_DENIED` in `crates/sandbox-run/src/enter.rs`. Namespace-creating `clone` also returns `EPERM`, and terminal input injection (`TIOCSTI`) is denied.
+- **Limits.** `RLIMIT_NOFILE` and `RLIMIT_NPROC` are set to the policy values, with hard limits equal to soft limits, so the guest cannot raise them. `/tmp` is capped by its tmpfs size.
+
+Not enforced:
+
+- CPU time, memory, and disk usage are unlimited. A read-write project can fill the host disk, and `tmp_bytes` covers only `/tmp`.
+- The seccomp filters deny a list of calls; they do not allow only a list. `execve` is allowed, so the guest can run any executable it can see, including one in `/tmp`.
+- Threads count toward `max_processes`, so the guest can fork up to that limit.
+- The guest shares the host kernel. A kernel bug reachable through unprivileged user namespaces is outside this boundary. Only a VM tier would remove that dependency.
+- Tools that need `/etc` (CA bundles, resolver configuration, passwd entries) or `/proc` fail inside the jail.
+- A project or mount source that has a mount point beneath it fails before the guest starts, with `bind a host directory: Invalid argument`. This is fail-closed, but it is a usability limit.
+- Only Linux on x86_64 is verified. The launcher needs unprivileged user namespaces and util-linux `unshare`.
 
 ## Current scope and limitations
 
@@ -46,7 +133,7 @@ The CLI constructs the Unix PAL over the supplied root, binds host `data/` read-
 - Unix filesystem operations use descriptor-relative `rustix` calls and reject symlinks during component opens. This is conservative but is not a proof of race-free resolution.
 - `sandbox-pal-windows` implements the PAL with `std` filesystem operations that refuse reparse points, but only on Windows. Other hosts get a fail-closed build where every operation returns `Unsupported`. The Linux gate exercises only the fail-closed path, so the Windows implementation is not verified on real Windows.
 - `sandbox-jail` accounts for operations, open handles, sockets, file size, and bytes written. `Sandbox::connect` checks an exact `(address, port)` allowlist before the PAL and returns a socket supporting `send`/`recv`; socket and operation quotas are applied. `Sandbox::sleep` checks a sleep limit before the PAL. `Sandbox::wall_time` applies the configured host or fixed wall-clock policy, `monotonic_time` remains PAL-driven, and `hostname` exposes a validated virtual hostname; all three consume operation quota. These APIs affect only guests that call through the libOS. Native ELF system clock/hostname calls are not virtualized. The Linux launcher restricts process creation but does not prevent `execve`/`execveat` image replacement, and CPU, guest-memory, and full process-tree policies remain incomplete.
-- `sandbox-view` parses only the filesystem subset `--bind`, `--ro-bind`, `--hide`, and `--ro`. It is not the bubblewrap launcher and does not create namespaces, tmpfs mounts, or process isolation. Separately, Linux `carcel run` applies namespace/mount isolation, closes inherited descriptors, and can enforce an inherited open-file cap with `--max-open-files`; CPU, memory, and other resource limits are not controlled, so it is not a production-grade sandbox.
+- `sandbox-view` parses only the filesystem subset `--bind`, `--ro-bind`, `--hide`, and `--ro`. It is not the bubblewrap launcher and does not create namespaces, tmpfs mounts, or process isolation. Separately, Linux `carcel run` and `carcel jail` apply namespace/mount isolation and close inherited descriptors, and they can enforce open-file and process caps; `jail` has no network unless its policy explicitly enables allowlisted HTTPS proxy egress. CPU, memory, and disk limits are not controlled, so neither command is a production-grade sandbox.
 - `sandbox-broker` provides an in-process session with bounded handles and I/O requests through the policy stack. It has no transport and is not yet an untrusted-guest security boundary.
 - `sandbox-wire` decodes bounded, versioned binary frames (open/read/write/close; big-endian, `u16` lengths, `u64` session handles) into broker calls and maps every failure to a status byte. Reads and writes are capped at 32 KiB by the broker. `read_frame`/`write_frame` carry frames over any stream as a big-endian `u32` length prefix (bounded by the maximum frame size, clean EOF is `None`, truncation is `UnexpectedEof`). `serve` runs a whole session over a reader/writer pair until clean EOF (policy failures become status bytes; framing and stream failures end the session as `FrameError`). `Client` implements the same protocol over a reader/writer pair. Transport and malformed-response failures invalidate the client session; valid server errors do not. There is no vsock transport yet.
 - `minivm` and `minivm-libos` currently provide policy/resource primitives. `minivm` validates bounded static x86_64 ELF images, recognizes the Xen PVH physical-entry note, and can copy validated load segments plus zero-filled tails through a caller-supplied guest-physical-memory interface; this does not map memory or enter the guest. `minivm-libos::MemFs` is a read-only translator for one caller-borrowed root file. `minivm-libos::RamFs` provides a caller-backed, fixed-capacity writable root containing a fixed array of files, with stable object IDs by array order, partial writes, zero-filled gaps, and logical resizing. `FileDescriptorTable` adds generation-checked file and directory opens/closes, per-descriptor access rights, seek/read/write/resize operations, directory enumeration, and namespace-routed I/O. `AddressSpace` maintains bounded W^X-checked mappings and exposes a no-allocation mapping iterator for backend synchronization. Persistent metadata, process model, and Linux-compatible guest ABI remain future work. The Linux x86_64 `minivm-vmm` crate can boot that minimal PVH image on KVM and collect port `0xE9` output until `hlt`; the default boot bounds RAM at 16 MiB, vCPU exits at 1000, and console output at 64 KiB. The guest ABI remains only a minimal PVH entry contract: there is no interrupt handling, device model, Linux-compatible ABI, or complete unikernel yet.

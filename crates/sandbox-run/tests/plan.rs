@@ -1,5 +1,5 @@
-use sandbox_run::{MountKind, PlanBuilder, RunError};
-use std::{num::NonZeroU64, path::Path};
+use sandbox_run::{MountKind, PlanBuilder, ProcessPolicy, RunError};
+use std::{ffi::OsString, num::NonZeroU64, path::Path};
 
 #[test]
 fn accepts_disjoint_targets_and_keeps_order_and_kinds() {
@@ -143,5 +143,166 @@ fn syscall_error_keeps_the_os_error_kind() {
         error.kind(),
         std::io::ErrorKind::PermissionDenied,
         "a syscall failure should keep the kind of its OS error"
+    );
+}
+
+#[test]
+fn tmpfs_is_kept_in_the_plan() {
+    let mut builder = PlanBuilder::new();
+    builder
+        .tmpfs("/tmp", NonZeroU64::new(65536).expect("65536 is non-zero"))
+        .expect("a valid tmpfs target should be accepted");
+    let plan = builder.build().expect("a plan with one tmpfs should build");
+
+    let tmpfs = plan.tmpfs();
+    assert_eq!(tmpfs.len(), 1, "the tmpfs should be kept in the plan");
+    assert_eq!(
+        tmpfs[0].target.components(),
+        ["tmp"],
+        "the tmpfs should be mounted at /tmp"
+    );
+    assert_eq!(
+        tmpfs[0].max_bytes.get(),
+        65536,
+        "the tmpfs should keep its size limit"
+    );
+}
+
+#[test]
+fn tmpfs_root_target_is_rejected() {
+    let error = PlanBuilder::new()
+        .tmpfs("/", NonZeroU64::new(65536).expect("65536 is non-zero"))
+        .map(|_| ())
+        .expect_err("a tmpfs on the root must be rejected");
+    assert!(
+        matches!(error, RunError::ConflictingTarget { .. }),
+        "a tmpfs on the root should be a conflict, got {error:?}"
+    );
+}
+
+#[test]
+fn tmpfs_malformed_target_is_rejected() {
+    let error = PlanBuilder::new()
+        .tmpfs(
+            "/../tmp",
+            NonZeroU64::new(65536).expect("65536 is non-zero"),
+        )
+        .map(|_| ())
+        .expect_err("a traversal tmpfs target must be rejected");
+    assert!(
+        matches!(error, RunError::InvalidTarget { .. }),
+        "a `..` tmpfs target should be an invalid target, got {error:?}"
+    );
+}
+
+#[test]
+fn tmpfs_nested_in_a_mount_is_rejected_at_build() {
+    let mut builder = PlanBuilder::new();
+    builder
+        .bind("/host/data", "/data")
+        .expect("the outer target should be accepted");
+    builder
+        .tmpfs(
+            "/data/tmp",
+            NonZeroU64::new(65536).expect("65536 is non-zero"),
+        )
+        .expect("the inner tmpfs is only checked when the plan is built");
+    let error = builder
+        .build()
+        .expect_err("a tmpfs nested in a mount target must conflict");
+    assert!(
+        matches!(error, RunError::ConflictingTarget { .. }),
+        "a tmpfs nested in a mount should be a conflict, got {error:?}"
+    );
+}
+
+#[test]
+fn mount_nested_in_a_tmpfs_is_rejected_at_build() {
+    let mut builder = PlanBuilder::new();
+    builder
+        .tmpfs("/data", NonZeroU64::new(65536).expect("65536 is non-zero"))
+        .expect("the outer tmpfs target should be accepted");
+    builder
+        .bind("/host/x", "/data/x")
+        .expect("the inner bind is only checked when the plan is built");
+    let error = builder
+        .build()
+        .expect_err("a mount nested in a tmpfs target must conflict");
+    assert!(
+        matches!(error, RunError::ConflictingTarget { .. }),
+        "a mount nested in a tmpfs should be a conflict, got {error:?}"
+    );
+}
+
+#[test]
+fn processes_are_denied_by_default() {
+    let plan = PlanBuilder::new()
+        .build()
+        .expect("an empty plan should build");
+    assert_eq!(
+        plan.processes(),
+        ProcessPolicy::Denied,
+        "a plan should deny process creation until max_processes is called"
+    );
+}
+
+#[test]
+fn max_processes_is_kept_in_the_plan() {
+    let mut builder = PlanBuilder::new();
+    builder.max_processes(NonZeroU64::new(16).expect("16 is non-zero"));
+    let plan = builder
+        .build()
+        .expect("a plan with a process limit should build");
+    assert_eq!(
+        plan.processes(),
+        ProcessPolicy::Limited(NonZeroU64::new(16).expect("16 is non-zero")),
+        "the configured process limit should be retained"
+    );
+}
+
+#[test]
+fn loopback_is_disabled_by_default_and_can_be_enabled() {
+    let empty = PlanBuilder::new()
+        .build()
+        .expect("an empty plan should build");
+    assert!(!empty.loopback(), "loopback should remain down by default");
+
+    let mut builder = PlanBuilder::new();
+    builder.loopback();
+    let plan = builder.build().expect("a loopback plan should build");
+    assert!(
+        plan.loopback(),
+        "the plan should retain the loopback setting"
+    );
+}
+
+#[test]
+fn helper_keeps_absolute_program_and_arguments() {
+    let mut builder = PlanBuilder::new();
+    builder
+        .helper("/usr/bin/helper", ["--port".into(), "3128".into()])
+        .expect("an absolute helper path should be accepted");
+    let plan = builder.build().expect("a helper plan should build");
+    assert_eq!(plan.helpers().len(), 1, "one helper should be retained");
+    assert_eq!(
+        plan.helpers()[0].program(),
+        Path::new("/usr/bin/helper"),
+        "the helper program should be retained"
+    );
+    assert_eq!(
+        plan.helpers()[0].arguments(),
+        ["--port", "3128"].map(OsString::from),
+        "the helper arguments should be retained in order"
+    );
+}
+
+#[test]
+fn relative_helper_path_is_rejected() {
+    let error = PlanBuilder::new()
+        .helper("bin/helper", std::iter::empty())
+        .expect_err("a helper program path must be absolute");
+    assert!(
+        matches!(error, RunError::RelativeHelper { .. }),
+        "the relative path should produce RelativeHelper, got {error:?}"
     );
 }

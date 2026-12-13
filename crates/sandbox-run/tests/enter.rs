@@ -26,12 +26,14 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     /// `create_dir` fails on any existing entry (including a planted symlink), so the
-    /// directory is guaranteed fresh; mode 0700 keeps other users out.
+    /// directory is guaranteed fresh; mode 0700 keeps other users out. The directory is not under
+    /// `CARGO_TARGET_TMPDIR`: under coverage that lies inside the profile directory, which the nested
+    /// scenarios bind, and a plain bind of a directory that holds a locked child mount fails with EINVAL.
     fn new(scenario: &str) -> io::Result<Self> {
         loop {
             let serial = FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-                .join(format!("enter-{scenario}-{}-{serial}", std::process::id()));
+            let path =
+                env::temp_dir().join(format!("enter-{scenario}-{}-{serial}", std::process::id()));
             match fs::DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -64,6 +66,58 @@ const GUEST_THREAD_MARKER: &str = "guest-thread-ok";
 /// Printed by a nested guest shell, which exists only if the outer shell could fork.
 const NESTED_SHELL_MARKER: &str = "nested-shell-ran";
 const NESTED_SHELL_SCRIPT: &str = "sh -c 'echo nested-shell-ran'; true";
+/// Writes `allowed` if `TIOCSTI` (0x5412) succeeds on stdin, otherwise `denied:` and the errno
+/// text. Under the guest policy the call fails with EPERM before the kernel runs it. Without the
+/// policy, a stdin that is not a terminal fails with ENOTTY, so the expected text tells them apart.
+/// The argument is a variable because perl's `ioctl` writes through it, and a literal is read-only.
+const TIOCSTI_SCRIPT: &str = r#"my $arg = "x"; open(my $fh, '>', '/rw/ioctl') or die "open: $!"; if (defined ioctl(STDIN, 0x5412, $arg)) { print $fh "allowed" } else { print $fh "denied: $!" } close($fh) or die "close: $!";"#;
+/// Each guest makes one system call that the guest policy denies and records the errno text in
+/// `/rw/result`. The arguments are dummy values: a denied call fails with EPERM before the kernel
+/// checks them, while an allowed call fails with another errno, so the expected text tells them
+/// apart.
+const PIDFD_OPEN_SCRIPT: &str = r#"import os
+result = "allowed"
+try:
+    os.pidfd_open(0)
+except OSError as error:
+    result = error.strerror
+with open("/rw/result", "w") as file:
+    file.write(result)
+"#;
+const PIDFD_GETFD_SCRIPT: &str = r#"import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+result = "allowed"
+if libc.syscall(438, -1, 0, 0) == -1:
+    result = os.strerror(ctypes.get_errno())
+with open("/rw/result", "w") as file:
+    file.write(result)
+"#;
+/// The kcmp number is architecture specific, so the script selects it from the machine name.
+const KCMP_SCRIPT: &str = r#"import ctypes, os, platform
+number = {"x86_64": 312, "aarch64": 272}[platform.machine()]
+libc = ctypes.CDLL(None, use_errno=True)
+result = "allowed"
+if libc.syscall(number, 0, 0, 0, 0, 0) == -1:
+    result = os.strerror(ctypes.get_errno())
+with open("/rw/result", "w") as file:
+    file.write(result)
+"#;
+/// Creates empty files in `/scratch` until one fails, then records the count and the errno name.
+/// The loop stops at 4096, so a tmpfs without an inode limit reports that bound instead of filling
+/// memory.
+const CREATE_FILES_SCRIPT: &str = r#"import errno, os
+created = 0
+failure = "none"
+while created < 4096:
+    try:
+        os.close(os.open("/scratch/file-%d" % created, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except OSError as error:
+        failure = errno.errorcode[error.errno]
+        break
+    created += 1
+with open("/rw/result", "w") as file:
+    file.write("%d %s" % (created, failure))
+"#;
 
 /// Failures of the child entry point. Each one means the scenario did not run as the parent
 /// expects, so the child exits non-zero and the parent test fails.
@@ -141,6 +195,21 @@ fn assert_scenario_ran(scenario: &str, output: &Output) {
 fn run_scenario(scenario: &str) -> Fixture {
     let fixture = prepare_fixture(scenario);
     let command = launch_command(&current_exe(), &child_arguments());
+    let output = scenario_output(command, scenario, fixture.path());
+    assert_scenario_ran(scenario, &output);
+    fixture
+}
+
+fn run_scenario_with_ignored_sigchld(scenario: &str) -> Fixture {
+    let fixture = prepare_fixture(scenario);
+    let mut arguments = vec![
+        OsString::from("-c"),
+        OsString::from("trap '' CHLD; exec \"$@\""),
+        OsString::from("sh"),
+        current_exe().into(),
+    ];
+    arguments.extend(child_arguments());
+    let command = launch_command(Path::new("/bin/sh"), &arguments);
     let output = scenario_output(command, scenario, fixture.path());
     assert_scenario_ran(scenario, &output);
     fixture
@@ -228,17 +297,30 @@ fn child_missing_guest(base: &Path) -> Result<(), ChildError> {
 }
 
 /// Creates a root containing the system binaries used by direct guest commands.
-fn system_plan(base: &Path, max_open_files: Option<NonZeroU64>) -> Result<Plan, ChildError> {
+fn system_plan(
+    base: &Path,
+    max_open_files: Option<NonZeroU64>,
+    max_processes: Option<NonZeroU64>,
+) -> Result<Plan, ChildError> {
+    let mut builder = system_builder(base)?;
+    if let Some(limit) = max_open_files {
+        builder.max_open_files(limit);
+    }
+    if let Some(processes) = max_processes {
+        builder.max_processes(processes);
+    }
+    Ok(builder.build()?)
+}
+
+/// The system binaries and the writable `/rw` bind that direct guest commands share.
+fn system_builder(base: &Path) -> Result<PlanBuilder, ChildError> {
     let mut builder = PlanBuilder::new();
     for system_dir in ["/usr", "/bin", "/lib", "/lib64"] {
         builder.read_only_bind(system_dir, system_dir)?;
     }
     builder.bind(base.join("rw"), "/rw")?;
     add_profile_directory(&mut builder)?;
-    if let Some(limit) = max_open_files {
-        builder.max_open_files(limit);
-    }
-    Ok(builder.build()?)
+    Ok(builder)
 }
 
 fn child_guest_tool(
@@ -249,8 +331,8 @@ fn child_guest_tool(
 ) -> Result<(), ChildError> {
     let mut guest = Command::new(program);
     guest.args(arguments);
-    let status =
-        enter(&system_plan(base, None)?, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    let status = enter(&system_plan(base, None, None)?, &base.join("root"), guest)
+        .map_err(ChildError::Enter)?;
     assert_eq!(
         status.code(),
         Some(expected_code),
@@ -262,8 +344,8 @@ fn child_guest_tool(
 fn child_guest_fork_denied(base: &Path) -> Result<(), ChildError> {
     let mut guest = Command::new("/bin/sh");
     guest.args(["-c", NESTED_SHELL_SCRIPT]);
-    let status =
-        enter(&system_plan(base, None)?, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    let status = enter(&system_plan(base, None, None)?, &base.join("root"), guest)
+        .map_err(ChildError::Enter)?;
     assert!(
         !status.success(),
         "guest shell must fail when fork is denied"
@@ -273,7 +355,7 @@ fn child_guest_fork_denied(base: &Path) -> Result<(), ChildError> {
 
 fn child_guest_plain_command(base: &Path) -> Result<(), ChildError> {
     let status = enter(
-        &system_plan(base, None)?,
+        &system_plan(base, None, None)?,
         &base.join("root"),
         Command::new("/bin/true"),
     )
@@ -283,7 +365,11 @@ fn child_guest_plain_command(base: &Path) -> Result<(), ChildError> {
 }
 
 fn child_guest_open_file_limit(base: &Path) -> Result<(), ChildError> {
-    let plan = system_plan(base, Some(NonZeroU64::new(64).expect("64 is non-zero")))?;
+    let plan = system_plan(
+        base,
+        Some(NonZeroU64::new(64).expect("64 is non-zero")),
+        None,
+    )?;
     let mut guest = Command::new("/bin/sh");
     guest.args(["-c", "ulimit -n > /rw/open-limit"]);
     let status = enter(&plan, &base.join("root"), guest).map_err(ChildError::Enter)?;
@@ -316,6 +402,271 @@ fn child_guest_thread(base: &Path) -> Result<(), ChildError> {
     let status = enter(&builder.build()?, &base.join("root"), guest).map_err(ChildError::Enter)?;
     assert!(status.success(), "guest thread program should run");
     Ok(())
+}
+
+fn child_tmpfs_limit(base: &Path) -> Result<(), ChildError> {
+    let mut builder = PlanBuilder::new();
+    builder.tmpfs(
+        "/scratch",
+        NonZeroU64::new(65536).expect("65536 is non-zero"),
+    )?;
+    add_profile_directory(&mut builder)?;
+    enter_namespace(&builder.build()?, &base.join("root")).map_err(ChildError::Enter)?;
+
+    fs::write("/scratch/small", "x")
+        .expect("a small write within the tmpfs size limit should succeed");
+    let error = fs::write("/scratch/big", vec![0_u8; 131_072])
+        .expect_err("a write past the tmpfs size limit should fail");
+    assert_eq!(
+        error.raw_os_error(),
+        Some(rustix::io::Errno::NOSPC.raw_os_error()),
+        "a write past the tmpfs size limit should fail with ENOSPC"
+    );
+    Ok(())
+}
+
+fn child_tmpfs_under_file(base: &Path) -> Result<(), ChildError> {
+    let new_root = base.join("tmpfs-blocked");
+    fs::create_dir(&new_root)?;
+    fs::write(new_root.join("scratch"), "")?;
+    let mut builder = PlanBuilder::new();
+    builder.tmpfs(
+        "/scratch",
+        NonZeroU64::new(65536).expect("65536 is non-zero"),
+    )?;
+    child_expect_failure(&builder.build()?, &new_root, "create a mount point")
+}
+
+fn child_guest_process_limit(base: &Path) -> Result<(), ChildError> {
+    let plan = system_plan(
+        base,
+        None,
+        Some(NonZeroU64::new(16).expect("16 is non-zero")),
+    )?;
+    let script = format!("ulimit -u > /rw/process-limit && sh -c 'echo {NESTED_SHELL_MARKER}'");
+    // `ulimit -u` is a bash option, and `/bin/sh` is not guaranteed to be bash.
+    let mut guest = Command::new("/bin/bash");
+    guest.args(["-c", script.as_str()]);
+    let status = enter(&plan, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    assert!(
+        status.success(),
+        "guest shell should record its process limit and fork a nested shell"
+    );
+    Ok(())
+}
+
+fn child_guest_tiocsti_denied(base: &Path) -> Result<(), ChildError> {
+    // perl opens /dev/null at startup and the new root has no /dev, so this bind adds only that
+    // node. It is writable, as the jail binds it, because `2>/dev/null` writes to it.
+    let mut builder = system_builder(base)?;
+    builder.bind("/dev/null", "/dev/null")?;
+    let mut guest = Command::new("/usr/bin/perl");
+    guest.args(["-e", TIOCSTI_SCRIPT]);
+    let status = enter(&builder.build()?, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    assert!(
+        status.success(),
+        "guest perl should write its ioctl result and exit successfully"
+    );
+    Ok(())
+}
+
+/// Runs `script` as a python3 guest under `plan`. The script records its result in `/rw/result`.
+fn child_guest_python(plan: &Plan, base: &Path, script: &str) -> Result<(), ChildError> {
+    let mut guest = Command::new("/usr/bin/python3");
+    guest.args(["-c", script]);
+    let status = enter(plan, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    assert!(
+        status.success(),
+        "guest python should record its result and exit successfully"
+    );
+    Ok(())
+}
+
+/// The system binaries plus a tmpfs of `max_bytes` at `/scratch`.
+fn scratch_plan(base: &Path, max_bytes: u64) -> Result<Plan, ChildError> {
+    let mut builder = system_builder(base)?;
+    builder.tmpfs(
+        "/scratch",
+        NonZeroU64::new(max_bytes).expect("the tmpfs size should be non-zero"),
+    )?;
+    Ok(builder.build()?)
+}
+
+fn child_loopback(base: &Path) -> Result<(), ChildError> {
+    let mut builder = system_builder(base)?;
+    builder.loopback();
+    let mut guest = Command::new("/usr/bin/python3");
+    guest.args([
+        "-c",
+        "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(1); c=socket.socket(); c.connect(s.getsockname()); a,_=s.accept(); c.sendall(b'x'); assert a.recv(1)==b'x'",
+    ]);
+    let status = enter(&builder.build()?, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    assert!(
+        status.success(),
+        "loopback should carry guest-local traffic"
+    );
+    Ok(())
+}
+
+fn shell_helper_plan(base: &Path, script: &str) -> Result<Plan, ChildError> {
+    let mut builder = system_builder(base)?;
+    builder.helper("/bin/sh", [OsString::from("-c"), OsString::from(script)])?;
+    Ok(builder.build()?)
+}
+
+fn child_helper_ready(base: &Path) -> Result<(), ChildError> {
+    let plan = shell_helper_plan(base, "printf 'ready\\n'; cat >/rw/helper-input")?;
+    let mut guest = Command::new("/bin/sh");
+    guest.args(["-c", "printf guest-ran > /rw/helper-guest"]);
+    let status = enter(&plan, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    assert!(
+        status.success(),
+        "the guest should start after helper readiness"
+    );
+    Ok(())
+}
+
+fn child_helper_start_failure(base: &Path) -> Result<(), ChildError> {
+    let mut builder = system_builder(base)?;
+    builder.helper("/no-such-helper", std::iter::empty())?;
+    match enter(
+        &builder.build()?,
+        &base.join("root"),
+        Command::new("/bin/true"),
+    ) {
+        Err(RunError::HelperStart { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            Ok(())
+        }
+        other => Err(ChildError::Unexpected {
+            expected: "a helper that cannot be started",
+            outcome: format!("{other:?}"),
+        }),
+    }
+}
+
+fn child_helper_no_readiness(base: &Path) -> Result<(), ChildError> {
+    let mut builder = system_builder(base)?;
+    builder.helper("/bin/true", std::iter::empty())?;
+    match enter(
+        &builder.build()?,
+        &base.join("root"),
+        Command::new("/bin/true"),
+    ) {
+        Err(RunError::HelperNotReady { .. }) => Ok(()),
+        other => Err(ChildError::Unexpected {
+            expected: "a helper that closes stdout without its readiness line",
+            outcome: format!("{other:?}"),
+        }),
+    }
+}
+
+fn child_helper_wrong_readiness(base: &Path) -> Result<(), ChildError> {
+    let plan = shell_helper_plan(base, "printf 'not-ready\\n'; exec /bin/sleep 30")?;
+    match enter(&plan, &base.join("root"), Command::new("/bin/true")) {
+        Err(RunError::HelperNotReady { .. }) => Ok(()),
+        other => Err(ChildError::Unexpected {
+            expected: "a helper that writes the wrong readiness line",
+            outcome: format!("{other:?}"),
+        }),
+    }
+}
+
+fn child_helper_unterminated_readiness(base: &Path) -> Result<(), ChildError> {
+    let plan = shell_helper_plan(base, "printf ready")?;
+    match enter(&plan, &base.join("root"), Command::new("/bin/true")) {
+        Err(RunError::HelperNotReady { .. }) => Ok(()),
+        other => Err(ChildError::Unexpected {
+            expected: "a helper that prints the readiness word without its newline",
+            outcome: format!("{other:?}"),
+        }),
+    }
+}
+
+fn child_helper_overlong_readiness(base: &Path) -> Result<(), ChildError> {
+    let plan = shell_helper_plan(base, "printf '%065s\\n' ''; exec /bin/sleep 30")?;
+    match enter(&plan, &base.join("root"), Command::new("/bin/true")) {
+        Err(RunError::HelperNotReady { .. }) => Ok(()),
+        other => Err(ChildError::Unexpected {
+            expected: "a helper that exceeds the readiness-line limit",
+            outcome: format!("{other:?}"),
+        }),
+    }
+}
+
+fn child_helper_pipe_failure(base: &Path, max_open_files: u64) -> Result<(), ChildError> {
+    let mut builder = system_builder(base)?;
+    builder.max_open_files(
+        NonZeroU64::new(max_open_files).expect("the descriptor limit should be non-zero"),
+    );
+    builder.helper(
+        "/bin/sh",
+        [OsString::from("-c"), OsString::from("printf 'ready\\n'")],
+    )?;
+    let result = enter(
+        &builder.build()?,
+        &base.join("root"),
+        Command::new("/bin/true"),
+    );
+    match result {
+        Err(RunError::HelperStart { source, .. })
+            if source.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error()) =>
+        {
+            Ok(())
+        }
+        other => Err(ChildError::Unexpected {
+            expected: "helper pipe creation to fail with EMFILE",
+            outcome: format!("{other:?}"),
+        }),
+    }
+}
+
+fn child_helper_failure(base: &Path) -> Result<(), ChildError> {
+    let plan = shell_helper_plan(base, "printf 'ready\\n'; cat >/rw/helper-input; exit 3")?;
+    match enter(&plan, &base.join("root"), Command::new("/bin/true")) {
+        Err(RunError::HelperFailed { status, .. }) if status.code() == Some(3) => Ok(()),
+        other => Err(ChildError::Unexpected {
+            expected: "a helper that exits with status 3",
+            outcome: format!("{other:?}"),
+        }),
+    }
+}
+
+fn child_guest_and_helper_failure(base: &Path) -> Result<(), ChildError> {
+    let plan = shell_helper_plan(base, "printf 'ready\\n'; cat >/rw/helper-input; exit 3")?;
+    match enter(&plan, &base.join("root"), Command::new("/no-such-guest")) {
+        Err(RunError::GuestAndHelper { guest, helper })
+            if matches!(*guest, RunError::GuestStart { .. })
+                && matches!(*helper, RunError::HelperFailed { .. }) =>
+        {
+            Ok(())
+        }
+        other => Err(ChildError::Unexpected {
+            expected: "a missing guest and a failing helper",
+            outcome: format!("{other:?}"),
+        }),
+    }
+}
+
+fn child_helper_wait_failure(base: &Path) -> Result<(), ChildError> {
+    let plan = shell_helper_plan(base, "printf 'ready\\n'; cat >/rw/helper-input")?;
+    match enter(&plan, &base.join("root"), Command::new("/bin/true")) {
+        Err(RunError::GuestAndHelper { guest, helper })
+            if matches!(*guest, RunError::GuestStart { .. })
+                && matches!(
+                    *helper,
+                    RunError::Syscall {
+                        context: "wait for helper",
+                        ..
+                    }
+                ) =>
+        {
+            Ok(())
+        }
+        other => Err(ChildError::Unexpected {
+            expected: "the helper wait to fail when SIGCHLD is ignored",
+            outcome: format!("{other:?}"),
+        }),
+    }
 }
 
 #[test]
@@ -358,8 +709,18 @@ fn populated_old_root_is_reported_when_it_cannot_be_removed() {
 }
 
 #[test]
-fn read_only_remount_of_a_nodev_source_is_reported() {
-    run_scenario("read_only_nodev_source");
+fn read_only_remount_keeps_the_locked_mount_flags() {
+    run_scenario("read_only_locked_flags");
+}
+
+#[test]
+fn tmpfs_is_size_limited() {
+    run_scenario("tmpfs_limit");
+}
+
+#[test]
+fn tmpfs_mount_point_under_a_file_is_a_syscall_error() {
+    run_scenario("tmpfs_under_file");
 }
 
 #[test]
@@ -405,6 +766,11 @@ fn denied_prctl_fails_the_policy_step() {
 #[test]
 fn denied_prlimit64_fails_the_resource_limit_step() {
     run_scenario("deny_prlimit64");
+}
+
+#[test]
+fn denied_prlimit64_fails_the_process_limit_step() {
+    run_scenario("deny_prlimit64_for_processes");
 }
 
 #[test]
@@ -456,6 +822,163 @@ fn guest_inherits_the_configured_open_file_limit() {
         "64",
         "the guest should inherit the configured soft open-file limit"
     );
+}
+
+#[test]
+fn guest_may_fork_within_its_process_limit() {
+    let fixture = prepare_fixture("guest_process_limit");
+    let output = scenario_output(
+        launch_command(&current_exe(), &child_arguments()),
+        "guest_process_limit",
+        fixture.path(),
+    );
+    assert_scenario_ran("guest_process_limit", &output);
+    let observed = fs::read_to_string(fixture.path().join("rw/process-limit"))
+        .expect("the guest should write its process limit through the writable bind");
+    assert_eq!(
+        observed.trim(),
+        "16",
+        "the guest should inherit the configured process limit"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(NESTED_SHELL_MARKER),
+        "the nested guest shell should run within the process limit; stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn guest_cannot_inject_terminal_input_with_tiocsti() {
+    let fixture = run_scenario("guest_tiocsti_denied");
+    let observed = fs::read_to_string(fixture.path().join("rw/ioctl"))
+        .expect("the guest should write its ioctl result through the writable bind");
+    assert_eq!(
+        observed.trim(),
+        "denied: Operation not permitted",
+        "the guest's TIOCSTI ioctl should fail with EPERM"
+    );
+}
+
+#[test]
+fn guest_policy_denies_pidfd_open() {
+    let fixture = run_scenario("guest_pidfd_open_denied");
+    assert_eq!(
+        guest_result(&fixture),
+        "Operation not permitted",
+        "pidfd_open should fail with EPERM under the guest policy"
+    );
+}
+
+#[test]
+fn guest_policy_denies_pidfd_getfd() {
+    let fixture = run_scenario("guest_pidfd_getfd_denied");
+    assert_eq!(
+        guest_result(&fixture),
+        "Operation not permitted",
+        "pidfd_getfd should fail with EPERM under the guest policy, so a guest cannot copy descriptors out of another process"
+    );
+}
+
+#[test]
+fn guest_policy_denies_kcmp() {
+    let fixture = run_scenario("guest_kcmp_denied");
+    assert_eq!(
+        guest_result(&fixture),
+        "Operation not permitted",
+        "kcmp should fail with EPERM under the guest policy"
+    );
+}
+
+#[test]
+fn tmpfs_inode_limit_stops_empty_files_with_enospc() {
+    let fixture = run_scenario("tmpfs_inode_limit");
+    assert_eq!(
+        guest_result(&fixture),
+        "255 ENOSPC",
+        "empty files use no bytes, so the inode limit should stop file creation with ENOSPC after 255 files: the 256-inode limit includes the root directory"
+    );
+}
+
+#[test]
+fn tmpfs_inode_limit_has_a_floor_for_small_sizes() {
+    let fixture = run_scenario("tmpfs_inode_floor");
+    assert_eq!(
+        guest_result(&fixture),
+        "15 ENOSPC",
+        "a 1-byte tmpfs should still allow 15 empty files: the inode limit floors at 16, and the root directory uses one of them"
+    );
+}
+
+/// Reads the result that a guest script recorded in `rw/result`.
+fn guest_result(fixture: &Fixture) -> String {
+    fs::read_to_string(fixture.path().join("rw/result"))
+        .expect("the guest should record its result through the writable bind")
+}
+
+#[test]
+fn loopback_is_enabled_only_when_requested() {
+    run_scenario("loopback");
+}
+
+#[test]
+fn ready_helper_starts_before_the_guest_and_stops_on_eof() {
+    let fixture = run_scenario("helper_ready");
+    assert_eq!(
+        fs::read_to_string(fixture.path().join("rw/helper-guest"))
+            .expect("the guest should run after the helper becomes ready"),
+        "guest-ran",
+        "the guest should run after helper readiness"
+    );
+}
+
+#[test]
+fn helper_start_failure_is_reported() {
+    run_scenario("helper_start_failure");
+}
+
+#[test]
+fn helper_without_readiness_line_is_reported() {
+    run_scenario("helper_no_readiness");
+}
+
+#[test]
+fn helper_with_wrong_readiness_line_is_stopped() {
+    run_scenario("helper_wrong_readiness");
+}
+
+#[test]
+fn helper_with_unterminated_readiness_line_is_reported() {
+    run_scenario("helper_unterminated_readiness");
+}
+
+#[test]
+fn helper_with_overlong_readiness_line_is_stopped() {
+    run_scenario("helper_overlong_readiness");
+}
+
+#[test]
+fn first_helper_pipe_creation_failure_is_reported() {
+    run_scenario("helper_first_pipe_failure");
+}
+
+#[test]
+fn second_helper_pipe_creation_failure_is_reported() {
+    run_scenario("helper_second_pipe_failure");
+}
+
+#[test]
+fn nonzero_helper_status_is_reported() {
+    run_scenario("helper_failure");
+}
+
+#[test]
+fn guest_start_and_helper_shutdown_errors_are_both_reported() {
+    run_scenario("guest_and_helper_failure");
+}
+
+#[test]
+fn helper_wait_failure_is_reported_when_sigchld_is_ignored() {
+    run_scenario_with_ignored_sigchld("helper_wait_failure");
 }
 
 #[test]
@@ -521,24 +1044,35 @@ fn child_entry() -> Result<(), ChildError> {
                 "remove the detached host root mount point",
             )?;
         }
-        "read_only_nodev_source" => {
-            let nodev = base.join("nodev");
-            fs::create_dir(&nodev)?;
-            mount("tmpfs", &nodev, "tmpfs", MountFlags::NODEV, c"")?;
-            // A nested user namespace locks the NODEV flag of the inherited tmpfs mount, so the
-            // read-only remount that would clear it is refused.
-            nested_scenario("read_only_nodev_nested", &base)?;
-        }
-        "read_only_nodev_nested" => {
-            let mut builder = PlanBuilder::new();
-            builder.read_only_bind(base.join("nodev"), "/data")?;
-            add_profile_directory(&mut builder)?;
-            child_expect_failure(
-                &builder.build()?,
-                &base.join("root"),
-                "remount a bind read-only",
+        "read_only_locked_flags" => {
+            let locked = base.join("locked");
+            fs::create_dir(&locked)?;
+            mount(
+                "tmpfs",
+                &locked,
+                "tmpfs",
+                MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::NOSUID | MountFlags::NOATIME,
+                c"",
             )?;
+            // A nested user namespace locks these flags on the inherited tmpfs mount. The read-only
+            // remount must repeat them, or the kernel refuses it with EPERM.
+            nested_scenario("read_only_locked_flags_nested", &base)?;
         }
+        "read_only_locked_flags_nested" => {
+            let mut builder = PlanBuilder::new();
+            builder.read_only_bind(base.join("locked"), "/data")?;
+            add_profile_directory(&mut builder)?;
+            enter_namespace(&builder.build()?, &base.join("root"))?;
+            let error =
+                fs::write("/data/new", "x").expect_err("a read-only bind must reject writes");
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::ReadOnlyFilesystem,
+                "the read-only bind of a locked-flag mount must fail with EROFS"
+            );
+        }
+        "tmpfs_limit" => child_tmpfs_limit(&base)?,
+        "tmpfs_under_file" => child_tmpfs_under_file(&base)?,
         "deny_close_range" => {
             child_deny_then_enter(&base, Syscall::CloseRange, "close inherited descriptors")?;
         }
@@ -558,6 +1092,19 @@ fn child_entry() -> Result<(), ChildError> {
                 "set the guest open-file limit",
             )?;
         }
+        "deny_prlimit64_for_processes" => {
+            deny_syscalls(&[Syscall::Prlimit64], EPERM)?;
+            let mut builder = PlanBuilder::new();
+            builder.bind(base.join("ro"), "/data")?;
+            builder.max_processes(NonZeroU64::new(16).expect("16 is non-zero"));
+            add_profile_directory(&mut builder)?;
+            child_expect_enter_failure(
+                &builder.build()?,
+                &base.join("root"),
+                Command::new("/bin/true"),
+                "set the guest process limit",
+            )?;
+        }
         "missing_guest" => child_missing_guest(&base)?,
         "guest_unshare_denied" => {
             child_guest_tool(&base, "/usr/bin/unshare", &["--user", "true"], 1)?
@@ -574,6 +1121,35 @@ fn child_entry() -> Result<(), ChildError> {
         "guest_plain" => child_guest_plain_command(&base)?,
         "guest_open_file_limit" => child_guest_open_file_limit(&base)?,
         "guest_thread" => child_guest_thread(&base)?,
+        "guest_process_limit" => child_guest_process_limit(&base)?,
+        "guest_tiocsti_denied" => child_guest_tiocsti_denied(&base)?,
+        "guest_pidfd_open_denied" => {
+            child_guest_python(&system_plan(&base, None, None)?, &base, PIDFD_OPEN_SCRIPT)?
+        }
+        "guest_pidfd_getfd_denied" => {
+            child_guest_python(&system_plan(&base, None, None)?, &base, PIDFD_GETFD_SCRIPT)?
+        }
+        "guest_kcmp_denied" => {
+            child_guest_python(&system_plan(&base, None, None)?, &base, KCMP_SCRIPT)?
+        }
+        "tmpfs_inode_limit" => {
+            child_guest_python(&scratch_plan(&base, 1 << 20)?, &base, CREATE_FILES_SCRIPT)?
+        }
+        "tmpfs_inode_floor" => {
+            child_guest_python(&scratch_plan(&base, 1)?, &base, CREATE_FILES_SCRIPT)?
+        }
+        "loopback" => child_loopback(&base)?,
+        "helper_ready" => child_helper_ready(&base)?,
+        "helper_start_failure" => child_helper_start_failure(&base)?,
+        "helper_no_readiness" => child_helper_no_readiness(&base)?,
+        "helper_wrong_readiness" => child_helper_wrong_readiness(&base)?,
+        "helper_unterminated_readiness" => child_helper_unterminated_readiness(&base)?,
+        "helper_overlong_readiness" => child_helper_overlong_readiness(&base)?,
+        "helper_first_pipe_failure" => child_helper_pipe_failure(&base, 4)?,
+        "helper_second_pipe_failure" => child_helper_pipe_failure(&base, 6)?,
+        "helper_failure" => child_helper_failure(&base)?,
+        "guest_and_helper_failure" => child_guest_and_helper_failure(&base)?,
+        "helper_wait_failure" => child_helper_wait_failure(&base)?,
         "outside_mount_namespace" => child_expect_failure(
             &data_plan(&base.join("ro"))?,
             &base.join("root"),
@@ -606,6 +1182,7 @@ fn child_success(base: &Path) -> Result<(), ChildError> {
     let mut builder = PlanBuilder::new();
     builder.read_only_bind(base.join("ro"), "/ro")?;
     builder.bind(base.join("rw"), "/rw")?;
+    builder.read_only_bind(base.join("ro/file"), "/one-file")?;
     add_profile_directory(&mut builder)?;
     enter_namespace(&builder.build()?, &base.join("root"))?;
 
@@ -614,12 +1191,24 @@ fn child_success(base: &Path) -> Result<(), ChildError> {
         "hello",
         "ro bind is visible"
     );
+    assert_eq!(
+        fs::read_to_string("/one-file")?,
+        "hello",
+        "a read-only bind of a regular file should show its contents"
+    );
     fs::write("/rw/new", "x")?;
     let ro_error = fs::write("/ro/new", "x").expect_err("a read-only bind must reject writes");
     assert_eq!(
         ro_error.kind(),
         io::ErrorKind::ReadOnlyFilesystem,
         "the ro bind must fail with EROFS"
+    );
+    let root_error =
+        fs::write("/root-file", "x").expect_err("the new root itself must reject writes");
+    assert_eq!(
+        root_error.kind(),
+        io::ErrorKind::ReadOnlyFilesystem,
+        "the new root must be read-only, so writes to its / must fail with EROFS"
     );
     assert!(
         !Path::new("/.carcel-old-root").exists(),

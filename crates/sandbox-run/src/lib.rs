@@ -20,7 +20,10 @@ mod launch;
 mod unsupported;
 
 pub use error::RunError;
-pub use plan::{Mount, MountKind, Plan, PlanBuilder};
+pub use plan::{Helper, Mount, MountKind, Plan, PlanBuilder, ProcessPolicy, Tmpfs};
+
+/// Exact line that a helper must write to stdout before the guest starts.
+pub const HELPER_READY: &str = "ready\n";
 
 #[cfg(target_os = "linux")]
 pub use enter::{enter, enter_namespace};

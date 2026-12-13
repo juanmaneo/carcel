@@ -57,6 +57,12 @@ impl Action {
 }
 
 #[cfg(target_os = "linux")]
+mod egress;
+
+#[cfg(target_os = "linux")]
+mod jail;
+
+#[cfg(target_os = "linux")]
 mod run;
 
 #[cfg(target_os = "linux")]
@@ -70,10 +76,31 @@ fn main() {
                 Err(error) => exit_with(&error),
             }
         }
+        Some("jail") => {
+            arguments.next();
+            match jail::run(arguments) {
+                Ok(code) => std::process::exit(code),
+                Err(error) => exit_with(&error),
+            }
+        }
         Some(run::ENTER_SUBCOMMAND) => {
             arguments.next();
             match run::enter(arguments) {
                 Ok(code) => std::process::exit(code),
+                Err(error) => exit_with(&error),
+            }
+        }
+        Some(egress::RELAY_SUBCOMMAND) => {
+            arguments.next();
+            match egress::run_relay(arguments) {
+                Ok(()) => std::process::exit(0),
+                Err(error) => exit_with(&error),
+            }
+        }
+        Some(egress::BRIDGE_SUBCOMMAND) => {
+            arguments.next();
+            match egress::run_bridge(arguments) {
+                Ok(()) => std::process::exit(0),
                 Err(error) => exit_with(&error),
             }
         }
@@ -94,8 +121,13 @@ fn read_write_or_exit() {
 }
 
 #[cfg(unix)]
-fn exit_with(error: &io::Error) -> ! {
+fn exit_with(error: &dyn std::error::Error) -> ! {
     eprintln!("carcel: {error}");
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        eprintln!("  caused by: {source}");
+        cause = source.source();
+    }
     std::process::exit(1);
 }
 

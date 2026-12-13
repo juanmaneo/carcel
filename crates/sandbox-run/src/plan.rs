@@ -1,7 +1,8 @@
 use crate::error::RunError;
 use sandbox_types::VirtualPath;
+use std::ffi::OsString;
 use std::num::NonZeroU64;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// How a host directory is exposed inside the new root.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,6 +25,51 @@ pub struct Mount {
     pub kind: MountKind,
 }
 
+/// An empty in-memory directory inside the new root, holding at most `max_bytes` of file data.
+///
+/// The kernel enforces the limit, so a guest that writes past it gets `ENOSPC`. Nothing is
+/// written to the host.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Tmpfs {
+    /// Virtual path inside the new root where the tmpfs appears.
+    pub target: VirtualPath,
+    /// Maximum number of bytes of file data the tmpfs may hold.
+    pub max_bytes: NonZeroU64,
+}
+
+/// Which processes the guest may create. Threads are allowed under either policy.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProcessPolicy {
+    /// The guest may not create a process. Fork, vfork, and clone without thread flags fail.
+    #[default]
+    Denied,
+    /// The guest may fork, and the kernel caps its tasks at the limit. Threads count toward the
+    /// limit. Creating a namespace stays denied.
+    Limited(NonZeroU64),
+}
+
+/// A helper process started inside the sandbox before the guest. Its stdin stays open until the
+/// guest exits, and its stdout must start with the readiness line [`crate::HELPER_READY`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Helper {
+    program: PathBuf,
+    arguments: Vec<OsString>,
+}
+
+impl Helper {
+    /// Returns the absolute program path started inside the sandbox.
+    #[must_use]
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// Returns the arguments passed to the helper.
+    #[must_use]
+    pub fn arguments(&self) -> &[OsString] {
+        &self.arguments
+    }
+}
+
 /// A validated description of the sandbox root, produced before any namespace is created.
 ///
 /// Hidden paths are not stored: a path is hidden by never mounting anything at or above it, so
@@ -31,7 +77,11 @@ pub struct Mount {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Plan {
     mounts: Vec<Mount>,
+    tmpfs: Vec<Tmpfs>,
     max_open_files: Option<NonZeroU64>,
+    processes: ProcessPolicy,
+    loopback: bool,
+    helpers: Vec<Helper>,
 }
 
 impl Plan {
@@ -41,10 +91,34 @@ impl Plan {
         &self.mounts
     }
 
+    /// Returns the tmpfs mounts in the order they are applied.
+    #[must_use]
+    pub fn tmpfs(&self) -> &[Tmpfs] {
+        &self.tmpfs
+    }
+
     /// Returns the configured maximum number of open file descriptors inherited by the guest.
     #[must_use]
     pub const fn max_open_files(&self) -> Option<NonZeroU64> {
         self.max_open_files
+    }
+
+    /// Returns the process policy the guest runs under.
+    #[must_use]
+    pub const fn processes(&self) -> ProcessPolicy {
+        self.processes
+    }
+
+    /// Whether loopback is brought up in the new network namespace.
+    #[must_use]
+    pub const fn loopback(&self) -> bool {
+        self.loopback
+    }
+
+    /// Returns the helpers that are started before the guest.
+    #[must_use]
+    pub fn helpers(&self) -> &[Helper] {
+        &self.helpers
     }
 }
 
@@ -52,7 +126,11 @@ impl Plan {
 #[derive(Debug, Default)]
 pub struct PlanBuilder {
     mounts: Vec<Mount>,
+    tmpfs: Vec<Tmpfs>,
     max_open_files: Option<NonZeroU64>,
+    processes: ProcessPolicy,
+    loopback: bool,
+    helpers: Vec<Helper>,
 }
 
 impl PlanBuilder {
@@ -85,6 +163,50 @@ impl PlanBuilder {
         self
     }
 
+    /// Lets the guest create processes, up to `limit` tasks in total. Threads count toward the
+    /// limit. Creating a namespace stays denied.
+    ///
+    /// The Linux backend sets `RLIMIT_NPROC` for the guest's user namespace, which the kernel
+    /// enforces against that namespace's tasks only. Without this call the guest creates no
+    /// processes.
+    pub fn max_processes(&mut self, limit: NonZeroU64) -> &mut Self {
+        self.processes = ProcessPolicy::Limited(limit);
+        self
+    }
+
+    /// Brings up the `lo` interface in the new network namespace before the guest starts.
+    ///
+    /// The interface is down by default; enabling it permits only network communication through
+    /// loopback. It does not grant the guest host-network access.
+    pub fn loopback(&mut self) -> &mut Self {
+        self.loopback = true;
+        self
+    }
+
+    /// Adds a helper program that starts inside the new root before the guest.
+    ///
+    /// The helper must print `ready\\n` to stdout once it is ready. Its stdin remains open for the
+    /// guest's lifetime and is closed when the guest exits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunError::RelativeHelper`] when `program` is not absolute.
+    pub fn helper(
+        &mut self,
+        program: impl Into<PathBuf>,
+        arguments: impl IntoIterator<Item = OsString>,
+    ) -> Result<&mut Self, RunError> {
+        let program = program.into();
+        if !program.is_absolute() {
+            return Err(RunError::RelativeHelper { program });
+        }
+        self.helpers.push(Helper {
+            program,
+            arguments: arguments.into_iter().collect(),
+        });
+        Ok(self)
+    }
+
     /// Adds a read-only bind of `source` at virtual `target`.
     ///
     /// # Errors
@@ -99,27 +221,47 @@ impl PlanBuilder {
         self.add(source.into(), target, MountKind::ReadOnly)
     }
 
+    /// Adds an empty tmpfs at virtual `target` that holds at most `max_bytes` of file data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunError::InvalidTarget`] when `target` is not a valid virtual path, and
+    /// [`RunError::ConflictingTarget`] when `target` is the root.
+    pub fn tmpfs(&mut self, target: &str, max_bytes: NonZeroU64) -> Result<&mut Self, RunError> {
+        let target = parse_target(target)?;
+        self.tmpfs.push(Tmpfs { target, max_bytes });
+        Ok(self)
+    }
+
     /// Validates the collected directives and returns the plan.
     ///
     /// # Errors
     ///
-    /// Returns [`RunError::ConflictingTarget`] if a mount target is nested in another mount
-    /// target, because the inner bind would be shadowed or would reach into the outer tree.
+    /// Returns [`RunError::ConflictingTarget`] if a mount or tmpfs target is equal to, or nested
+    /// in, another target. The inner mount would be shadowed or would reach into the outer tree.
     pub fn build(self) -> Result<Plan, RunError> {
-        for (index, mount) in self.mounts.iter().enumerate() {
-            for other in &self.mounts[..index] {
-                if mount.target.starts_with(&other.target)
-                    || other.target.starts_with(&mount.target)
-                {
+        let targets: Vec<&VirtualPath> = self
+            .mounts
+            .iter()
+            .map(|mount| &mount.target)
+            .chain(self.tmpfs.iter().map(|tmpfs| &tmpfs.target))
+            .collect();
+        for (index, target) in targets.iter().enumerate() {
+            for other in &targets[..index] {
+                if target.starts_with(other) || other.starts_with(target) {
                     return Err(RunError::ConflictingTarget {
-                        target: mount.target.components().join("/"),
+                        target: target.components().join("/"),
                     });
                 }
             }
         }
         Ok(Plan {
             mounts: self.mounts,
+            tmpfs: self.tmpfs,
             max_open_files: self.max_open_files,
+            processes: self.processes,
+            loopback: self.loopback,
+            helpers: self.helpers,
         })
     }
 
@@ -129,20 +271,26 @@ impl PlanBuilder {
         target: &str,
         kind: MountKind,
     ) -> Result<&mut Self, RunError> {
-        let parsed = VirtualPath::parse(target).map_err(|source| RunError::InvalidTarget {
-            path: target.to_owned(),
-            source,
-        })?;
-        if parsed.is_root() {
-            return Err(RunError::ConflictingTarget {
-                target: target.to_owned(),
-            });
-        }
+        let target = parse_target(target)?;
         self.mounts.push(Mount {
             source,
-            target: parsed,
+            target,
             kind,
         });
         Ok(self)
     }
+}
+
+/// Parses a mount target. The root is rejected because the new root itself is never a mount.
+fn parse_target(target: &str) -> Result<VirtualPath, RunError> {
+    let parsed = VirtualPath::parse(target).map_err(|source| RunError::InvalidTarget {
+        path: target.to_owned(),
+        source,
+    })?;
+    if parsed.is_root() {
+        return Err(RunError::ConflictingTarget {
+            target: target.to_owned(),
+        });
+    }
+    Ok(parsed)
 }

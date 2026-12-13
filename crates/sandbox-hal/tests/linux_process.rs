@@ -4,7 +4,7 @@
 //! Process-policy scenarios run in re-executed test processes because seccomp filters cannot be
 //! removed. The policy is installed immediately before the child image is executed.
 
-use sandbox_hal::{Syscall, deny_child_process_creation, deny_syscalls};
+use sandbox_hal::{Syscall, deny_child_process_creation, deny_namespace_creation, deny_syscalls};
 use std::env;
 use std::io;
 use std::num::NonZeroU16;
@@ -25,14 +25,26 @@ const ENOSYS_I32: i32 = 38;
 const CLONE_THREAD_FLAG: libc::c_ulong = 0x0001_0000;
 const CLONE_SIGHAND_FLAG: libc::c_ulong = 0x0000_0800;
 const CLONE_NEWNET_FLAG: libc::c_ulong = 0x4000_0000;
+const CLONE_NEWUSER_FLAG: libc::c_ulong = 0x1000_0000;
 const CLONE_HIGH_FLAG: libc::c_ulong = 1_u64 << 32;
 
 fn scenario_command(scenario: &str) -> Command {
+    let mut command = unrestricted_scenario_command(scenario);
+    deny_child_process_creation(&mut command, EPERM);
+    command
+}
+
+fn namespace_scenario_command(scenario: &str) -> Command {
+    let mut command = unrestricted_scenario_command(scenario);
+    deny_namespace_creation(&mut command, EPERM);
+    command
+}
+
+fn unrestricted_scenario_command(scenario: &str) -> Command {
     let mut command = Command::new(env::current_exe().expect("test executable should be known"));
     command
         .args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
         .env(SCENARIO_ENV, scenario);
-    deny_child_process_creation(&mut command, EPERM);
     command
 }
 
@@ -113,6 +125,23 @@ fn clone_arguments_and_clone3_have_the_configured_denials() {
 }
 
 #[test]
+fn namespace_creation_is_denied_while_processes_still_run() {
+    let output = namespace_scenario_command("namespace_rules")
+        .output()
+        .expect("child should start");
+    assert_scenario_ran("namespace_rules", &output);
+}
+
+#[test]
+fn unfiltered_namespace_clone_fails_with_einval() {
+    assert_eq!(
+        raw_clone(CLONE_SIGHAND_FLAG | CLONE_NEWNET_FLAG),
+        libc::EINVAL,
+        "without a filter the kernel should reject this clone with EINVAL, so the EPERM in the scenario comes from the filter"
+    );
+}
+
+#[test]
 fn unknown_process_scenario_fails_instead_of_passing() {
     let output = scenario_command("unknown")
         .output()
@@ -152,6 +181,41 @@ fn child_entry() {
             );
             assert_eq!(raw_clone(CLONE_THREAD_FLAG | CLONE_HIGH_FLAG), libc::EPERM);
             assert_eq!(raw_clone3(), ENOSYS_I32);
+        }
+        "namespace_rules" => {
+            assert_eq!(
+                raw_clone(CLONE_SIGHAND_FLAG | CLONE_NEWNET_FLAG),
+                libc::EPERM,
+                "a clone with CLONE_NEWNET should be denied with EPERM"
+            );
+            assert_eq!(
+                raw_clone(CLONE_SIGHAND_FLAG | CLONE_NEWUSER_FLAG),
+                libc::EPERM,
+                "a clone with CLONE_NEWUSER should be denied with EPERM"
+            );
+            assert_eq!(
+                raw_clone(CLONE_SIGHAND_FLAG | CLONE_HIGH_FLAG),
+                libc::EPERM,
+                "a clone with a flag above the low 32 bits should be denied with EPERM"
+            );
+            assert_eq!(
+                raw_clone3(),
+                ENOSYS_I32,
+                "clone3 should be denied with ENOSYS so that glibc falls back to clone"
+            );
+            let status = Command::new("/bin/true")
+                .status()
+                .expect("a plain child process should start");
+            assert!(
+                status.success(),
+                "a child process without namespace flags should still run"
+            );
+            let thread = std::thread::spawn(|| 42);
+            assert_eq!(
+                thread.join().expect("thread should join"),
+                42,
+                "a thread should still be created and joined"
+            );
         }
         "install_error" => {
             deny_syscalls(&[Syscall::Prctl], ENOSYS).expect("prctl filter should install");
