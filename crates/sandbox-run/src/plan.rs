@@ -79,6 +79,9 @@ pub struct Plan {
     mounts: Vec<Mount>,
     tmpfs: Vec<Tmpfs>,
     max_open_files: Option<NonZeroU64>,
+    max_cpu_seconds: Option<NonZeroU64>,
+    max_address_space: Option<NonZeroU64>,
+    max_file_size: Option<NonZeroU64>,
     processes: ProcessPolicy,
     loopback: bool,
     helpers: Vec<Helper>,
@@ -101,6 +104,24 @@ impl Plan {
     #[must_use]
     pub const fn max_open_files(&self) -> Option<NonZeroU64> {
         self.max_open_files
+    }
+
+    /// Returns the configured CPU-time limit of each guest process, in seconds.
+    #[must_use]
+    pub const fn max_cpu_seconds(&self) -> Option<NonZeroU64> {
+        self.max_cpu_seconds
+    }
+
+    /// Returns the configured address-space limit of each guest process, in bytes.
+    #[must_use]
+    pub const fn max_address_space(&self) -> Option<NonZeroU64> {
+        self.max_address_space
+    }
+
+    /// Returns the configured size limit of each file a guest process writes, in bytes.
+    #[must_use]
+    pub const fn max_file_size(&self) -> Option<NonZeroU64> {
+        self.max_file_size
     }
 
     /// Returns the process policy the guest runs under.
@@ -128,6 +149,9 @@ pub struct PlanBuilder {
     mounts: Vec<Mount>,
     tmpfs: Vec<Tmpfs>,
     max_open_files: Option<NonZeroU64>,
+    max_cpu_seconds: Option<NonZeroU64>,
+    max_address_space: Option<NonZeroU64>,
+    max_file_size: Option<NonZeroU64>,
     processes: ProcessPolicy,
     loopback: bool,
     helpers: Vec<Helper>,
@@ -160,6 +184,40 @@ impl PlanBuilder {
     /// refuse to launch rather than silently weakening the policy.
     pub fn max_open_files(&mut self, limit: NonZeroU64) -> &mut Self {
         self.max_open_files = Some(limit);
+        self
+    }
+
+    /// Limits the CPU time of each guest process to `seconds`, with equal soft and hard
+    /// `RLIMIT_CPU` values.
+    ///
+    /// The limit is per process, not per process tree: every child the guest starts gets its own
+    /// budget. The kernel kills a process that reaches the limit with `SIGKILL`. Helpers do not
+    /// inherit it.
+    pub fn max_cpu_seconds(&mut self, seconds: NonZeroU64) -> &mut Self {
+        self.max_cpu_seconds = Some(seconds);
+        self
+    }
+
+    /// Limits the virtual address space of each guest process to `bytes`, with equal soft and
+    /// hard `RLIMIT_AS` values.
+    ///
+    /// The limit is per process, not per process tree. An allocation or mapping past it fails
+    /// with `ENOMEM`. It counts reserved address space, not resident memory, so runtimes that
+    /// reserve large ranges up front may fail to start under a small limit. Helpers do not
+    /// inherit it.
+    pub fn max_address_space(&mut self, bytes: NonZeroU64) -> &mut Self {
+        self.max_address_space = Some(bytes);
+        self
+    }
+
+    /// Limits the size of each file a guest process writes to `bytes`, with equal soft and hard
+    /// `RLIMIT_FSIZE` values.
+    ///
+    /// A write past the limit raises `SIGXFSZ`, or fails with `EFBIG` when the process ignores
+    /// that signal. The limit applies to each file separately, so it does not bound the total
+    /// disk use of a writable tree. Helpers do not inherit it.
+    pub fn max_file_size(&mut self, bytes: NonZeroU64) -> &mut Self {
+        self.max_file_size = Some(bytes);
         self
     }
 
@@ -259,6 +317,9 @@ impl PlanBuilder {
             mounts: self.mounts,
             tmpfs: self.tmpfs,
             max_open_files: self.max_open_files,
+            max_cpu_seconds: self.max_cpu_seconds,
+            max_address_space: self.max_address_space,
+            max_file_size: self.max_file_size,
             processes: self.processes,
             loopback: self.loopback,
             helpers: self.helpers,

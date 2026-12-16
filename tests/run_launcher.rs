@@ -381,6 +381,58 @@ fn guest_inherits_the_configured_open_file_limit() {
 }
 
 #[test]
+fn guest_is_killed_at_its_cpu_time_limit() {
+    let root = fixture();
+    let output = run_program_with_options(
+        &root,
+        &["--max-cpu-seconds", "1"],
+        ("CARCEL_UNUSED", "host-only"),
+        "/bin/sh",
+        &["-c", &after_start("while :; do :; done")],
+    );
+    remove_fixture(&root);
+    require_namespaces(&output);
+    assert_eq!(output.stdout, GUEST_STARTED, "the guest should run");
+    assert!(
+        matches!(output.status.code(), Some(137 | 152)),
+        "a guest that spins past its CPU limit should be killed by SIGKILL (137) or SIGXCPU (152): {output:?}"
+    );
+}
+
+#[test]
+fn guest_inherits_the_configured_cpu_address_space_and_file_size_limits() {
+    let root = fixture();
+    // bash reports `-v` and `-f` in KiB outside POSIX mode; `/bin/sh` is not guaranteed to be bash.
+    let output = run_program_with_options(
+        &root,
+        &[
+            "--max-cpu-seconds",
+            "60",
+            "--max-address-space",
+            "268435456",
+            "--max-file-size",
+            "1048576",
+        ],
+        ("CARCEL_UNUSED", "host-only"),
+        "/bin/bash",
+        &[
+            "-c",
+            &after_start(
+                "ulimit -t; ulimit -v; ulimit -f; ulimit -H -t; ulimit -H -v; ulimit -H -f",
+            ),
+        ],
+    );
+    remove_fixture(&root);
+    require_namespaces(&output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "guest-started\n60\n262144\n1024\n60\n262144\n1024\n",
+        "the guest should get equal soft and hard limits of 60 s CPU, 256 MiB address space, and 1 MiB file size; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn guest_starts_with_clean_environment_and_fixed_path() {
     let root = fixture();
     let output = run_sh_with_env(
@@ -874,6 +926,42 @@ fn malformed_tmpfs_cwd_env_and_process_arguments_are_usage_errors() {
             b"16",
             b"--max-processes",
             b"32",
+            b"--",
+            b"/bin/true",
+        ],
+        &[b"run", b"--max-cpu-seconds"],
+        &[b"run", b"--max-cpu-seconds", b"0", b"--", b"/bin/true"],
+        &[b"run", b"--max-cpu-seconds", b"soon", b"--", b"/bin/true"],
+        &[
+            b"run",
+            b"--max-cpu-seconds",
+            b"1",
+            b"--max-cpu-seconds",
+            b"2",
+            b"--",
+            b"/bin/true",
+        ],
+        &[b"run", b"--max-address-space"],
+        &[b"run", b"--max-address-space", b"0", b"--", b"/bin/true"],
+        &[b"run", b"--max-address-space", b"1G", b"--", b"/bin/true"],
+        &[
+            b"run",
+            b"--max-address-space",
+            b"4096",
+            b"--max-address-space",
+            b"8192",
+            b"--",
+            b"/bin/true",
+        ],
+        &[b"run", b"--max-file-size"],
+        &[b"run", b"--max-file-size", b"0", b"--", b"/bin/true"],
+        &[b"run", b"--max-file-size", b"-1", b"--", b"/bin/true"],
+        &[
+            b"run",
+            b"--max-file-size",
+            b"4096",
+            b"--max-file-size",
+            b"8192",
             b"--",
             b"/bin/true",
         ],

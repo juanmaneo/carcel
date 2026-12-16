@@ -15,6 +15,7 @@ use std::fs;
 use std::io;
 use std::num::{NonZeroU16, NonZeroU64};
 use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -61,6 +62,9 @@ const DONE_PREFIX: &str = "scenario-ok:";
 /// `EPERM` on Linux. It is the errno the guest policy uses, so denied calls read as "Operation
 /// not permitted".
 const EPERM: NonZeroU16 = NonZeroU16::MIN;
+/// Signal numbers on Linux x86_64 and aarch64.
+const SIGKILL: i32 = 9;
+const SIGXCPU: i32 = 24;
 const GUEST_THREAD_ENV: &str = "CARCEL_ENTER_GUEST_THREAD";
 const GUEST_THREAD_MARKER: &str = "guest-thread-ok";
 /// Printed by a nested guest shell, which exists only if the outer shell could fork.
@@ -117,6 +121,32 @@ while created < 4096:
     created += 1
 with open("/rw/result", "w") as file:
     file.write("%d %s" % (created, failure))
+"#;
+
+/// Allocates 16 MiB, then 1 GiB, and records which allocations succeeded. Under a 256 MiB
+/// address-space limit the first fits and the second fails.
+const ALLOCATE_SCRIPT: &str = r#"results = []
+for size in (16 << 20, 1 << 30):
+    try:
+        bytearray(size)
+        results.append("ok")
+    except MemoryError:
+        results.append("MemoryError")
+with open("/rw/result", "w") as file:
+    file.write(" ".join(results))
+"#;
+/// Writes 2 MiB to `/rw/big` and records the errno name of the failed write and the size the file
+/// reached. Python ignores `SIGXFSZ`, so a write past `RLIMIT_FSIZE` fails with `EFBIG` instead of
+/// killing the guest.
+const WRITE_BIG_FILE_SCRIPT: &str = r#"import errno, os
+failure = "none"
+try:
+    with open("/rw/big", "wb") as file:
+        file.write(b"x" * (2 << 20))
+except OSError as error:
+    failure = errno.errorcode[error.errno]
+with open("/rw/result", "w") as file:
+    file.write("%s %d" % (failure, os.path.getsize("/rw/big")))
 "#;
 
 /// Failures of the child entry point. Each one means the scenario did not run as the parent
@@ -373,6 +403,31 @@ fn child_guest_open_file_limit(base: &Path) -> Result<(), ChildError> {
         "guest should run with its configured descriptor limit"
     );
     Ok(())
+}
+
+/// Spins in a shell builtin loop under a one-second CPU limit. The kernel kills the guest with
+/// SIGKILL, because its hard limit equals its soft limit; SIGXCPU is accepted too.
+fn child_guest_cpu_limit(base: &Path) -> Result<(), ChildError> {
+    let mut builder = system_builder(base)?;
+    builder.max_cpu_seconds(NonZeroU64::MIN);
+    let mut guest = Command::new("/bin/sh");
+    guest.args(["-c", "while :; do :; done"]);
+    let status = enter(&builder.build()?, &base.join("root"), guest).map_err(ChildError::Enter)?;
+    assert!(
+        matches!(status.signal(), Some(SIGKILL | SIGXCPU)),
+        "a guest that spins past its CPU limit should be killed by SIGKILL or SIGXCPU; got {status:?}"
+    );
+    Ok(())
+}
+
+fn child_guest_python_with(
+    base: &Path,
+    configure: impl FnOnce(&mut PlanBuilder) -> &mut PlanBuilder,
+    script: &str,
+) -> Result<(), ChildError> {
+    let mut builder = system_builder(base)?;
+    configure(&mut builder);
+    child_guest_python(&builder.build()?, base, script)
 }
 
 fn child_guest_thread(base: &Path) -> Result<(), ChildError> {
@@ -820,6 +875,36 @@ fn guest_inherits_the_configured_open_file_limit() {
 }
 
 #[test]
+fn guest_is_killed_at_its_cpu_time_limit() {
+    run_scenario("guest_cpu_limit");
+}
+
+#[test]
+fn guest_allocation_past_its_address_space_limit_fails() {
+    let fixture = run_scenario("guest_address_space_limit");
+    assert_eq!(
+        guest_result(&fixture),
+        "ok MemoryError",
+        "under a 256 MiB address-space limit a 16 MiB allocation should succeed and a 1 GiB allocation should fail"
+    );
+}
+
+#[test]
+fn guest_write_past_its_file_size_limit_fails_with_efbig() {
+    let fixture = run_scenario("guest_file_size_limit");
+    assert_eq!(
+        guest_result(&fixture),
+        "EFBIG 1048576",
+        "a write past the 1 MiB file-size limit should fail with EFBIG and leave the file at the limit"
+    );
+}
+
+#[test]
+fn denied_prlimit64_fails_the_guest_resource_limit_step() {
+    run_scenario("deny_prlimit64_for_resources");
+}
+
+#[test]
 fn guest_may_fork_within_its_process_limit() {
     let fixture = prepare_fixture("guest_process_limit");
     let output = scenario_output(
@@ -1100,6 +1185,32 @@ fn child_entry() -> Result<(), ChildError> {
                 "set the guest process limit",
             )?;
         }
+        "deny_prlimit64_for_resources" => {
+            deny_syscalls(&[Syscall::Prlimit64], EPERM)?;
+            let mut builder = PlanBuilder::new();
+            builder.bind(base.join("ro"), "/data")?;
+            builder.max_cpu_seconds(NonZeroU64::new(60).expect("60 is non-zero"));
+            add_profile_directory(&mut builder)?;
+            child_expect_enter_failure(
+                &builder.build()?,
+                &base.join("root"),
+                Command::new("/bin/true"),
+                "set a guest resource limit",
+            )?;
+        }
+        "guest_cpu_limit" => child_guest_cpu_limit(&base)?,
+        "guest_address_space_limit" => child_guest_python_with(
+            &base,
+            |builder| {
+                builder.max_address_space(NonZeroU64::new(256 << 20).expect("256 MiB is non-zero"))
+            },
+            ALLOCATE_SCRIPT,
+        )?,
+        "guest_file_size_limit" => child_guest_python_with(
+            &base,
+            |builder| builder.max_file_size(NonZeroU64::new(1 << 20).expect("1 MiB is non-zero")),
+            WRITE_BIG_FILE_SCRIPT,
+        )?,
         "missing_guest" => child_missing_guest(&base)?,
         "guest_unshare_denied" => {
             child_guest_tool(&base, "/usr/bin/unshare", &["--user", "true"], 1)?

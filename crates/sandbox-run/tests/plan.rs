@@ -52,6 +52,40 @@ fn open_file_limit_is_optional_and_retained_in_the_plan() {
 }
 
 #[test]
+fn cpu_memory_and_file_size_limits_are_optional_and_retained_in_the_plan() {
+    let empty = PlanBuilder::new()
+        .build()
+        .expect("an empty plan should build");
+    assert_eq!(
+        (
+            empty.max_cpu_seconds(),
+            empty.max_address_space(),
+            empty.max_file_size()
+        ),
+        (None, None, None),
+        "plans should leave the host CPU, address-space, and file-size limits unchanged by default"
+    );
+
+    let mut builder = PlanBuilder::new();
+    builder
+        .max_cpu_seconds(NonZeroU64::new(5).expect("5 is non-zero"))
+        .max_address_space(NonZeroU64::new(1 << 28).expect("256 MiB is non-zero"))
+        .max_file_size(NonZeroU64::new(1 << 20).expect("1 MiB is non-zero"));
+    let configured = builder
+        .build()
+        .expect("a plan with resource limits should build");
+    assert_eq!(
+        (
+            configured.max_cpu_seconds().map(NonZeroU64::get),
+            configured.max_address_space().map(NonZeroU64::get),
+            configured.max_file_size().map(NonZeroU64::get)
+        ),
+        (Some(5), Some(1 << 28), Some(1 << 20)),
+        "the configured CPU, address-space, and file-size limits should be retained"
+    );
+}
+
+#[test]
 fn empty_plan_is_valid() {
     let plan = PlanBuilder::new()
         .build()

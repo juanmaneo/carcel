@@ -126,6 +126,8 @@ pub fn enter(plan: &Plan, new_root: &Path, mut guest: Command) -> Result<ExitSta
         .and_then(|()| apply_process_policy(plan, &mut guest))
         .and_then(|()| {
             let helpers = start_helpers(plan.helpers())?;
+            // On failure the started helpers are dropped, which stops them.
+            apply_guest_resource_limits(plan)?;
             let guest_status = guest
                 .status()
                 .map_err(|source| RunError::GuestStart { source });
@@ -230,6 +232,35 @@ fn apply_open_file_limit(plan: &Plan) -> Result<(), RunError> {
         )?;
     }
     Ok(())
+}
+
+/// Sets the plan's CPU-time, address-space, and file-size limits, with hard limits equal to soft
+/// limits so the guest cannot raise them. They are set after the helpers start, so helpers do not
+/// inherit them, and before the guest is spawned, so it does. This process is bound by them too,
+/// but afterwards it only spawns and waits for the guest and stops the helpers, which needs little
+/// CPU time, memory, or file output. An address-space limit below what this process already maps
+/// can make the spawn fail or abort this process; either way the guest never runs without it.
+fn apply_guest_resource_limits(plan: &Plan) -> Result<(), RunError> {
+    [
+        (Resource::Cpu, plan.max_cpu_seconds()),
+        (Resource::As, plan.max_address_space()),
+        (Resource::Fsize, plan.max_file_size()),
+    ]
+    .into_iter()
+    .filter_map(|(resource, limit)| limit.map(|value| (resource, value.get())))
+    .try_for_each(|(resource, value)| {
+        checked(
+            "set a guest resource limit",
+            setrlimit(
+                resource,
+                Rlimit {
+                    current: Some(value),
+                    maximum: Some(value),
+                },
+            )
+            .map_err(io::Error::from),
+        )
+    })
 }
 
 /// Limits the guest's process count and then restricts it from creating namespaces. The limit is

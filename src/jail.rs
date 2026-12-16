@@ -7,7 +7,9 @@
 //! the extra mounts. Without a policy the defaults apply.
 
 use crate::egress::{self, EgressError};
-use crate::run::{Directive, Spec, execute, is_passable_env_name, set_once, validate_spec};
+use crate::run::{
+    Directive, ResourceLimits, Spec, execute, is_passable_env_name, set_once, validate_spec,
+};
 use sandbox_egress::{Destination, DestinationError};
 use serde::Deserialize;
 use std::{
@@ -124,13 +126,18 @@ struct ProjectPolicy {
 }
 
 /// Resource limits. A zero value is rejected when the spec is built, because it would leave the
-/// guest unable to open files, create processes, or write to `/tmp`.
+/// guest unable to open files, create processes, write to `/tmp`, run, map memory, or write a
+/// file. The CPU, address-space, and file-size limits have no default, because no single value
+/// suits both short commands and long builds; without them the host's limits apply.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct LimitsPolicy {
     max_open_files: u64,
     max_processes: u64,
     tmp_bytes: u64,
+    max_cpu_seconds: Option<u64>,
+    max_address_space: Option<u64>,
+    max_file_size: Option<u64>,
 }
 
 impl Default for LimitsPolicy {
@@ -139,6 +146,9 @@ impl Default for LimitsPolicy {
             max_open_files: DEFAULT_MAX_OPEN_FILES,
             max_processes: DEFAULT_MAX_PROCESSES,
             tmp_bytes: DEFAULT_TMP_BYTES,
+            max_cpu_seconds: None,
+            max_address_space: None,
+            max_file_size: None,
         }
     }
 }
@@ -276,6 +286,14 @@ fn build_spec(
     let max_open_files = positive("limits.max_open_files", policy.limits.max_open_files)?;
     let max_processes = positive("limits.max_processes", policy.limits.max_processes)?;
     let tmp_bytes = positive("limits.tmp_bytes", policy.limits.tmp_bytes)?;
+    let resource_limits = ResourceLimits {
+        cpu_seconds: optional_positive("limits.max_cpu_seconds", policy.limits.max_cpu_seconds)?,
+        address_space: optional_positive(
+            "limits.max_address_space",
+            policy.limits.max_address_space,
+        )?,
+        file_size: optional_positive("limits.max_file_size", policy.limits.max_file_size)?,
+    };
     if let Some(name) = policy
         .env
         .pass
@@ -327,6 +345,7 @@ fn build_spec(
             directives,
             max_open_files: Some(max_open_files),
             max_processes: Some(max_processes),
+            resource_limits,
             cwd: Some(PathBuf::from(PROJECT_TARGET)),
             env: policy.env.pass,
             set_env: Vec::new(),
@@ -358,6 +377,14 @@ fn grant(access: Access, source: PathBuf, target: &str) -> Directive {
 /// the limit that is zero.
 fn positive(name: &'static str, value: u64) -> Result<NonZeroU64, JailError> {
     NonZeroU64::new(value).ok_or(JailError::ZeroLimit { name })
+}
+
+/// Returns an optional limit, which must be positive when it is set.
+fn optional_positive(
+    name: &'static str,
+    value: Option<u64>,
+) -> Result<Option<NonZeroU64>, JailError> {
+    value.map(|limit| positive(name, limit)).transpose()
 }
 
 /// Resolves `path` to a canonical host path, following symbolic links.

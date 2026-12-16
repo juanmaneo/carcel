@@ -15,7 +15,7 @@ use std::{
 /// Internal subcommand that runs inside the new namespaces. It is not a user-facing command.
 pub(crate) const ENTER_SUBCOMMAND: &str = "__enter";
 
-const USAGE: &str = "usage: carcel run [--max-open-files COUNT] [--max-processes COUNT] [--cwd DIR] [--env NAME]... [--set-env NAME=VALUE]... [--loopback] [--helper PROGRAM [--helper-arg ARG]...]... [--bind SRC DST | --ro-bind SRC DST | --tmpfs DST BYTES]... -- PROGRAM [ARG]...";
+const USAGE: &str = "usage: carcel run [--max-open-files COUNT] [--max-processes COUNT] [--max-cpu-seconds SECONDS] [--max-address-space BYTES] [--max-file-size BYTES] [--cwd DIR] [--env NAME]... [--set-env NAME=VALUE]... [--loopback] [--helper PROGRAM [--helper-arg ARG]...]... [--bind SRC DST | --ro-bind SRC DST | --tmpfs DST BYTES]... -- PROGRAM [ARG]...";
 
 /// `PATH` of every guest. It is fixed, so the host's `PATH` never reaches the guest.
 const GUEST_PATH: &str = "/usr/bin:/bin";
@@ -54,6 +54,8 @@ pub(crate) struct Spec {
     pub(crate) directives: Vec<Directive>,
     pub(crate) max_open_files: Option<NonZeroU64>,
     pub(crate) max_processes: Option<NonZeroU64>,
+    /// Per-process limits, each applied with equal soft and hard values.
+    pub(crate) resource_limits: ResourceLimits,
     pub(crate) cwd: Option<PathBuf>,
     /// Names of host environment variables copied into the guest when they are set.
     pub(crate) env: Vec<String>,
@@ -64,6 +66,20 @@ pub(crate) struct Spec {
     pub(crate) guest: OsString,
     pub(crate) guest_arguments: Vec<OsString>,
 }
+
+/// CPU-time, address-space, and file-size limits of each guest process. `None` leaves the limit
+/// inherited from the host.
+#[derive(Debug, Default)]
+pub(crate) struct ResourceLimits {
+    pub(crate) cpu_seconds: Option<NonZeroU64>,
+    pub(crate) address_space: Option<NonZeroU64>,
+    pub(crate) file_size: Option<NonZeroU64>,
+}
+
+/// The `carcel run` option of each resource limit, shared by the parser and the encoder.
+const MAX_CPU_SECONDS: &str = "--max-cpu-seconds";
+const MAX_ADDRESS_SPACE: &str = "--max-address-space";
+const MAX_FILE_SIZE: &str = "--max-file-size";
 
 /// A staging directory that is removed when the run finishes.
 struct StagingRoot {
@@ -157,6 +173,16 @@ fn build_plan(spec: &Spec) -> io::Result<Plan> {
     if let Some(limit) = spec.max_processes {
         builder.max_processes(limit);
     }
+    let limits = &spec.resource_limits;
+    if let Some(seconds) = limits.cpu_seconds {
+        builder.max_cpu_seconds(seconds);
+    }
+    if let Some(bytes) = limits.address_space {
+        builder.max_address_space(bytes);
+    }
+    if let Some(bytes) = limits.file_size {
+        builder.max_file_size(bytes);
+    }
     for directive in &spec.directives {
         match directive {
             Directive::Bind { source, target } => builder.bind(source, target)?,
@@ -183,6 +209,17 @@ fn encode(spec: &Spec) -> Vec<OsString> {
     if let Some(limit) = spec.max_processes {
         encoded.push(OsString::from("--max-processes"));
         encoded.push(OsString::from(limit.to_string()));
+    }
+    let limits = &spec.resource_limits;
+    for (option, limit) in [
+        (MAX_CPU_SECONDS, limits.cpu_seconds),
+        (MAX_ADDRESS_SPACE, limits.address_space),
+        (MAX_FILE_SIZE, limits.file_size),
+    ] {
+        if let Some(value) = limit {
+            encoded.push(OsString::from(option));
+            encoded.push(OsString::from(value.to_string()));
+        }
     }
     if let Some(cwd) = &spec.cwd {
         encoded.push(OsString::from("--cwd"));
@@ -273,6 +310,7 @@ fn parse(mut arguments: impl Iterator<Item = OsString>) -> io::Result<Spec> {
     let mut helpers: Vec<HelperSpec> = Vec::new();
     let mut max_open_files = None;
     let mut max_processes = None;
+    let mut resource_limits = ResourceLimits::default();
     let mut cwd = None;
     let mut loopback = false;
     loop {
@@ -296,6 +334,18 @@ fn parse(mut arguments: impl Iterator<Item = OsString>) -> io::Result<Spec> {
             }
             Some("--max-processes") => {
                 set_once(&mut max_processes, next_limit(&mut arguments)?, usage())?;
+            }
+            Some(MAX_CPU_SECONDS) => {
+                let seconds = next_limit(&mut arguments)?;
+                set_once(&mut resource_limits.cpu_seconds, seconds, usage())?;
+            }
+            Some(MAX_ADDRESS_SPACE) => {
+                let bytes = next_limit(&mut arguments)?;
+                set_once(&mut resource_limits.address_space, bytes, usage())?;
+            }
+            Some(MAX_FILE_SIZE) => {
+                let bytes = next_limit(&mut arguments)?;
+                set_once(&mut resource_limits.file_size, bytes, usage())?;
             }
             Some("--cwd") => {
                 let path = absolute_path(next_argument(&mut arguments)?)?;
@@ -323,6 +373,7 @@ fn parse(mut arguments: impl Iterator<Item = OsString>) -> io::Result<Spec> {
         directives,
         max_open_files,
         max_processes,
+        resource_limits,
         cwd,
         env,
         set_env,

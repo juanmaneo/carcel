@@ -746,6 +746,78 @@ fn guest_limits_follow_the_policy() {
     );
 }
 
+/// bash prints the soft and hard CPU, address-space, and file-size limits; it reports `-v` and `-f`
+/// in KiB outside POSIX mode.
+const RESOURCE_LIMITS_SCRIPT: &str =
+    "ulimit -t; ulimit -v; ulimit -f; ulimit -H -t; ulimit -H -v; ulimit -H -f";
+
+#[test]
+fn cpu_address_space_and_file_size_limits_follow_the_policy() {
+    let fixture = Fixture::new("limits-resources").expect("the fixture should be created");
+    let config = fixture.file("policy.toml");
+    write_policy(
+        &config,
+        "[limits]\nmax_cpu_seconds = 60\nmax_address_space = 1073741824\nmax_file_size = 1048576\n",
+    );
+    let script = started(RESOURCE_LIMITS_SCRIPT);
+    let output = guest_output(
+        &fixture.project(),
+        Some(&config),
+        &["/bin/bash", "-c", script.as_str()],
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "guest-started\n60\n1048576\n1024\n60\n1048576\n1024\n",
+        "the guest should get equal soft and hard CPU, address-space, and file-size limits from the policy; stderr: {}",
+        stderr_of(&output)
+    );
+}
+
+#[test]
+fn cpu_address_space_and_file_size_limits_are_inherited_by_default() {
+    let fixture = Fixture::new("limits-inherited").expect("the fixture should be created");
+    let host = Command::new("/bin/bash")
+        .args(["-c", RESOURCE_LIMITS_SCRIPT])
+        .output()
+        .expect("bash should report the host limits");
+    let script = started(RESOURCE_LIMITS_SCRIPT);
+    let output = guest_output(
+        &fixture.project(),
+        None,
+        &["/bin/bash", "-c", script.as_str()],
+    );
+    assert_eq!(
+        stdout_of(&output),
+        format!("{GUEST_MARKER}\n{}", stdout_of(&host)),
+        "without a policy the guest should keep the host's CPU, address-space, and file-size limits; stderr: {}",
+        stderr_of(&output)
+    );
+}
+
+#[test]
+fn write_past_the_file_size_limit_fails() {
+    let fixture = Fixture::new("limits-file-size").expect("the fixture should be created");
+    let config = fixture.file("policy.toml");
+    write_policy(&config, "[limits]\nmax_file_size = 1048576\n");
+    let output = shell_output(
+        &fixture.project(),
+        Some(&config),
+        &started(
+            "head -c 1048576 /dev/zero > /tmp/fits && echo fits-ok; head -c 1048577 /dev/zero > /tmp/over; echo over-rc=$?; wc -c < /tmp/over",
+        ),
+    );
+    require_guest_started(&output);
+    let stdout = stdout_of(&output);
+    // `head` is killed by SIGXFSZ (25), so the shell reports 128 + 25.
+    assert!(
+        stdout.contains("fits-ok")
+            && stdout.contains("over-rc=153")
+            && stdout.ends_with("\n1048576\n"),
+        "a file may grow to max_file_size, and a write past it should be stopped by SIGXFSZ at the limit; stdout: {stdout}; stderr: {}",
+        stderr_of(&output)
+    );
+}
+
 #[test]
 fn namespace_creation_is_denied() {
     let fixture = Fixture::new("namespace-clone").expect("the fixture should be created");
@@ -902,6 +974,18 @@ fn zero_limits_are_refused() {
             "`limits.max_processes` must be greater than zero",
         ),
         ("tmp_bytes", "`limits.tmp_bytes` must be greater than zero"),
+        (
+            "max_cpu_seconds",
+            "`limits.max_cpu_seconds` must be greater than zero",
+        ),
+        (
+            "max_address_space",
+            "`limits.max_address_space` must be greater than zero",
+        ),
+        (
+            "max_file_size",
+            "`limits.max_file_size` must be greater than zero",
+        ),
     ];
     for (key, message) in cases {
         write_policy(&config, &format!("[limits]\n{key} = 0\n"));
