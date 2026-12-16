@@ -1,6 +1,8 @@
 //! Bounded file-descriptor table for namespace-owned files and directories.
 
-use crate::namespace::{DirectoryEntry, FsHandle, MountTable, NamespaceError, NodeKind};
+use crate::namespace::{
+    DirectoryEntry, FsError, FsHandle, MountTable, NamespaceError, NodeKind, ObjectMetadata,
+};
 use crate::usize_to_u64;
 
 /// Access rights granted when a file descriptor is opened.
@@ -22,6 +24,15 @@ impl FileAccess {
 
     const fn can_write(self) -> bool {
         matches!(self, Self::WriteOnly | Self::ReadWrite)
+    }
+
+    /// Owner permission bits an object's mode must carry to open with this access.
+    const fn required_mode(self) -> u16 {
+        match self {
+            Self::ReadOnly => 0o400,
+            Self::WriteOnly => 0o200,
+            Self::ReadWrite => 0o600,
+        }
     }
 }
 
@@ -88,9 +99,12 @@ pub enum DescriptorError {
 ///
 /// Each open descriptor retains the resolved namespace object handle, so rename or
 /// path changes do not redirect its ordinary I/O. `N` bounds storage without heap
-/// allocation. This table models descriptor access and offsets; it does not itself
-/// applies virtual mode bits or host isolation. Directory descriptors support enumeration;
-/// byte reads, writes, and resize operations require regular files.
+/// allocation. This table models descriptor access and offsets and enforces an object's
+/// virtual owner permission bits when the descriptor is opened (there are no users or groups,
+/// so group and other bits are reported but never consulted). Later mode changes do not
+/// affect descriptors that are already open. It does not provide host isolation. Directory
+/// descriptors support enumeration; byte reads, writes, and resize operations require
+/// regular files.
 pub struct FileDescriptorTable<'a, const N: usize> {
     slots: [DescriptorSlot<'a>; N],
 }
@@ -109,11 +123,16 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
     /// The namespace is consulted before a slot is reserved, so failed opens do not
     /// consume descriptors. A full table is reported before path lookup.
     ///
+    /// The object's reported mode must carry the owner read bit for `ReadOnly`, the owner
+    /// write bit for `WriteOnly`, and both for `ReadWrite`. Translators that report no
+    /// metadata ([`FsError::Unsupported`]) are not mode-checked.
+    ///
     /// # Errors
     ///
     /// [`DescriptorError::CapacityExceeded`] when no slot is free or can still advance its
-    /// generation, [`DescriptorError::NotRegularFile`] for unsupported object kinds, or
-    /// [`DescriptorError::Namespace`] when path lookup fails.
+    /// generation, [`DescriptorError::NotRegularFile`] for unsupported object kinds,
+    /// [`DescriptorError::PermissionDenied`] when the object's mode lacks the requested
+    /// access, or [`DescriptorError::Namespace`] when path lookup or a metadata query fails.
     pub fn open<const M: usize>(
         &mut self,
         mounts: &MountTable<'a, M>,
@@ -126,6 +145,13 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         let handle = mounts.lookup(path).map_err(DescriptorError::Namespace)?;
         if !matches!(handle.kind(), NodeKind::File | NodeKind::Directory) {
             return Err(DescriptorError::NotRegularFile);
+        }
+        match mounts.metadata(handle) {
+            Ok(metadata) if metadata.mode & access.required_mode() != access.required_mode() => {
+                return Err(DescriptorError::PermissionDenied);
+            }
+            Ok(_) | Err(NamespaceError::Translator(FsError::Unsupported)) => {}
+            Err(error) => return Err(DescriptorError::Namespace(error)),
         }
         let descriptor = FileDescriptor {
             slot: slot_index,
@@ -276,6 +302,65 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
             .map_err(DescriptorError::Namespace)
     }
 
+    /// Return the size, mode, and modification tick of the object a descriptor refers to.
+    ///
+    /// The query reads the live object, so it reflects writes and mode changes made after the
+    /// descriptor was opened. It needs no access right, like `fstat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle, or
+    /// [`DescriptorError::Namespace`] when the translator reports no metadata or rejects it.
+    pub fn stat<const M: usize>(
+        &self,
+        mounts: &MountTable<'a, M>,
+        descriptor: FileDescriptor,
+    ) -> Result<ObjectMetadata, DescriptorError> {
+        let handle = self.handle(descriptor)?;
+        mounts.metadata(handle).map_err(DescriptorError::Namespace)
+    }
+
+    /// Replace the permission bits of the object a descriptor refers to.
+    ///
+    /// Like `fchmod`, this needs no access right. The new mode governs later opens only.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle, or
+    /// [`DescriptorError::Namespace`] when the translator rejects the mode change.
+    pub fn set_mode<const M: usize>(
+        &self,
+        mounts: &MountTable<'a, M>,
+        descriptor: FileDescriptor,
+        mode: u16,
+    ) -> Result<(), DescriptorError> {
+        let handle = self.handle(descriptor)?;
+        mounts
+            .set_mode(handle, mode)
+            .map_err(DescriptorError::Namespace)
+    }
+
+    /// Set the logical modification tick of the object a descriptor refers to.
+    ///
+    /// The tick is caller-supplied because the libOS has no clock. Like `futimens`, this
+    /// needs no access right.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle, or
+    /// [`DescriptorError::Namespace`] when the translator rejects the update.
+    pub fn set_modified<const M: usize>(
+        &self,
+        mounts: &MountTable<'a, M>,
+        descriptor: FileDescriptor,
+        tick: u64,
+    ) -> Result<(), DescriptorError> {
+        let handle = self.handle(descriptor)?;
+        mounts
+            .set_modified(handle, tick)
+            .map_err(DescriptorError::Namespace)
+    }
+
     /// Read the next directory entry and advance its cursor when an entry is returned.
     ///
     /// The directory descriptor must have read access. End-of-directory returns `None`
@@ -337,21 +422,24 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
             })
     }
 
-    fn slot_mut(
-        &mut self,
-        descriptor: FileDescriptor,
-    ) -> Result<(&mut DescriptorSlot<'a>, FsHandle<'a>), DescriptorError> {
+    fn handle(&self, descriptor: FileDescriptor) -> Result<FsHandle<'a>, DescriptorError> {
         let slot = self
             .slots
-            .get_mut(descriptor.slot)
+            .get(descriptor.slot)
             .ok_or(DescriptorError::InvalidDescriptor)?;
         if slot.generation != descriptor.generation {
             return Err(DescriptorError::InvalidDescriptor);
         }
-        let Some(handle) = slot.handle else {
-            return Err(DescriptorError::InvalidDescriptor);
-        };
-        Ok((slot, handle))
+        slot.handle.ok_or(DescriptorError::InvalidDescriptor)
+    }
+
+    fn slot_mut(
+        &mut self,
+        descriptor: FileDescriptor,
+    ) -> Result<(&mut DescriptorSlot<'a>, FsHandle<'a>), DescriptorError> {
+        let handle = self.handle(descriptor)?;
+        // `handle` succeeded, so `descriptor.slot` is in range.
+        Ok((&mut self.slots[descriptor.slot], handle))
     }
 }
 

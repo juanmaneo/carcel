@@ -46,6 +46,24 @@ pub enum UnlinkKind {
     Directory,
 }
 
+/// Size, permission bits, and logical modification time a translator reports for an object.
+///
+/// The namespace does not interpret the mode;
+/// [`FileDescriptorTable::open`](crate::FileDescriptorTable::open) enforces its owner read and
+/// write bits when a descriptor is opened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObjectMetadata {
+    /// Length in bytes of a file's contents or a symlink's target; zero for directories.
+    pub size: u64,
+    /// POSIX permission bits (`0o000..=0o777`) without file-type bits.
+    pub mode: u16,
+    /// Caller-supplied logical tick of the last content or explicit time change.
+    ///
+    /// The libOS has no clock, so the unit is whatever the embedder chooses; translators
+    /// without time tracking report zero.
+    pub modified: u64,
+}
+
 /// One entry returned by a filesystem translator's directory enumeration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DirectoryEntry<'a> {
@@ -167,6 +185,43 @@ pub trait FilesystemTranslator {
         _new_directory_id: u64,
         _new_name: &str,
     ) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Return the size and permission bits of a translator-local object.
+    ///
+    /// Translators that do not track metadata reject requests with [`FsError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the object is unknown or its metadata
+    /// cannot be read.
+    fn metadata(&self, _object_id: u64) -> Result<ObjectMetadata, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Replace the permission bits of a translator-local object.
+    ///
+    /// `mode` holds POSIX permission bits (`0o000..=0o777`). Translators that do not support
+    /// mode changes reject requests with [`FsError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the object is unknown, immutable, or
+    /// `mode` has bits outside the permission mask.
+    fn set_mode(&self, _object_id: u64, _mode: u16) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Set the logical modification tick of a translator-local object.
+    ///
+    /// Translators that do not track modification times reject requests with
+    /// [`FsError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the translator's filesystem error when the object is unknown or immutable.
+    fn set_modified(&self, _object_id: u64, _tick: u64) -> Result<(), FsError> {
         Err(FsError::Unsupported)
     }
 
@@ -605,6 +660,51 @@ impl<'a, const N: usize> MountTable<'a, N> {
                 new_directory.object_id,
                 new_name,
             )
+            .map_err(NamespaceError::Translator)
+    }
+
+    /// Return the size and permission bits of an object handle of any kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::Translator`] for translator errors, including
+    /// [`FsError::Unsupported`] when the translator tracks no metadata, and
+    /// [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    pub fn metadata(&self, handle: FsHandle<'_>) -> Result<ObjectMetadata, NamespaceError> {
+        let mount = self.resolve_mount(handle)?;
+        mount
+            .translator
+            .metadata(handle.object_id)
+            .map_err(NamespaceError::Translator)
+    }
+
+    /// Replace the permission bits of an object handle of any kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::Translator`] for translator errors, including
+    /// [`FsError::Unsupported`] when the translator has no mutable modes, and
+    /// [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    pub fn set_mode(&self, handle: FsHandle<'_>, mode: u16) -> Result<(), NamespaceError> {
+        let mount = self.resolve_mount(handle)?;
+        mount
+            .translator
+            .set_mode(handle.object_id, mode)
+            .map_err(NamespaceError::Translator)
+    }
+
+    /// Set the logical modification tick of an object handle of any kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamespaceError::Translator`] for translator errors, including
+    /// [`FsError::Unsupported`] when the translator tracks no times, and
+    /// [`NamespaceError::InvalidHandle`] for a handle not owned by this table.
+    pub fn set_modified(&self, handle: FsHandle<'_>, tick: u64) -> Result<(), NamespaceError> {
+        let mount = self.resolve_mount(handle)?;
+        mount
+            .translator
+            .set_modified(handle.object_id, tick)
             .map_err(NamespaceError::Translator)
     }
 

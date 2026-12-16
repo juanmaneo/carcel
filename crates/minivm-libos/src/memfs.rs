@@ -1,7 +1,8 @@
 //! A bounded-lifetime, read-only in-memory filesystem translator.
 
 use crate::namespace::{
-    DirectoryEntry, FilesystemTranslator, FsError, NodeKind, TranslatorId, TranslatorNode,
+    DirectoryEntry, FilesystemTranslator, FsError, NodeKind, ObjectMetadata, TranslatorId,
+    TranslatorNode,
 };
 use crate::{u64_to_usize, usize_to_u64};
 
@@ -64,6 +65,22 @@ impl FilesystemTranslator for MemFs {
             return Err(FsError::NotDirectory);
         }
         self.lookup(name)
+    }
+
+    fn metadata(&self, object_id: u64) -> Result<ObjectMetadata, FsError> {
+        match object_id {
+            0 => Ok(ObjectMetadata {
+                size: 0,
+                mode: 0o555,
+                modified: 0,
+            }),
+            1 => Ok(ObjectMetadata {
+                size: usize_to_u64(self.contents.len()),
+                mode: 0o444,
+                modified: 0,
+            }),
+            _ => Err(FsError::NotFound),
+        }
     }
 
     fn read(&self, object_id: u64, offset: u64, output: &mut [u8]) -> Result<usize, FsError> {

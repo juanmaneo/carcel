@@ -183,7 +183,7 @@ fn ramfs_validates_file_descriptors_and_supports_an_empty_root() {
         RamFile::new("file", &mut storage, b"ok").expect("valid file descriptor is constructed");
     assert_eq!(
         format!("{valid_file:?}"),
-        "RamFile { name: \"file\", capacity: 4, initial_length: 2 }"
+        "RamFile { name: \"file\", capacity: 4, initial_length: 2, mode: 0o644 }"
     );
     assert_eq!(
         RamFile::new("../bad", &mut storage, b"ok").err(),

@@ -21,7 +21,8 @@ pub use memory::{
 };
 pub use namespace::{
     CreateKind, DirectoryEntry, FilesystemTranslator, FsError, FsHandle, MountTable,
-    NamespaceError, NamespaceId, NodeKind, TranslatorId, TranslatorNode, UnlinkKind,
+    NamespaceError, NamespaceId, NodeKind, ObjectMetadata, TranslatorId, TranslatorNode,
+    UnlinkKind,
 };
 pub use ramfs::{RamFile, RamFs};
 

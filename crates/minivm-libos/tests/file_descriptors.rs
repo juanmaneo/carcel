@@ -2,7 +2,7 @@ use core::cell::Cell;
 
 use minivm_libos::{
     DescriptorError, FileAccess, FileDescriptorTable, FilesystemTranslator, FsError, MemFs,
-    MountTable, NamespaceError, NodeKind, SeekFrom, TranslatorId, TranslatorNode,
+    MountTable, NamespaceError, NodeKind, RamFs, SeekFrom, TranslatorId, TranslatorNode,
 };
 
 struct WritableTranslator {
@@ -87,21 +87,15 @@ fn descriptor_table_rejects_invalid_handles_paths_kinds_and_capacity() {
     mounts.mount("/", &fs).expect("memfs mounts");
     let mut descriptors = FileDescriptorTable::<1>::new();
     let fd = descriptors
-        .open(&mounts, "/data", FileAccess::WriteOnly)
+        .open(&mounts, "/data", FileAccess::ReadOnly)
         .expect("file opens");
     assert_eq!(
         descriptors.open(&mounts, "/data", FileAccess::ReadOnly),
         Err(DescriptorError::CapacityExceeded)
     );
     assert_eq!(
-        descriptors.read(&mounts, fd, &mut [0; 1]),
-        Err(DescriptorError::PermissionDenied)
-    );
-    assert_eq!(
         descriptors.write(&mounts, fd, b"x"),
-        Err(DescriptorError::Namespace(NamespaceError::Translator(
-            FsError::Unsupported
-        )))
+        Err(DescriptorError::PermissionDenied)
     );
     assert_eq!(
         descriptors.open(&mounts, "/missing", FileAccess::ReadOnly),
@@ -121,7 +115,7 @@ fn descriptor_table_rejects_invalid_handles_paths_kinds_and_capacity() {
         Err(DescriptorError::InvalidDescriptor)
     );
     let replacement = descriptors
-        .open(&mounts, "/data", FileAccess::ReadWrite)
+        .open(&mounts, "/data", FileAccess::ReadOnly)
         .expect("closed slot is reusable");
     assert_ne!(
         fd, replacement,
@@ -287,7 +281,7 @@ fn descriptor_rejects_foreign_mount_table_handles_before_io() {
 }
 
 #[test]
-fn descriptor_table_propagates_lookup_and_write_errors() {
+fn descriptor_table_propagates_lookup_errors_and_enforces_modes_at_open() {
     let fs = MemFs::new(TranslatorId(30), "data", b"content").expect("valid memfs");
     let mut mounts = MountTable::<1>::new();
     mounts.mount("/", &fs).expect("memfs mounts");
@@ -298,15 +292,14 @@ fn descriptor_table_propagates_lookup_and_write_errors() {
             FsError::NotFound
         )))
     );
-    let fd = descriptors
-        .open(&mounts, "/data", FileAccess::WriteOnly)
-        .expect("file opens after a failed lookup");
     assert_eq!(
-        descriptors.write(&mounts, fd, b"x"),
-        Err(DescriptorError::Namespace(NamespaceError::Translator(
-            FsError::Unsupported
-        )))
+        descriptors.open(&mounts, "/data", FileAccess::WriteOnly),
+        Err(DescriptorError::PermissionDenied),
+        "a read-only translator mode refuses write opens"
     );
+    descriptors
+        .open(&mounts, "/data", FileAccess::ReadOnly)
+        .expect("a failed open does not consume the only slot");
 }
 
 #[test]
@@ -335,7 +328,8 @@ fn descriptor_table_handles_zero_capacity_and_out_of_range_descriptors() {
 
 #[test]
 fn directory_descriptors_enumerate_and_reject_byte_io() {
-    let fs = MemFs::new(TranslatorId(32), "data", b"content").expect("valid memfs");
+    let mut storage = [0; 8];
+    let fs = RamFs::new(TranslatorId(32), "data", &mut storage, b"content").expect("valid ramfs");
     let mut mounts = MountTable::<1>::new();
     mounts.mount("/", &fs).expect("memfs mounts");
     let mut descriptors = FileDescriptorTable::<2>::new();

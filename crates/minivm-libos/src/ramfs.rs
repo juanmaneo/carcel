@@ -1,11 +1,24 @@
 //! Fixed-capacity, caller-backed writable filesystem translator.
 
-use core::{cell::RefCell, fmt};
+use core::{
+    cell::{Cell, RefCell},
+    fmt,
+};
 
 use crate::namespace::{
-    DirectoryEntry, FilesystemTranslator, FsError, NodeKind, TranslatorId, TranslatorNode,
+    DirectoryEntry, FilesystemTranslator, FsError, NodeKind, ObjectMetadata, TranslatorId,
+    TranslatorNode,
 };
 use crate::{u64_to_usize, usize_to_u64};
+
+/// Permission bits a [`RamFile`] reports unless [`RamFile::with_mode`] overrides them.
+const DEFAULT_FILE_MODE: u16 = 0o644;
+
+/// Every permission bit a mode may carry; file-type and special bits are not representable.
+const MODE_MASK: u16 = 0o777;
+
+/// Permission bits [`RamFs`] reports for its root directory.
+const ROOT_DIRECTORY_MODE: u16 = 0o755;
 
 /// Caller-backed storage for one root file when constructing [`RamFs`].
 ///
@@ -14,6 +27,7 @@ pub struct RamFile<'a, 'b> {
     name: &'a str,
     storage: &'a mut [u8],
     initial: &'b [u8],
+    mode: u16,
 }
 
 impl<'a, 'b> RamFile<'a, 'b> {
@@ -31,7 +45,24 @@ impl<'a, 'b> RamFile<'a, 'b> {
             name,
             storage,
             initial,
+            mode: DEFAULT_FILE_MODE,
         })
+    }
+
+    /// Set the permission bits the filesystem reports for this file.
+    ///
+    /// The mode is reported through [`FilesystemTranslator::metadata`] and may be changed
+    /// later with [`FilesystemTranslator::set_mode`]. [`crate::FileDescriptorTable::open`]
+    /// enforces its owner read and write bits when a descriptor is opened.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Io`] if `mode` has bits outside `0o777`.
+    pub fn with_mode(self, mode: u16) -> Result<Self, FsError> {
+        if mode > MODE_MASK {
+            return Err(FsError::Io);
+        }
+        Ok(Self { mode, ..self })
     }
 }
 
@@ -42,6 +73,7 @@ impl fmt::Debug for RamFile<'_, '_> {
             .field("name", &self.name)
             .field("capacity", &self.storage.len())
             .field("initial_length", &self.initial.len())
+            .field("mode", &format_args!("{:#o}", self.mode))
             .finish()
     }
 }
@@ -50,6 +82,8 @@ struct FileStorage<'a> {
     name: &'a str,
     storage: &'a mut [u8],
     length: usize,
+    mode: u16,
+    modified: u64,
 }
 
 /// A writable in-memory filesystem containing a fixed set of root files.
@@ -57,8 +91,14 @@ struct FileStorage<'a> {
 /// The caller supplies fixed-capacity storage for each file. Writes may be partial at the
 /// end of that storage; holes created by writes beyond EOF are filled with zero bytes.
 /// Object IDs are assigned by array order and remain stable for the filesystem's lifetime.
+///
+/// Each file also carries a permission mode and a logical modification time. The libOS has
+/// no clock: the caller advances one with [`RamFs::set_clock`], and every successful
+/// content change stamps the file with that tick. Ticks are opaque `u64` values; files start
+/// at tick zero.
 pub struct RamFs<'a, const N: usize = 1> {
     id: TranslatorId,
+    clock: Cell<u64>,
     files: RefCell<[FileStorage<'a>; N]>,
 }
 
@@ -85,6 +125,7 @@ impl<'a, const N: usize> RamFs<'a, N> {
                 name,
                 storage,
                 initial,
+                mode,
             } = file;
             storage.fill(0);
             storage[..initial.len()].copy_from_slice(initial);
@@ -92,12 +133,28 @@ impl<'a, const N: usize> RamFs<'a, N> {
                 name,
                 storage,
                 length: initial.len(),
+                mode,
+                modified: 0,
             }
         });
         Ok(Self {
             id,
+            clock: Cell::new(0),
             files: RefCell::new(file_storage),
         })
+    }
+
+    /// Set the logical tick recorded by later content changes.
+    ///
+    /// The tick is not validated or required to increase; ordering is the caller's policy.
+    pub fn set_clock(&self, tick: u64) {
+        self.clock.set(tick);
+    }
+
+    /// Return the logical tick that later content changes will record.
+    #[must_use]
+    pub fn clock(&self) -> u64 {
+        self.clock.get()
     }
 
     /// Map an object ID to its file index. Object 0 is the root and is rejected by callers
@@ -159,6 +216,45 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
         self.lookup(name)
     }
 
+    fn metadata(&self, object_id: u64) -> Result<ObjectMetadata, FsError> {
+        if object_id == 0 {
+            return Ok(ObjectMetadata {
+                size: 0,
+                mode: ROOT_DIRECTORY_MODE,
+                modified: 0,
+            });
+        }
+        let index = Self::file_index(object_id).ok_or(FsError::NotFound)?;
+        let files = self.files.borrow();
+        let file = &files[index];
+        Ok(ObjectMetadata {
+            size: usize_to_u64(file.length),
+            mode: file.mode,
+            modified: file.modified,
+        })
+    }
+
+    fn set_mode(&self, object_id: u64, mode: u16) -> Result<(), FsError> {
+        if object_id == 0 {
+            return Err(FsError::PermissionDenied);
+        }
+        let index = Self::file_index(object_id).ok_or(FsError::NotFound)?;
+        if mode > MODE_MASK {
+            return Err(FsError::Io);
+        }
+        self.files.borrow_mut()[index].mode = mode;
+        Ok(())
+    }
+
+    fn set_modified(&self, object_id: u64, tick: u64) -> Result<(), FsError> {
+        if object_id == 0 {
+            return Err(FsError::PermissionDenied);
+        }
+        let index = Self::file_index(object_id).ok_or(FsError::NotFound)?;
+        self.files.borrow_mut()[index].modified = tick;
+        Ok(())
+    }
+
     fn read(&self, object_id: u64, offset: u64, output: &mut [u8]) -> Result<usize, FsError> {
         match object_id {
             0 => Err(FsError::IsDirectory),
@@ -211,6 +307,7 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
                 let end = start + count;
                 file.storage[start..end].copy_from_slice(&input[..count]);
                 file.length = core::cmp::max(file.length, end);
+                file.modified = self.clock.get();
                 Ok(count)
             }
         }
@@ -235,6 +332,7 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
                     file.storage[new_length..file.length].fill(0);
                 }
                 file.length = new_length;
+                file.modified = self.clock.get();
                 Ok(())
             }
         }

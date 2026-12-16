@@ -131,22 +131,17 @@ fn resize_rejects_unsupported_objects_and_invalid_descriptors() {
     let mut descriptors = FileDescriptorTable::<1>::new();
     let mut other_descriptors = FileDescriptorTable::<1>::new();
     let foreign_descriptor = other_descriptors
-        .open(&mounts, "/file", FileAccess::ReadWrite)
+        .open(&mounts, "/file", FileAccess::ReadOnly)
         .expect("file opens in another descriptor table");
     assert_eq!(
         descriptors.set_len(&mounts, foreign_descriptor, 0),
         Err(DescriptorError::InvalidDescriptor),
         "descriptors from another table must not be accepted"
     );
-    let descriptor = descriptors
-        .open(&mounts, "/file", FileAccess::WriteOnly)
-        .expect("file opens for writing");
     assert_eq!(
-        descriptors.set_len(&mounts, descriptor, 1),
-        Err(DescriptorError::Namespace(NamespaceError::Translator(
-            FsError::Unsupported
-        ))),
-        "read-only translators retain the default unsupported operation"
+        descriptors.open(&mounts, "/file", FileAccess::WriteOnly),
+        Err(DescriptorError::PermissionDenied),
+        "a read-only mode refuses a resize-capable open before any resize is attempted"
     );
 
     let special = SpecialObjects;
