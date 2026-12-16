@@ -40,3 +40,17 @@ jobs:
           test -w /dev/kvm
       - name: Run security and coverage gates
         run: cargo xtask ci
+
+  # sandbox-pal-windows compiles to a fail-closed stub off Windows, so the Linux gate never runs its
+  # real implementation. This job builds and tests it on Windows. It does not run the coverage gate.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy
+        run: cargo clippy -p sandbox-pal-windows --all-targets -- -D warnings
+      - name: Test
+        run: cargo test -p sandbox-pal-windows
