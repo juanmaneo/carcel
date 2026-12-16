@@ -166,9 +166,41 @@ fn load_segment_at_the_start_info_block_is_rejected() {
     let error = boot_pvh(&image, &BootConfig::default())
         .expect_err("a segment on top of the start-info block should be rejected");
     assert!(
-        matches!(&error, VmmError::OverlapsStartInfo { address: 0x6000 }),
-        "a segment at 0x6000 should fail with OverlapsStartInfo, got {error:?}"
+        matches!(&error, VmmError::OverlapsBootData { address: 0x6000 }),
+        "a segment at 0x6000 should fail with OverlapsBootData, got {error:?}"
     );
+    assert_eq!(
+        error.to_string(),
+        "load segment at 0x6000 overlaps the monitor's boot data at 0x6000..0x7000",
+        "the error should name the segment and the reserved range"
+    );
+}
+
+#[test]
+fn load_segment_over_the_boot_stack_is_rejected() {
+    // The last byte of the boot-data block is the top of the boot stack.
+    let image = elf_image(0x6fff, &[0xf4], 0, Some(0x6fff));
+    let error = boot_pvh(&image, &BootConfig::default())
+        .expect_err("a segment on top of the boot stack should be rejected");
+    assert!(
+        matches!(&error, VmmError::OverlapsBootData { address: 0x6fff }),
+        "a segment at 0x6fff should fail with OverlapsBootData, got {error:?}"
+    );
+}
+
+#[test]
+fn load_segment_ending_just_below_the_boot_data_is_accepted() {
+    // The one-byte hlt segment at 0x5fff ends where the boot data begins.
+    let image = elf_image(0x5fff, &[0xf4], 0, Some(0x5fff));
+    boot_pvh(&image, &BootConfig::default())
+        .expect("a segment that ends where the boot data begins should boot");
+}
+
+#[test]
+fn load_segment_starting_just_after_the_boot_data_is_accepted() {
+    let image = elf_image(0x7000, &[0xf4], 0, Some(0x7000));
+    boot_pvh(&image, &BootConfig::default())
+        .expect("a segment that starts where the boot data ends should boot");
 }
 
 #[test]
@@ -326,9 +358,13 @@ fn guest_that_never_halts_reports_the_exit_limit_in_its_message() {
 }
 
 #[test]
-fn guest_fault_with_no_idt_shuts_down() {
-    // ud2 with an empty IDT: the exception cannot be delivered, so the vCPU triple-faults
-    let image = pvh_image(&[0x0f, 0x0b], 0);
+fn guest_fault_after_loading_an_empty_idt_shuts_down() {
+    // lidt [DESCRIPTOR]; ud2; DESCRIPTOR: limit 0, base 0. With the guest's empty IDT in place of
+    // the monitor's, the #UD cannot be delivered, so the vCPU triple-faults.
+    let mut code = vec![0x0f, 0x01, 0x1d];
+    code.extend((LOAD_ADDRESS + 9).to_le_bytes());
+    code.extend([0x0f, 0x0b, 0, 0, 0, 0, 0, 0]);
+    let image = pvh_image(&code, 0);
     let error = boot_pvh(&image, &BootConfig::default())
         .expect_err("a guest that triple-faults should not report a halt");
     assert!(

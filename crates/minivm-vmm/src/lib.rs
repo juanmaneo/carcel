@@ -4,6 +4,12 @@
 //! KVM-backed guest RAM with [`minivm::ElfImage::load_into`], writes the PVH start-info block, and
 //! starts the vCPU in 32-bit protected mode with paging off.
 //!
+//! Until the guest loads its own IDT, a monitor-provided GDT, IDT, and boot stack route every CPU
+//! exception to a stub that reports it, so a fault fails the boot with
+//! [`VmmError::GuestException`] naming the vector, error code, and `eip` instead of a bare triple
+//! fault. The stubs report through port `0x503`, which is therefore not available to a device.
+//! This boot data occupies guest-physical `0x6000..0x7000`, and no load segment may overlap it.
+//!
 //! The device model is two output ports. Bytes the guest writes to [`CONSOLE_PORT`] are collected
 //! as console output. A write to [`DEBUG_EXIT_PORT`] stops the guest with an exit code; `hlt`
 //! also stops it. Any other port access, any access to guest-physical memory outside RAM, and any
@@ -11,14 +17,16 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod exceptions;
 mod guest_ram;
 mod pvh;
 
 use minivm::{ElfError, ElfImage, ElfLoadError};
-use sandbox_hal::kvm::{Exit, Kvm, KvmError, Vcpu};
+use sandbox_hal::kvm::{Exit, Kvm, KvmError, Regs, Vcpu};
 
+use exceptions::EXCEPTION_PORT;
 use guest_ram::GuestRam;
-use pvh::START_INFO_GPA;
+use pvh::{BOOT_DATA_GPA, BOOT_DATA_LEN};
 
 /// The debug console port: guest `out` instructions to it are collected as console output.
 pub const CONSOLE_PORT: u16 = 0xE9;
@@ -31,6 +39,7 @@ pub const CONSOLE_PORT: u16 = 0xE9;
 /// `(value << 1) | 1`. A string `outs` stops at its first access, so only that access's value is
 /// the code.
 pub const DEBUG_EXIT_PORT: u16 = 0x501;
+
 const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_EXITS: u64 = 1000;
 const DEFAULT_MAX_CONSOLE_BYTES: usize = 64 * 1024;
@@ -111,15 +120,17 @@ impl Stopped {
 /// [`VmmError::NoPvhEntry`] when it has no PVH entry note, and
 /// [`VmmError::PvhEntryNotExecutable`] when that entry is not inside an executable load segment.
 /// Returns [`VmmError::Kvm`] when KVM is unavailable or refuses a request, for example for an
-/// unaligned or oversized memory size. Returns [`VmmError::OverlapsStartInfo`] when a load segment
-/// overlaps the start-info block, [`VmmError::Load`] when a load segment does not fit in guest
-/// RAM, and [`VmmError::GuestWrite`] when the start-info block does not fit in guest RAM.
+/// unaligned or oversized memory size. Returns [`VmmError::OverlapsBootData`] when a load segment
+/// overlaps the monitor's boot data, [`VmmError::Load`] when a load segment does not fit in guest
+/// RAM, and [`VmmError::GuestWrite`] when the boot data does not fit in guest RAM.
 ///
 /// While the guest runs, returns [`VmmError::ExitLimit`] when it does not stop within
 /// `config.max_exits` exits, and [`VmmError::ConsoleLimit`] when console output exceeds
 /// `config.max_console_bytes`. Returns [`VmmError::UnhandledPortRead`],
 /// [`VmmError::UnhandledPortWrite`], [`VmmError::UnhandledMmioRead`], or
 /// [`VmmError::UnhandledMmioWrite`] for an access that no device serves, and
+/// [`VmmError::GuestException`] when a CPU exception reaches the monitor's IDT. Returns
+/// [`VmmError::Kvm`] when the registers of that exception cannot be read, and
 /// [`VmmError::UnexpectedExit`] for any other exit, such as the shutdown that follows a triple
 /// fault.
 pub fn boot_pvh(image: &[u8], config: &BootConfig) -> Result<Stopped, VmmError> {
@@ -128,9 +139,9 @@ pub fn boot_pvh(image: &[u8], config: &BootConfig) -> Result<Stopped, VmmError> 
     check_pvh_entry(&elf, entry)?;
     if let Some(segment) = elf
         .segments()
-        .find(|segment| pvh::overlaps_start_info(segment.physical_address(), segment.memory_size()))
+        .find(|segment| pvh::overlaps_boot_data(segment.physical_address(), segment.memory_size()))
     {
-        return Err(VmmError::OverlapsStartInfo {
+        return Err(VmmError::OverlapsBootData {
             address: segment.physical_address(),
         });
     }
@@ -140,10 +151,10 @@ pub fn boot_pvh(image: &[u8], config: &BootConfig) -> Result<Stopped, VmmError> 
     elf.load_into(&mut GuestRam::new(&mut vm))
         .map_err(VmmError::Load)?;
     // `usize` widens to `u64` losslessly; the assertion at the top of this module checks it.
-    let start_info = pvh::start_info(config.memory_bytes as u64);
-    vm.write_memory(START_INFO_GPA, &start_info)
+    let boot_data = pvh::boot_data(config.memory_bytes as u64);
+    vm.write_memory(u64::from(BOOT_DATA_GPA), &boot_data)
         .map_err(|source| VmmError::GuestWrite {
-            address: START_INFO_GPA,
+            address: u64::from(BOOT_DATA_GPA),
             source,
         })?;
     // `vcpu` is declared after `vm`, so it is dropped first and never outlives the guest memory.
@@ -208,6 +219,10 @@ fn run_until_stopped(
                 code: debug_exit_code(size, &data),
             },
             Exit::Hlt => StopReason::Halt,
+            Exit::IoOut {
+                port: EXCEPTION_PORT,
+                ..
+            } => return Err(guest_exception(&vcpu.regs()?)),
             Exit::IoIn { port, size } => return Err(VmmError::UnhandledPortRead { port, size }),
             Exit::IoOut { port, size, data } => {
                 return Err(VmmError::UnhandledPortWrite { port, size, data });
@@ -226,6 +241,22 @@ fn run_until_stopped(
             exits,
         });
     }
+}
+
+/// Returns the exception that an exception stub reported in its registers.
+fn guest_exception(regs: &Regs) -> VmmError {
+    let [vector, ..] = regs.rax.to_le_bytes();
+    VmmError::GuestException {
+        vector,
+        error_code: low_u32(regs.rbx),
+        instruction_pointer: low_u32(regs.rcx),
+    }
+}
+
+/// Returns the low 32 bits of a register, which is all a 32-bit guest defines.
+fn low_u32(value: u64) -> u32 {
+    let [b0, b1, b2, b3, ..] = value.to_le_bytes();
+    u32::from_le_bytes([b0, b1, b2, b3])
 }
 
 /// Returns the little-endian value of the first `size`-byte access in `data`.
@@ -265,9 +296,14 @@ pub enum VmmError {
         #[source]
         source: KvmError,
     },
-    /// A load segment at `address` overlaps the PVH start-info block.
-    #[error("load segment at {address:#x} overlaps the PVH start-info block")]
-    OverlapsStartInfo { address: u64 },
+    /// A load segment at `address` overlaps the monitor's boot data: the PVH start-info block,
+    /// GDT, IDT, exception stubs, and boot stack.
+    #[error(
+        "load segment at {address:#x} overlaps the monitor's boot data at {start:#x}..{end:#x}",
+        start = BOOT_DATA_GPA,
+        end = BOOT_DATA_GPA + BOOT_DATA_LEN
+    )]
+    OverlapsBootData { address: u64 },
     /// The guest did not stop within `limit` vCPU exits.
     #[error("guest did not stop within {limit} vCPU exits")]
     ExitLimit { limit: u64 },
@@ -293,6 +329,18 @@ pub enum VmmError {
         len = data.len()
     )]
     UnhandledMmioWrite { address: u64, data: Vec<u8> },
+    /// The guest raised CPU exception `vector` while the monitor's IDT was loaded. `error_code` is
+    /// zero for vectors that push none, and `instruction_pointer` is the `eip` the CPU pushed: the
+    /// faulting instruction for a fault, or the next one for a trap such as `int3`.
+    #[error(
+        "guest raised CPU exception {vector} with error code {error_code:#x} at eip \
+         {instruction_pointer:#x}"
+    )]
+    GuestException {
+        vector: u8,
+        error_code: u32,
+        instruction_pointer: u32,
+    },
     /// The guest made a vCPU exit that the monitor does not serve, such as a shutdown.
     #[error("guest made an unexpected vCPU exit: {exit:?}")]
     UnexpectedExit { exit: Exit },

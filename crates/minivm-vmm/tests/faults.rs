@@ -21,9 +21,10 @@ use sandbox_hal::kvm::{KvmError, Request};
 const SCENARIO_VARIABLE: &str = "MINIVM_VMM_FAULT_SCENARIO";
 
 /// The `ioctl` request numbers from `<linux/kvm.h>`: `KVM_SET_REGS` is `_IOW(0xAE, 0x82,
-/// struct kvm_regs)` and `KVM_SET_SREGS` is `_IOW(0xAE, 0x84, struct kvm_sregs)`, and `KVM_RUN`
-/// is `_IO(0xAE, 0x80)`.
+/// struct kvm_regs)` and `KVM_SET_SREGS` is `_IOW(0xAE, 0x84, struct kvm_sregs)`, `KVM_GET_REGS`
+/// is `_IOR(0xAE, 0x81, struct kvm_regs)`, and `KVM_RUN` is `_IO(0xAE, 0x80)`.
 const SET_REGS: u32 = 0x4090_AE82;
+const GET_REGS: u32 = 0x8090_AE81;
 const SET_SREGS: u32 = 0x4138_AE84;
 const RUN: u32 = 0xAE80;
 
@@ -53,6 +54,29 @@ fn refused_set_regs_is_reported_as_a_typed_error() {
 #[test]
 fn refused_run_is_reported_as_a_typed_error() {
     run_child(SCENARIO_VARIABLE, "child_refused_run", "run");
+}
+
+#[test]
+fn refused_register_read_after_an_exception_is_reported_as_a_typed_error() {
+    run_child(SCENARIO_VARIABLE, "child_refused_get_regs", "get_regs");
+}
+
+#[test]
+#[ignore = "runs only as a child process started by its parent test"]
+fn child_refused_get_regs() {
+    expect_scenario(SCENARIO_VARIABLE, "get_regs");
+    deny_ioctl(GET_REGS, errno(libc::EPERM)).expect("the filter should install");
+    // ud2: the exception stub reports #UD, and the monitor reads the registers it left.
+    let error = boot_pvh(&pvh_image(&[0x0f, 0x0b], 0), &BootConfig::default())
+        .expect_err("a refused KVM_GET_REGS should fail the boot");
+    assert!(
+        matches!(
+            &error,
+            VmmError::Kvm(KvmError::Ioctl { request: Request::GetRegs, source })
+                if source.raw_os_error() == Some(libc::EPERM)
+        ),
+        "the refused request should be reported as GetRegs with EPERM, got {error:?}"
+    );
 }
 
 #[test]
