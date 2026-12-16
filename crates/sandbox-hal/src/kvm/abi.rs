@@ -14,11 +14,13 @@ pub(super) const CREATE_VM: u8 = 0x01;
 pub(super) const GET_VCPU_MMAP_SIZE: u8 = 0x04;
 pub(super) const CREATE_VCPU: u8 = 0x41;
 pub(super) const SET_USER_MEMORY_REGION: u8 = 0x46;
+pub(super) const CREATE_IRQCHIP: u8 = 0x60;
 pub(super) const RUN: u8 = 0x80;
 pub(super) const GET_REGS: u8 = 0x81;
 pub(super) const SET_REGS: u8 = 0x82;
 pub(super) const GET_SREGS: u8 = 0x83;
 pub(super) const SET_SREGS: u8 = 0x84;
+pub(super) const INTERRUPT: u8 = 0x86;
 
 pub(super) const EXIT_IO: u32 = 2;
 pub(super) const EXIT_HLT: u32 = 5;
@@ -34,6 +36,7 @@ pub(super) const IO_DIRECTION_IN: u8 = 0;
 pub(super) const RUN_HEADER_LEN: usize = 56;
 pub(super) const RUN_IMMEDIATE_EXIT: usize = 1;
 pub(super) const RUN_EXIT_REASON: usize = 8;
+pub(super) const RUN_READY_FOR_INTERRUPT_INJECTION: usize = 12;
 pub(super) const UNION_WORD: usize = 32;
 pub(super) const IO_DIRECTION: usize = 32;
 pub(super) const IO_SIZE: usize = 33;
@@ -160,6 +163,13 @@ pub(super) struct UserMemoryRegion {
     pub userspace_addr: u64,
 }
 
+/// `struct kvm_interrupt`: the vector that `KVM_INTERRUPT` queues for injection.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Interrupt {
+    pub irq: u32,
+}
+
 const _: () = assert!(size_of::<Regs>() == 144, "kvm_regs layout");
 const _: () = assert!(size_of::<Segment>() == 24, "kvm_segment layout");
 const _: () = assert!(size_of::<Dtable>() == 16, "kvm_dtable layout");
@@ -168,3 +178,4 @@ const _: () = assert!(
     size_of::<UserMemoryRegion>() == 32,
     "kvm_userspace_memory_region layout"
 );
+const _: () = assert!(size_of::<Interrupt>() == 4, "kvm_interrupt layout");

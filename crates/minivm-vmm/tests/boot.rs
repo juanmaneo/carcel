@@ -183,6 +183,7 @@ fn default_config_has_16_mib_1000_exits_and_a_64_kib_console_budget() {
             memory_bytes: MEMORY_BYTES,
             max_exits: 1000,
             max_console_bytes: 64 * 1024,
+            timer_interrupts: 0,
         },
         "the default boot config should bound RAM, exits, and collected console output"
     );

@@ -11,8 +11,8 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 
-use abi::UserMemoryRegion;
 pub use abi::{Dtable, Regs, Segment, Sregs};
+use abi::{Interrupt, UserMemoryRegion};
 
 const _: () = assert!(
     usize::BITS == 64,
@@ -172,6 +172,24 @@ impl Vm {
             })
     }
 
+    /// Creates the in-kernel interrupt controller: the local APIC, I/O APIC, and PIC pair.
+    ///
+    /// It must be created before the first vCPU. Once it exists the kernel delivers interrupts
+    /// itself, and [`Vcpu::inject_interrupt`] is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::Ioctl`] with [`Request::CreateIrqchip`] when the kernel refuses, for
+    /// example with `EEXIST` when the controller already exists, or with `EINVAL` when a vCPU
+    /// has already been created.
+    pub fn create_irqchip(&self) -> Result<(), KvmError> {
+        ioctl_result(
+            Request::CreateIrqchip,
+            sys::call_none(self.fd.as_fd(), abi::CREATE_IRQCHIP, 0),
+        )?;
+        Ok(())
+    }
+
     /// Creates vCPU `id` and maps its `kvm_run` area.
     ///
     /// # Errors
@@ -269,6 +287,42 @@ impl Vcpu {
     /// Returns [`KvmError::RunAreaOutOfBounds`] when the run area is shorter than its header.
     pub fn set_immediate_exit(&mut self, mode: ImmediateExit) -> Result<(), KvmError> {
         write_immediate_exit(self.run.bytes_mut(), mode)
+    }
+
+    /// Returns whether the guest can take an interrupt now, as of the last [`Vcpu::run`].
+    ///
+    /// This is the kernel's `ready_for_interrupt_injection`: the guest has interrupts enabled,
+    /// is not in an interrupt shadow such as the instruction after `sti`, and has no interrupt
+    /// already queued. It is `false` before the first run, when the kernel has reported nothing.
+    #[must_use]
+    pub fn ready_for_interrupt(&self) -> bool {
+        self.run
+            .bytes()
+            .get(abi::RUN_READY_FOR_INTERRUPT_INJECTION)
+            .is_some_and(|flag| *flag != 0)
+    }
+
+    /// Queues external interrupt `vector` for the guest, to be delivered when the vCPU next runs.
+    ///
+    /// The caller decides when to inject; check [`Vcpu::ready_for_interrupt`] first, because the
+    /// kernel queues the vector without checking that the guest can take it. This works only
+    /// while the VM has no in-kernel interrupt controller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::Ioctl`] with [`Request::Interrupt`] when the kernel refuses, with
+    /// `ENXIO` when the VM has an in-kernel interrupt controller.
+    pub fn inject_interrupt(&mut self, vector: u8) -> Result<(), KvmError> {
+        ioctl_result(
+            Request::Interrupt,
+            sys::call_write(
+                self.fd.as_fd(),
+                abi::INTERRUPT,
+                Interrupt {
+                    irq: u32::from(vector),
+                },
+            ),
+        )
     }
 
     /// Runs the vCPU until it exits to the host, and decodes the exit.
@@ -410,6 +464,8 @@ pub enum Request {
     CreateVm,
     /// `KVM_GET_VCPU_MMAP_SIZE`.
     VcpuMmapSize,
+    /// `KVM_CREATE_IRQCHIP`.
+    CreateIrqchip,
     /// `KVM_CREATE_VCPU`.
     CreateVcpu,
     /// `KVM_SET_USER_MEMORY_REGION`.
@@ -424,6 +480,8 @@ pub enum Request {
     GetSregs,
     /// `KVM_SET_SREGS`.
     SetSregs,
+    /// `KVM_INTERRUPT`.
+    Interrupt,
 }
 
 /// Errors from the KVM wrapper.

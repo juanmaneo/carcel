@@ -23,8 +23,9 @@ struct IntegerCall {
 }
 
 // SAFETY: The requests built on this type (`KVM_GET_API_VERSION`, `KVM_CREATE_VM`,
-// `KVM_CREATE_VCPU`, `KVM_GET_VCPU_MMAP_SIZE`, `KVM_RUN`) take their argument by value. The kernel
-// never dereferences it, so the pointer made from `arg` is never accessed and has no provenance.
+// `KVM_CREATE_VCPU`, `KVM_CREATE_IRQCHIP`, `KVM_GET_VCPU_MMAP_SIZE`, `KVM_RUN`) take their
+// argument by value. The kernel never dereferences it, so the pointer made from `arg` is never
+// accessed and has no provenance.
 unsafe impl Ioctl for IntegerCall {
     type Output = IoctlOutput;
 
@@ -84,8 +85,9 @@ struct WriteCall<T> {
 }
 
 // SAFETY: The requests built on this type (`KVM_SET_USER_MEMORY_REGION`, `KVM_SET_REGS`,
-// `KVM_SET_SREGS`) only read `size_of::<T>()` bytes at the pointer, which `opcode::write::<T>`
-// encodes. `value` is a live, initialized `T` owned by this call for its duration.
+// `KVM_SET_SREGS`, `KVM_INTERRUPT`) only read `size_of::<T>()` bytes at the pointer, which
+// `opcode::write::<T>` encodes. `value` is a live, initialized `T` owned by this call for its
+// duration.
 unsafe impl<T> Ioctl for WriteCall<T> {
     type Output = ();
 

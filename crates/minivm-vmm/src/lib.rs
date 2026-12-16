@@ -10,6 +10,11 @@
 //! fault. The stubs report through port `0x503`, which is therefore not available to a device.
 //! This boot data occupies guest-physical `0x6000..0x7000`, and no load segment may overlap it.
 //!
+//! The monitor has a virtual timer: with [`BootConfig::timer_interrupts`] set, a guest that halts
+//! with interrupts enabled is woken by interrupt vector [`TIMER_VECTOR`] instead of stopping, up
+//! to that many times. Time passes only while the guest idles, so a run is deterministic. The
+//! guest handles the interrupt through its own IDT; there is no interrupt controller.
+//!
 //! The device model is two output ports. Bytes the guest writes to [`CONSOLE_PORT`] are collected
 //! as console output. A write to [`DEBUG_EXIT_PORT`] stops the guest with an exit code; `hlt`
 //! also stops it. Any other port access, any access to guest-physical memory outside RAM, and any
@@ -40,6 +45,10 @@ pub const CONSOLE_PORT: u16 = 0xE9;
 /// the code.
 pub const DEBUG_EXIT_PORT: u16 = 0x501;
 
+/// The interrupt vector of the monitor's virtual timer, the first vector after the 32 CPU
+/// exceptions. The guest must install an IDT gate for it before it halts with interrupts enabled.
+pub const TIMER_VECTOR: u8 = 0x20;
+
 const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_EXITS: u64 = 1000;
 const DEFAULT_MAX_CONSOLE_BYTES: usize = 64 * 1024;
@@ -59,15 +68,21 @@ pub struct BootConfig {
     pub max_exits: u64,
     /// The most debug-console bytes collected before the boot fails with [`VmmError::ConsoleLimit`].
     pub max_console_bytes: usize,
+    /// The most timer interrupts delivered, each one waking the guest from a `hlt` that it
+    /// executes with interrupts enabled. A `hlt` after the last one, or with interrupts
+    /// disabled, stops the guest with [`StopReason::Halt`].
+    pub timer_interrupts: u32,
 }
 
 impl Default for BootConfig {
-    /// Returns 16 MiB of guest RAM and a budget of 1000 exits.
+    /// Returns 16 MiB of guest RAM, a budget of 1000 exits, 64 KiB of console output, and no
+    /// timer interrupts.
     fn default() -> Self {
         Self {
             memory_bytes: DEFAULT_MEMORY_BYTES,
             max_exits: DEFAULT_MAX_EXITS,
             max_console_bytes: DEFAULT_MAX_CONSOLE_BYTES,
+            timer_interrupts: 0,
         }
     }
 }
@@ -88,6 +103,7 @@ pub struct Stopped {
     reason: StopReason,
     console: Vec<u8>,
     exits: u64,
+    interrupts: u32,
 }
 
 impl Stopped {
@@ -105,10 +121,16 @@ impl Stopped {
     pub fn exits(&self) -> u64 {
         self.exits
     }
+
+    /// Returns the number of timer interrupts delivered to the guest.
+    pub fn interrupts(&self) -> u32 {
+        self.interrupts
+    }
 }
 
 /// Boots the PVH ELF executable `image` on KVM and runs it until it halts or writes to
-/// [`DEBUG_EXIT_PORT`].
+/// [`DEBUG_EXIT_PORT`]. A `hlt` with interrupts enabled instead delivers [`TIMER_VECTOR`] while
+/// `config.timer_interrupts` allows it.
 ///
 /// The image is loaded at its ELF physical addresses in `config.memory_bytes` of guest RAM. The
 /// vCPU starts at the PVH entry from the image's Xen note, in 32-bit protected mode, with `ebx`
@@ -130,7 +152,8 @@ impl Stopped {
 /// [`VmmError::UnhandledPortWrite`], [`VmmError::UnhandledMmioRead`], or
 /// [`VmmError::UnhandledMmioWrite`] for an access that no device serves, and
 /// [`VmmError::GuestException`] when a CPU exception reaches the monitor's IDT. Returns
-/// [`VmmError::Kvm`] when the registers of that exception cannot be read, and
+/// [`VmmError::Kvm`] when the registers of that exception cannot be read or a timer interrupt
+/// cannot be queued, and
 /// [`VmmError::UnexpectedExit`] for any other exit, such as the shutdown that follows a triple
 /// fault.
 pub fn boot_pvh(image: &[u8], config: &BootConfig) -> Result<Stopped, VmmError> {
@@ -161,7 +184,7 @@ pub fn boot_pvh(image: &[u8], config: &BootConfig) -> Result<Stopped, VmmError> 
     let mut vcpu = vm.create_vcpu(0)?;
     vcpu.set_sregs(&pvh::entry_sregs())?;
     vcpu.set_regs(&pvh::entry_regs(entry))?;
-    run_until_stopped(&mut vcpu, config.max_exits, config.max_console_bytes)
+    run_until_stopped(&mut vcpu, config)
 }
 
 /// Checks that the PVH entry, a guest-physical address, lies inside an executable load segment.
@@ -183,13 +206,12 @@ fn check_pvh_entry(elf: &ElfImage<'_>, entry: u32) -> Result<(), VmmError> {
     }
 }
 
-fn run_until_stopped(
-    vcpu: &mut Vcpu,
-    max_exits: u64,
-    max_console_bytes: usize,
-) -> Result<Stopped, VmmError> {
+fn run_until_stopped(vcpu: &mut Vcpu, config: &BootConfig) -> Result<Stopped, VmmError> {
+    let max_exits = config.max_exits;
+    let max_console_bytes = config.max_console_bytes;
     let mut console = Vec::new();
     let mut exits: u64 = 0;
+    let mut interrupts: u32 = 0;
     loop {
         if exits == max_exits {
             return Err(VmmError::ExitLimit { limit: max_exits });
@@ -218,6 +240,11 @@ fn run_until_stopped(
             } => StopReason::DebugExit {
                 code: debug_exit_code(size, &data),
             },
+            Exit::Hlt if interrupts < config.timer_interrupts && vcpu.ready_for_interrupt() => {
+                vcpu.inject_interrupt(TIMER_VECTOR)?;
+                interrupts += 1;
+                continue;
+            }
             Exit::Hlt => StopReason::Halt,
             Exit::IoOut {
                 port: EXCEPTION_PORT,
@@ -239,6 +266,7 @@ fn run_until_stopped(
             reason,
             console,
             exits,
+            interrupts,
         });
     }
 }
