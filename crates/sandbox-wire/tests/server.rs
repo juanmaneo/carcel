@@ -364,6 +364,62 @@ fn oversized_frame_ends_only_its_own_session() {
 }
 
 #[test]
+fn frame_truncated_by_the_peer_ends_only_its_own_session() {
+    let (dir, server, reports) = start(config(2, LONG, LONG));
+    let (mut healthy, id) = admitted(&dir.socket());
+    let mut bad = UnixStream::connect(dir.socket()).expect("the raw client should connect");
+    bad.write_all(&10_u32.to_be_bytes())
+        .and_then(|()| bad.write_all(&[VERSION, 2, 0]))
+        .expect("the partial frame should be sent");
+    bad.shutdown(Shutdown::Write)
+        .expect("the raw client should half-close");
+    assert_raw_closed(&mut bad);
+    assert!(
+        matches!(
+            next_report(&reports),
+            ConnectionError::Session(FrameError::Io(ref source))
+                if source.kind() == ErrorKind::UnexpectedEof
+        ),
+        "a frame cut short by the peer should be reported as truncated"
+    );
+    assert_eq!(
+        healthy
+            .read(id, 16)
+            .expect("the other session should keep working"),
+        b"hello"
+    );
+    server.shutdown().expect("the server should stop cleanly");
+}
+
+#[test]
+fn a_handle_from_one_session_is_invalid_in_another() {
+    let (dir, server, _reports) = start(config(2, LONG, LONG));
+    let (mut first, first_id) = admitted(&dir.socket());
+    let second_id = first
+        .open("/file", rw())
+        .expect("the first session should open a second handle");
+    let (mut other, _) = admitted(&dir.socket());
+    assert!(
+        matches!(other.read(second_id, 1), Err(ClientError::Status(2))),
+        "a handle number issued only to another session should be invalid"
+    );
+    assert!(
+        matches!(other.close(second_id), Err(ClientError::Status(2))),
+        "another session should not be able to close the handle"
+    );
+    assert_eq!(
+        first
+            .read(second_id, 16)
+            .expect("the owning session keeps its handle"),
+        b"hello"
+    );
+    first
+        .close(first_id)
+        .expect("the first handle should close");
+    server.shutdown().expect("the server should stop cleanly");
+}
+
+#[test]
 fn malformed_request_gets_a_status_and_the_session_continues() {
     let (dir, server, _reports) = start(config(1, LONG, LONG));
     let stream = UnixStream::connect(dir.socket()).expect("the raw client should connect");
