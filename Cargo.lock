@@ -271,6 +271,7 @@ dependencies = [
 name = "sandbox-wire"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "sandbox-broker",
  "sandbox-fake-pal",
  "sandbox-jail",

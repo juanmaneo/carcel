@@ -10,6 +10,9 @@ sandbox-pal = { path = "../sandbox-pal", version = "0.1.0" }
 sandbox-types = { path = "../sandbox-types", version = "0.1.0" }
 thiserror = "2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["net"] }
+
 [dev-dependencies]
 sandbox-fake-pal = { path = "../sandbox-fake-pal", version = "0.1.0" }
 sandbox-jail = { path = "../sandbox-jail", version = "0.1.0" }

@@ -7,14 +7,27 @@
 //! `4` too large, `5` denied, `6` not found, `7` other I/O or quota, `8` bad version, `9` bad opcode.
 //! Success bodies: open returns the handle (`u64`), read returns the data, write returns the
 //! accepted byte count (`u16`), and close returns nothing.
+//!
+//! On Unix, [`Server`] serves concurrent sessions over a [`Listener`] such as a
+//! [`std::os::unix::net::UnixListener`], and [`connect_unix`] returns a [`Client`] for a socket path.
 
 mod client;
+#[cfg(unix)]
+mod server;
+#[cfg(unix)]
+mod unix;
 
 pub use client::{Client, ClientError};
 use sandbox_broker::{Broker, BrokerError, HandleId};
 use sandbox_pal::Pal;
 use sandbox_types::OpenOptions;
+#[cfg(unix)]
+pub use server::{
+    ConnectionError, Listener, Server, ServerConfig, ServerPanicked, SessionStream, ZeroTimeout,
+};
 use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
+pub use unix::{UnixClient, connect_unix};
 
 /// Protocol version carried in every frame.
 pub const VERSION: u8 = 1;
