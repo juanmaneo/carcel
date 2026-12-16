@@ -1,4 +1,10 @@
 //! Unix PAL backed by rustix descriptor-relative filesystem calls and std TCP streams.
+//!
+//! On Linux, component opens go through `openat2(2)` so the kernel itself refuses
+//! to leave the directory handle or follow any symlink. Other Unix hosts use
+//! `openat(2)` with `O_NOFOLLOW` on each single validated component.
+#[cfg(target_os = "linux")]
+use rustix::fs::ResolveFlags;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use sandbox_pal::Pal;
 use sandbox_types::{
@@ -8,7 +14,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom as StdSeekFrom, Write},
     net::{SocketAddr, TcpStream},
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -60,14 +66,13 @@ impl Pal for UnixPal {
     type Dir = UnixDir;
     type Socket = UnixSocket;
     fn root_dir(&self) -> io::Result<Self::Dir> {
-        fs::openat(
+        open_beneath(
             self.root.0.as_fd(),
             ".",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map(|fd| UnixDir(Arc::new(fd)))
-        .map_err(Into::into)
     }
     fn open_at(
         &self,
@@ -82,26 +87,27 @@ impl Pal for UnixPal {
             (false, true) => OFlags::WRONLY,
             _ => OFlags::RDONLY,
         };
+        // openat2 rejects a nonzero mode with EINVAL unless the open can create.
+        let mut mode = Mode::empty();
         if options.create {
             flags |= OFlags::CREATE;
+            mode = Mode::from_raw_mode(0o600);
         }
         if options.truncate {
             flags |= OFlags::TRUNC;
         }
-        fs::openat(dir.0.as_fd(), component, flags, Mode::from_raw_mode(0o600))
-            .map_err(io::Error::from)
+        open_beneath(dir.0.as_fd(), component, flags, mode)
             .map(|fd| UnixFile(Mutex::new(File::from(fd))))
     }
     fn open_dir_at(&self, dir: &Self::Dir, component: &str) -> io::Result<Self::Dir> {
         validate_component(component)?;
-        fs::openat(
+        open_beneath(
             dir.0.as_fd(),
             component,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
         )
         .map(|fd| UnixDir(Arc::new(fd)))
-        .map_err(Into::into)
     }
     fn read(&self, file: &Self::File, buf: &mut [u8]) -> io::Result<usize> {
         lock_unpoisoned(&file.0).read(buf)
@@ -197,6 +203,44 @@ impl Pal for UnixPal {
     fn recv(&self, socket: &Self::Socket, buf: &mut [u8]) -> io::Result<usize> {
         (&socket.0).read(buf)
     }
+}
+
+/// Opens `path` relative to `dir` with resolution confined beneath `dir` by the kernel.
+///
+/// Component opens still pass `O_NOFOLLOW`. With it, a trailing symlink fails exactly as it did
+/// with `openat` (`ELOOP`, or `ENOTDIR` with `O_DIRECTORY`), so error mapping is
+/// unchanged. `RESOLVE_NO_SYMLINKS` additionally rejects every non-trailing symlink.
+///
+/// `RESOLVE_NO_XDEV` is deliberately not set. Mount points below the root, such as a
+/// bind mount or tmpfs placed there by the host or a jail, are legitimate parts of the
+/// guest tree, and the PAL offers no operation that creates mounts. `RESOLVE_BENEATH`
+/// already confines resolution to the subtree, so `NO_XDEV` would only break those
+/// mounts without closing an escape.
+///
+/// The call fails closed: every error, including `ENOSYS` on kernels before 5.6 or
+/// under a seccomp filter that denies `openat2`, is returned unchanged and there is
+/// no fallback to `openat`. `EAGAIN`, which `RESOLVE_BENEATH` reports when a
+/// concurrent rename races a `..` step, cannot occur without a `..` component and is
+/// also returned rather than retried.
+#[cfg(target_os = "linux")]
+fn open_beneath(dir: BorrowedFd<'_>, path: &str, flags: OFlags, mode: Mode) -> io::Result<OwnedFd> {
+    fs::openat2(
+        dir,
+        path,
+        flags,
+        mode,
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(io::Error::from)
+}
+
+/// Opens one validated component relative to `dir`; component opens pass `O_NOFOLLOW`.
+///
+/// Without `openat2`, confinement relies on the PAL accepting only single components
+/// that contain no `/` and are not `..`, and on `O_NOFOLLOW` refusing a symlink.
+#[cfg(not(target_os = "linux"))]
+fn open_beneath(dir: BorrowedFd<'_>, path: &str, flags: OFlags, mode: Mode) -> io::Result<OwnedFd> {
+    fs::openat(dir, path, flags, mode).map_err(io::Error::from)
 }
 
 /// Returns the entry name, or `None` for the `.` and `..` entries that the PAL hides.
