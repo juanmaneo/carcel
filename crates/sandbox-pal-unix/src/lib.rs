@@ -3,6 +3,11 @@
 //! On Linux, component opens go through `openat2(2)` so the kernel itself refuses
 //! to leave the directory handle or follow any symlink. Other Unix hosts use
 //! `openat(2)` with `O_NOFOLLOW` on each single validated component.
+//!
+//! Every operation takes one validated component and acts on an already-open parent
+//! descriptor. The `*at` calls other than `stat_at(follow = true)` never follow the final
+//! component (`mkdirat`, `unlinkat`, `renameat`, `statat` with `AT_SYMLINK_NOFOLLOW`), so
+//! no operation re-resolves a path string that could change between check and use.
 #[cfg(target_os = "linux")]
 use rustix::fs::ResolveFlags;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
@@ -130,14 +135,13 @@ impl Pal for UnixPal {
     }
     fn stat_at(&self, dir: &Self::Dir, component: &str, follow: bool) -> io::Result<Stat> {
         validate_component(component)?;
-        let flags = if follow {
-            AtFlags::empty()
+        if follow {
+            stat_following(dir.0.as_fd(), component)
         } else {
-            AtFlags::SYMLINK_NOFOLLOW
-        };
-        fs::statat(dir.0.as_fd(), component, flags)
-            .map(convert_stat)
-            .map_err(Into::into)
+            fs::statat(dir.0.as_fd(), component, AtFlags::SYMLINK_NOFOLLOW)
+                .map(convert_stat)
+                .map_err(Into::into)
+        }
     }
     fn mkdir_at(&self, dir: &Self::Dir, component: &str) -> io::Result<()> {
         validate_component(component)?;
@@ -241,6 +245,34 @@ fn open_beneath(dir: BorrowedFd<'_>, path: &str, flags: OFlags, mode: Mode) -> i
 #[cfg(not(target_os = "linux"))]
 fn open_beneath(dir: BorrowedFd<'_>, path: &str, flags: OFlags, mode: Mode) -> io::Result<OwnedFd> {
     fs::openat(dir, path, flags, mode).map_err(io::Error::from)
+}
+
+/// Stats `component` after following a final symlink, resolving it only beneath `dir`.
+///
+/// An absolute target, a target that climbs above `dir` (`EXDEV`), and a magic link
+/// (`ELOOP`) are refused by the kernel. Relative targets that stay beneath `dir` are
+/// followed. The `O_PATH` descriptor is only used for `fstat`, so the lookup never opens
+/// or blocks on the target, and `fstat` acts on the object that was resolved.
+#[cfg(target_os = "linux")]
+fn stat_following(dir: BorrowedFd<'_>, component: &str) -> io::Result<Stat> {
+    fs::openat2(
+        dir,
+        component,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+    )
+    .and_then(fs::fstat)
+    .map(convert_stat)
+    .map_err(Into::into)
+}
+
+/// Stats `component` after following a final symlink, which is not confined on this host.
+#[cfg(not(target_os = "linux"))]
+fn stat_following(dir: BorrowedFd<'_>, component: &str) -> io::Result<Stat> {
+    fs::statat(dir, component, AtFlags::empty())
+        .map(convert_stat)
+        .map_err(Into::into)
 }
 
 /// Returns the entry name, or `None` for the `.` and `..` entries that the PAL hides.

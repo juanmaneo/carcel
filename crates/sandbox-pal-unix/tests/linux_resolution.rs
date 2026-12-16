@@ -9,7 +9,7 @@ use rustix::{
 };
 use sandbox_pal::Pal;
 use sandbox_pal_unix::{UnixDir, UnixFile, UnixPal};
-use sandbox_types::OpenOptions;
+use sandbox_types::{NodeKind, OpenOptions};
 use std::{
     fs,
     io::{self, ErrorKind},
@@ -22,6 +22,8 @@ use support::TestRoot;
 
 /// `ErrorKind::FilesystemLoop` is unstable, so a refused final symlink is matched by errno.
 const ELOOP: Option<i32> = Some(Errno::LOOP.raw_os_error());
+/// `RESOLVE_BENEATH` reports a lookup that leaves the directory handle as `EXDEV`.
+const EXDEV: Option<i32> = Some(Errno::XDEV.raw_os_error());
 const INSIDE: &[u8] = b"inside";
 const OUTSIDE: &[u8] = b"outside";
 /// How often the opener must see each state before a race test has exercised the swap.
@@ -439,4 +441,154 @@ fn swapping_a_final_file_for_a_symlink_never_escapes() {
     });
 
     assert_never_escaped(&observations);
+}
+
+/// Stats `name` with `follow` and reduces the result to the fields a test compares.
+fn followed(fixture: &Fixture, root: &UnixDir, name: &str) -> Result<(NodeKind, u64), Option<i32>> {
+    fixture
+        .pal
+        .stat_at(root, name, true)
+        .map(|stat| (stat.kind, stat.size))
+        .map_err(|error| error.raw_os_error())
+}
+
+#[test]
+fn a_followed_stat_through_a_symlink_within_the_root_succeeds() {
+    let fixture = Fixture::create();
+    let root = fixture.root();
+    fs::write(fixture.sandbox().join("target"), INSIDE).expect("the target should be written");
+    symlink("target", fixture.sandbox().join("alias")).expect("the symlink should be created");
+
+    assert_eq!(
+        followed(&fixture, &root, "alias"),
+        Ok((NodeKind::File, 6)),
+        "a relative symlink that stays beneath the handle should be followed",
+    );
+}
+
+#[test]
+fn an_unfollowed_stat_reports_the_symlink_itself() {
+    let fixture = Fixture::create();
+    let root = fixture.root();
+    symlink(
+        fixture.outside().join("marker"),
+        fixture.sandbox().join("leak"),
+    )
+    .expect("the symlink should be created");
+
+    assert_eq!(
+        fixture
+            .pal
+            .stat_at(&root, "leak", false)
+            .expect("the symlink should be statted without following it")
+            .kind,
+        NodeKind::Symlink,
+        "a stat without follow should describe the link, not its target",
+    );
+}
+
+#[test]
+fn a_followed_stat_refuses_an_absolute_symlink() {
+    let fixture = Fixture::create();
+    let root = fixture.root();
+    symlink(
+        fixture.outside().join("marker"),
+        fixture.sandbox().join("leak"),
+    )
+    .expect("the absolute symlink should be created");
+
+    assert_eq!(
+        followed(&fixture, &root, "leak"),
+        Err(EXDEV),
+        "an absolute symlink target should not be resolved, so the outside size stays hidden",
+    );
+}
+
+#[test]
+fn a_followed_stat_refuses_a_symlink_that_climbs_out_of_the_root() {
+    let fixture = Fixture::create();
+    let root = fixture.root();
+    symlink("../outside/marker", fixture.sandbox().join("leak"))
+        .expect("the climbing symlink should be created");
+
+    assert_eq!(
+        followed(&fixture, &root, "leak"),
+        Err(EXDEV),
+        "a relative symlink that leaves the handle through `..` should be refused",
+    );
+}
+
+#[test]
+fn a_followed_stat_refuses_a_procfs_magic_link() {
+    let pal = UnixPal::new("/").expect("the host root should open as a PAL root");
+    let root = pal.root_dir().expect("the root handle should open");
+    let process = pal
+        .open_dir_at(&root, "proc")
+        .and_then(|proc_dir| pal.open_dir_at(&proc_dir, &std::process::id().to_string()))
+        .expect("this process's procfs directory should open");
+
+    assert_eq!(
+        pal.stat_at(&process, "root", true)
+            .expect_err("the magic link should not be followed")
+            .raw_os_error(),
+        ELOOP,
+        "a followed stat should refuse magic links",
+    );
+}
+
+#[test]
+fn a_followed_stat_of_a_dangling_or_looping_symlink_fails() {
+    let fixture = Fixture::create();
+    let root = fixture.root();
+    symlink("absent", fixture.sandbox().join("dangling")).expect("the symlink should be created");
+    symlink("loop", fixture.sandbox().join("loop")).expect("the looping symlink should be created");
+
+    assert_eq!(
+        (
+            fixture
+                .pal
+                .stat_at(&root, "dangling", true)
+                .expect_err("a dangling symlink has no target")
+                .kind(),
+            followed(&fixture, &root, "loop"),
+        ),
+        (ErrorKind::NotFound, Err(ELOOP)),
+        "a dangling symlink should be NotFound and a self-referential one ELOOP",
+    );
+}
+
+#[test]
+fn swapping_a_final_file_for_a_symlink_never_leaks_through_a_followed_stat() {
+    let fixture = Fixture::create();
+    let root = fixture.root();
+    let swap = fixture.sandbox().join("swap");
+    let parked = fixture.sandbox().join("parked");
+    fs::write(&swap, INSIDE).expect("the swapped file should be written");
+    symlink(fixture.outside().join("marker"), &parked)
+        .expect("the escaping symlink should be created");
+    assert_eq!(
+        fs::metadata(&parked)
+            .expect("the host should follow the symlink")
+            .len(),
+        7,
+        "the fixture should make an escape observable",
+    );
+
+    let observations = race(&swap, &parked, || match followed(&fixture, &root, "swap") {
+        Ok((_, size)) => Ok(Some(vec![b'x'; usize::try_from(size).expect("size fits")])),
+        Err(errno) if errno == EXDEV => Ok(None),
+        Err(errno) => Err(io::Error::from_raw_os_error(errno.expect("an OS error"))),
+    });
+
+    assert!(
+        observations
+            .opened
+            .iter()
+            .all(|seen| seen.len() == INSIDE.len()),
+        "every successful followed stat should see the inside size, never the outside one",
+    );
+    assert!(
+        observations.exercised_both_states(),
+        "the race should observe both states",
+    );
 }
