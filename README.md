@@ -151,7 +151,7 @@ cargo xtask ci
 cargo xtask clean-profraw
 ```
 
-`cargo xtask clean-profraw` removes `*.profraw` coverage profiles left under the workspace, except inside `.git`. `cargo xtask security` runs `cargo deny check advisories bans licenses sources` and `cargo audit --file Cargo.lock`. It needs `cargo-deny` and `cargo-audit` installed, and it fetches the RustSec advisory database over the network. `cargo xtask coverage` needs `cargo-llvm-cov` and the `llvm-tools` rustup component.
+`cargo xtask clean-profraw` removes `*.profraw` coverage profiles left under the workspace, except inside `.git` and `target`. `cargo xtask security` runs `cargo deny check advisories bans licenses sources` and `cargo audit --file Cargo.lock`. It needs `cargo-deny` and `cargo-audit` installed, and it fetches the RustSec advisory database over the network. `cargo xtask coverage` needs `cargo-llvm-cov` and the `llvm-tools` rustup component.
 
 ### Coverage gate
 
