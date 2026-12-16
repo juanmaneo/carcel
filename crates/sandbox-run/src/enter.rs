@@ -11,6 +11,7 @@ use sandbox_hal::Syscall;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read};
 use std::num::{NonZeroU16, NonZeroU64};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 
@@ -377,12 +378,17 @@ fn finish_helpers(mut helpers: Vec<RunningHelper>) -> Result<(), RunError> {
 }
 
 fn bind_mounts(plan: &Plan, new_root: &Path) -> Result<(), RunError> {
+    let writable_flags = if plan.noexec_writable() {
+        MountFlags::NOSUID | MountFlags::NOEXEC
+    } else {
+        MountFlags::NOSUID
+    };
     plan.mounts()
         .iter()
-        .try_for_each(|mount| bind_mount(mount, new_root))
+        .try_for_each(|mount| bind_mount(mount, new_root, writable_flags))
 }
 
-fn bind_mount(mount: &Mount, new_root: &Path) -> Result<(), RunError> {
+fn bind_mount(mount: &Mount, new_root: &Path, writable_flags: MountFlags) -> Result<(), RunError> {
     let target = new_root.join(mount.target.components().join("/"));
     // The source is checked first, so a missing source is reported under the bind step. The
     // mount point must match the source's kind, because a file cannot be bound onto a directory.
@@ -392,34 +398,50 @@ fn bind_mount(mount: &Mount, new_root: &Path) -> Result<(), RunError> {
                 "create a mount point",
                 create_mount_point(&target, metadata.is_dir()),
             )
+            .map(|()| metadata.file_type())
         })
-        .and_then(|()| {
+        .and_then(|file_type| {
             checked(
                 "bind a host directory",
                 mount_bind(&mount.source, &target).map_err(io::Error::from),
             )
+            .map(|()| file_type)
         })
-        .and_then(|()| match mount.kind {
-            MountKind::ReadWrite => Ok(()),
+        .and_then(|file_type| match mount.kind {
+            // A device node bound on purpose, such as `/dev/null`, must stay usable, and `nodev`
+            // would make opening it fail. A bound directory gets `nodev`, so a device node
+            // inside it cannot be opened.
+            MountKind::ReadWrite if file_type.is_char_device() || file_type.is_block_device() => {
+                checked("restrict a writable bind", remount(&target, writable_flags))
+            }
+            MountKind::ReadWrite => checked(
+                "restrict a writable bind",
+                remount(&target, writable_flags | MountFlags::NODEV),
+            ),
             MountKind::ReadOnly => checked("remount a bind read-only", remount_read_only(&target)),
         })
 }
 
-/// Remounts `target` read-only and repeats the flags that the kernel locked on it. A mount copied
-/// into a user namespace keeps its nosuid, nodev, noexec, and access-time settings locked, and a
-/// remount that omits a locked flag fails with `EPERM`. The flags are read back with `statvfs`, so
-/// the remount clears none of them.
 fn remount_read_only(target: &Path) -> io::Result<()> {
+    remount(target, MountFlags::RDONLY)
+}
+
+/// Remounts the bind at `target` with `flags` added and repeats the flags that the kernel locked
+/// on it. A mount copied into a user namespace keeps its read-only, nosuid, nodev, noexec, and
+/// access-time settings locked, and a remount that omits a locked flag fails with `EPERM`. The
+/// flags are read back with `statvfs`, so the remount clears none of them.
+fn remount(target: &Path, flags: MountFlags) -> io::Result<()> {
     statvfs(target).map_err(io::Error::from).and_then(|stat| {
-        let mut flags = MountFlags::BIND | MountFlags::RDONLY;
-        flags.insert(locked_flags(stat.f_flag));
-        mount_remount(target, flags, "").map_err(io::Error::from)
+        let mut all_flags = MountFlags::BIND | flags;
+        all_flags.insert(locked_flags(stat.f_flag));
+        mount_remount(target, all_flags, "").map_err(io::Error::from)
     })
 }
 
 /// Maps the mount flags that `statvfs` reports to the matching `mount(2)` flags.
 fn locked_flags(reported: StatVfsMountFlags) -> MountFlags {
-    const LOCKED: [(StatVfsMountFlags, MountFlags); 6] = [
+    const LOCKED: [(StatVfsMountFlags, MountFlags); 7] = [
+        (StatVfsMountFlags::RDONLY, MountFlags::RDONLY),
         (StatVfsMountFlags::NOSUID, MountFlags::NOSUID),
         (StatVfsMountFlags::NODEV, MountFlags::NODEV),
         (StatVfsMountFlags::NOEXEC, MountFlags::NOEXEC),
@@ -477,7 +499,8 @@ const TMPFS_MIN_INODES: u64 = 16;
 
 /// Mounts a tmpfs at `target` through the new mount API. The size and the inode limit are typed
 /// filesystem options, which avoids building a comma-separated option string. The mount is
-/// `nosuid` and `nodev`, so a set-user-id file or device node written to it has no effect.
+/// `nosuid` and `nodev`, so a set-user-id file or device node written to it has no effect, and
+/// `noexec`, so the guest cannot drop a native program there and run it.
 fn attach_tmpfs(target: &Path, max_bytes: NonZeroU64) -> io::Result<()> {
     let max_inodes = (max_bytes.get() / TMPFS_BYTES_PER_INODE).max(TMPFS_MIN_INODES);
     fsopen("tmpfs", FsOpenFlags::FSOPEN_CLOEXEC)
@@ -493,7 +516,9 @@ fn attach_tmpfs(target: &Path, max_bytes: NonZeroU64) -> io::Result<()> {
                     fsmount(
                         &filesystem,
                         FsMountFlags::FSMOUNT_CLOEXEC,
-                        MountAttrFlags::MOUNT_ATTR_NOSUID | MountAttrFlags::MOUNT_ATTR_NODEV,
+                        MountAttrFlags::MOUNT_ATTR_NOSUID
+                            | MountAttrFlags::MOUNT_ATTR_NODEV
+                            | MountAttrFlags::MOUNT_ATTR_NOEXEC,
                     )
                     .map_err(io::Error::from)
                 })

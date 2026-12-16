@@ -4,6 +4,7 @@
 //! binary under `unshare` and the ignored `child_entry` test performs the call. The child prints
 //! `scenario-ok:<name>` only after its checks pass, so a scenario that never ran cannot pass.
 
+use rustix::fs::{StatVfsMountFlags, statvfs};
 use rustix::mount::{MountFlags, mount};
 use sandbox_hal::{Syscall, deny_syscalls};
 use sandbox_run::{
@@ -17,7 +18,7 @@ use std::num::{NonZeroU16, NonZeroU64};
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static FIXTURE_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -774,6 +775,41 @@ fn tmpfs_mount_point_under_a_file_is_a_syscall_error() {
 }
 
 #[test]
+fn tmpfs_is_mounted_noexec_nosuid_and_nodev() {
+    run_scenario("tmpfs_mount_flags");
+}
+
+#[test]
+fn program_copied_into_a_tmpfs_cannot_run() {
+    run_scenario("tmpfs_noexec");
+}
+
+#[test]
+fn writable_bind_is_nosuid_and_nodev_but_allows_exec_by_default() {
+    run_scenario("writable_bind_flags");
+}
+
+#[test]
+fn program_copied_into_a_writable_bind_runs_by_default() {
+    run_scenario("writable_bind_exec");
+}
+
+#[test]
+fn writable_bind_of_a_device_node_stays_usable() {
+    run_scenario("writable_device_bind");
+}
+
+#[test]
+fn noexec_writable_stops_programs_in_a_writable_bind() {
+    run_scenario("noexec_writable");
+}
+
+#[test]
+fn writable_bind_of_a_locked_read_only_mount_stays_read_only() {
+    run_scenario("writable_bind_of_locked_read_only_mount");
+}
+
+#[test]
 fn mount_tree_outside_a_mount_namespace_is_not_made_private() {
     let fixture = prepare_fixture("outside_mount_namespace");
     let mut command = Command::new(UNSHARE_PROGRAM);
@@ -1151,8 +1187,84 @@ fn child_entry() -> Result<(), ChildError> {
                 "the read-only bind of a locked-flag mount must fail with EROFS"
             );
         }
+        "writable_bind_of_locked_read_only_mount" => {
+            let locked = base.join("locked");
+            fs::create_dir(&locked)?;
+            mount("tmpfs", &locked, "tmpfs", MountFlags::RDONLY, c"")?;
+            // A nested user namespace locks the read-only flag on the inherited tmpfs mount, so
+            // the nosuid and nodev remount of the writable bind must keep it.
+            nested_scenario("writable_bind_of_locked_read_only_mount_nested", &base)?;
+        }
+        "writable_bind_of_locked_read_only_mount_nested" => {
+            let mut builder = PlanBuilder::new();
+            builder.bind(base.join("locked"), "/data")?;
+            add_profile_directory(&mut builder)?;
+            enter_namespace(&builder.build()?, &base.join("root"))?;
+            let error = fs::write("/data/new", "x")
+                .expect_err("a writable bind of a locked read-only mount must stay read-only");
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::ReadOnlyFilesystem,
+                "a writable bind of a locked read-only mount should fail writes with EROFS"
+            );
+        }
         "tmpfs_limit" => child_tmpfs_limit(&base)?,
         "tmpfs_under_file" => child_tmpfs_under_file(&base)?,
+        "tmpfs_mount_flags" => {
+            enter_namespace(&scratch_plan(&base, 1 << 20)?, &base.join("root"))?;
+            let flags = mount_flags("/scratch")?;
+            assert!(
+                flags.contains(
+                    StatVfsMountFlags::NOEXEC
+                        | StatVfsMountFlags::NOSUID
+                        | StatVfsMountFlags::NODEV
+                ),
+                "a tmpfs should be mounted noexec, nosuid, and nodev, got {flags:?}"
+            );
+        }
+        "tmpfs_noexec" => {
+            let result = run_copied_true(&scratch_plan(&base, 1 << 20)?, &base, "/scratch/true")?;
+            assert!(
+                matches!(&result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied),
+                "running a program copied into a tmpfs should fail with EACCES, got {result:?}"
+            );
+        }
+        "writable_bind_flags" => {
+            enter_namespace(&system_plan(&base, None, None)?, &base.join("root"))?;
+            let flags = mount_flags("/rw")?;
+            assert!(
+                flags.contains(StatVfsMountFlags::NOSUID | StatVfsMountFlags::NODEV)
+                    && !flags.contains(StatVfsMountFlags::NOEXEC),
+                "a writable bind should be nosuid and nodev but not noexec by default, got {flags:?}"
+            );
+        }
+        "writable_bind_exec" => {
+            let result = run_copied_true(&system_plan(&base, None, None)?, &base, "/rw/true")?;
+            assert!(
+                matches!(&result, Ok(status) if status.success()),
+                "a program copied into a writable bind should run by default, got {result:?}"
+            );
+        }
+        "writable_device_bind" => {
+            let mut builder = PlanBuilder::new();
+            builder.bind("/dev/null", "/dev/null")?;
+            add_profile_directory(&mut builder)?;
+            enter_namespace(&builder.build()?, &base.join("root"))?;
+            let written = fs::write("/dev/null", "discarded");
+            assert!(
+                written.is_ok(),
+                "a writable bind of a device node should stay usable, got {written:?}"
+            );
+        }
+        "noexec_writable" => {
+            let mut builder = system_builder(&base)?;
+            builder.noexec_writable();
+            let result = run_copied_true(&builder.build()?, &base, "/rw/true")?;
+            assert!(
+                matches!(&result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied),
+                "with noexec_writable, running a program copied into a writable bind should fail with EACCES, got {result:?}"
+            );
+        }
         "deny_close_range" => {
             child_deny_then_enter(&base, Syscall::CloseRange, "close inherited descriptors")?;
         }
@@ -1265,6 +1377,23 @@ fn child_entry() -> Result<(), ChildError> {
     }
     println!("{DONE_PREFIX}{scenario}");
     Ok(())
+}
+
+/// The mount flags of the filesystem holding `path`.
+fn mount_flags(path: &str) -> Result<StatVfsMountFlags, ChildError> {
+    Ok(statvfs(path)?.f_flag)
+}
+
+/// Enters `plan`, copies `true` to `path` inside the new root, and returns the result of running
+/// the copy.
+fn run_copied_true(
+    plan: &Plan,
+    base: &Path,
+    path: &str,
+) -> Result<io::Result<ExitStatus>, ChildError> {
+    enter_namespace(plan, &base.join("root"))?;
+    fs::copy("/usr/bin/true", path)?;
+    Ok(Command::new(path).status())
 }
 
 /// Runs `scenario` in namespaces nested inside this process's, and requires it to pass.

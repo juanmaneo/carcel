@@ -311,6 +311,27 @@ fn loopback_is_disabled_by_default_and_can_be_enabled() {
 }
 
 #[test]
+fn noexec_writable_is_off_by_default_and_can_be_enabled() {
+    let empty = PlanBuilder::new()
+        .build()
+        .expect("an empty plan should build");
+    assert!(
+        !empty.noexec_writable(),
+        "writable binds should allow exec by default"
+    );
+
+    let mut builder = PlanBuilder::new();
+    builder.noexec_writable();
+    let plan = builder
+        .build()
+        .expect("a noexec-writable plan should build");
+    assert!(
+        plan.noexec_writable(),
+        "the plan should retain the noexec-writable setting"
+    );
+}
+
+#[test]
 fn helper_keeps_absolute_program_and_arguments() {
     let mut builder = PlanBuilder::new();
     builder

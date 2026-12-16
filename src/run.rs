@@ -15,7 +15,7 @@ use std::{
 /// Internal subcommand that runs inside the new namespaces. It is not a user-facing command.
 pub(crate) const ENTER_SUBCOMMAND: &str = "__enter";
 
-const USAGE: &str = "usage: carcel run [--max-open-files COUNT] [--max-processes COUNT] [--max-cpu-seconds SECONDS] [--max-address-space BYTES] [--max-file-size BYTES] [--cwd DIR] [--env NAME]... [--set-env NAME=VALUE]... [--loopback] [--helper PROGRAM [--helper-arg ARG]...]... [--bind SRC DST | --ro-bind SRC DST | --tmpfs DST BYTES]... -- PROGRAM [ARG]...";
+const USAGE: &str = "usage: carcel run [--max-open-files COUNT] [--max-processes COUNT] [--max-cpu-seconds SECONDS] [--max-address-space BYTES] [--max-file-size BYTES] [--cwd DIR] [--env NAME]... [--set-env NAME=VALUE]... [--loopback] [--noexec-writable] [--helper PROGRAM [--helper-arg ARG]...]... [--bind SRC DST | --ro-bind SRC DST | --tmpfs DST BYTES]... -- PROGRAM [ARG]...";
 
 /// `PATH` of every guest. It is fixed, so the host's `PATH` never reaches the guest.
 const GUEST_PATH: &str = "/usr/bin:/bin";
@@ -62,6 +62,8 @@ pub(crate) struct Spec {
     /// Environment variables set explicitly on the guest, after passed host variables.
     pub(crate) set_env: Vec<(String, String)>,
     pub(crate) loopback: bool,
+    /// Whether writable binds are mounted `noexec`. Tmpfs mounts are always `noexec`.
+    pub(crate) noexec_writable: bool,
     pub(crate) helpers: Vec<HelperSpec>,
     pub(crate) guest: OsString,
     pub(crate) guest_arguments: Vec<OsString>,
@@ -80,6 +82,7 @@ pub(crate) struct ResourceLimits {
 const MAX_CPU_SECONDS: &str = "--max-cpu-seconds";
 const MAX_ADDRESS_SPACE: &str = "--max-address-space";
 const MAX_FILE_SIZE: &str = "--max-file-size";
+const NOEXEC_WRITABLE: &str = "--noexec-writable";
 
 /// A staging directory that is removed when the run finishes.
 struct StagingRoot {
@@ -193,6 +196,9 @@ fn build_plan(spec: &Spec) -> io::Result<Plan> {
     if spec.loopback {
         builder.loopback();
     }
+    if spec.noexec_writable {
+        builder.noexec_writable();
+    }
     for helper in &spec.helpers {
         builder.helper(&helper.program, helper.arguments.clone())?;
     }
@@ -235,6 +241,9 @@ fn encode(spec: &Spec) -> Vec<OsString> {
     }
     if spec.loopback {
         encoded.push(OsString::from("--loopback"));
+    }
+    if spec.noexec_writable {
+        encoded.push(OsString::from(NOEXEC_WRITABLE));
     }
     for helper in &spec.helpers {
         encoded.push(OsString::from("--helper"));
@@ -313,6 +322,7 @@ fn parse(mut arguments: impl Iterator<Item = OsString>) -> io::Result<Spec> {
     let mut resource_limits = ResourceLimits::default();
     let mut cwd = None;
     let mut loopback = false;
+    let mut noexec_writable = false;
     loop {
         let option = next_argument(&mut arguments)?;
         match option.to_str() {
@@ -354,6 +364,7 @@ fn parse(mut arguments: impl Iterator<Item = OsString>) -> io::Result<Spec> {
             Some("--env") => env.push(passable_name(next_text(&mut arguments)?)?),
             Some("--set-env") => set_env.push(parse_set_env(next_text(&mut arguments)?)?),
             Some("--loopback") if !loopback => loopback = true,
+            Some(NOEXEC_WRITABLE) if !noexec_writable => noexec_writable = true,
             // `PlanBuilder::helper` rejects a relative program when the spec is validated, so the
             // launcher does not repeat that check here.
             Some("--helper") => helpers.push(HelperSpec {
@@ -378,6 +389,7 @@ fn parse(mut arguments: impl Iterator<Item = OsString>) -> io::Result<Spec> {
         env,
         set_env,
         loopback,
+        noexec_writable,
         helpers,
         guest,
         guest_arguments: arguments.collect(),

@@ -432,6 +432,75 @@ fn guest_inherits_the_configured_cpu_address_space_and_file_size_limits() {
     );
 }
 
+/// Copies `true` into `directory` inside the guest, runs the copy, and prints its exit status.
+fn run_copied_true(directory: &str) -> String {
+    after_start(&format!(
+        "cp /bin/true {directory}/true && {directory}/true; echo rc=$?"
+    ))
+}
+
+/// Runs `run_copied_true` against `/work`, a writable bind of a fresh fixture directory, with
+/// `extra` options added. The guest may fork, so it can run `cp`.
+fn run_copied_true_in_writable_bind(extra: &[&str]) -> Output {
+    let root = fixture();
+    let work = root.join("work");
+    fs::create_dir(&work).expect("test should create the writable bind source");
+    let work_source = work.to_str().expect("the fixture path should be UTF-8");
+    let mut options = vec!["--max-processes", "8", "--bind", work_source, "/work"];
+    options.extend_from_slice(extra);
+    let output = run_program_with_options(
+        &root,
+        &options,
+        ("CARCEL_UNUSED", "host-only"),
+        "/bin/sh",
+        &["-c", &run_copied_true("/work")],
+    );
+    remove_fixture(&root);
+    output
+}
+
+#[test]
+fn program_copied_into_a_tmpfs_cannot_run() {
+    let root = fixture();
+    let output = run_program_with_options(
+        &root,
+        &["--max-processes", "8", "--tmpfs", "/scratch", "1048576"],
+        ("CARCEL_UNUSED", "host-only"),
+        "/bin/sh",
+        &["-c", &run_copied_true("/scratch")],
+    );
+    remove_fixture(&root);
+    require_namespaces(&output);
+    assert!(
+        String::from_utf8_lossy(&output.stdout) == "guest-started\nrc=126\n"
+            && String::from_utf8_lossy(&output.stderr).contains("Permission denied"),
+        "a tmpfs is noexec, so running a program copied into it should fail with EACCES (status 126): {output:?}"
+    );
+}
+
+#[test]
+fn program_copied_into_a_writable_bind_runs_by_default() {
+    let output = run_copied_true_in_writable_bind(&[]);
+    require_namespaces(&output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "guest-started\nrc=0\n",
+        "a writable bind allows exec by default, so the copied program should run; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn noexec_writable_stops_programs_in_a_writable_bind() {
+    let output = run_copied_true_in_writable_bind(&["--noexec-writable"]);
+    require_namespaces(&output);
+    assert!(
+        String::from_utf8_lossy(&output.stdout) == "guest-started\nrc=126\n"
+            && String::from_utf8_lossy(&output.stderr).contains("Permission denied"),
+        "with --noexec-writable, running a program copied into a writable bind should fail with EACCES (status 126): {output:?}"
+    );
+}
+
 #[test]
 fn guest_starts_with_clean_environment_and_fixed_path() {
     let root = fixture();
@@ -989,6 +1058,13 @@ fn malformed_tmpfs_cwd_env_and_process_arguments_are_usage_errors() {
         &[b"run", b"--set-env", b"PATH=/bad", b"--", b"/bin/true"],
         &[b"run", b"--set-env", b"\xff", b"--", b"/bin/true"],
         &[b"run", b"--loopback", b"--loopback", b"--", b"/bin/true"],
+        &[
+            b"run",
+            b"--noexec-writable",
+            b"--noexec-writable",
+            b"--",
+            b"/bin/true",
+        ],
         &[b"run", b"--helper"],
         &[b"run", b"--helper-arg", b"arg", b"--", b"/bin/true"],
         &[b"run", b"--helper", b"/bin/sh", b"--helper-arg"],

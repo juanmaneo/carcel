@@ -605,6 +605,71 @@ fn tmp_is_writable_within_its_configured_size() {
     );
 }
 
+/// Copies `true` into `directory`, runs the copy, and prints its exit status.
+fn run_copied_true(directory: &str) -> String {
+    started(&format!(
+        "cp /bin/true {directory}/true && {directory}/true; echo rc=$?"
+    ))
+}
+
+#[test]
+fn program_copied_into_tmp_cannot_run() {
+    let fixture = Fixture::new("tmp-noexec").expect("the fixture should be created");
+    let output = shell_output(&fixture.project(), None, &run_copied_true("/tmp"));
+    require_guest_started(&output);
+    assert!(
+        stdout_of(&output).contains("rc=126") && stderr_of(&output).contains("Permission denied"),
+        "/tmp is noexec, so running a program copied into it should fail with EACCES (status 126); stdout: {}; stderr: {}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+}
+
+#[test]
+fn program_copied_into_a_read_write_project_runs_by_default() {
+    let fixture = Fixture::new("project-exec").expect("the fixture should be created");
+    let config = fixture.file("policy.toml");
+    write_policy(&config, "[project]\naccess = \"read-write\"\n");
+    let output = shell_output(
+        &fixture.project(),
+        Some(&config),
+        &run_copied_true("/project"),
+    );
+    require_guest_started(&output);
+    assert!(
+        stdout_of(&output).contains("rc=0"),
+        "a read-write project allows exec by default, so the copied program should run; stdout: {}; stderr: {}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+}
+
+#[test]
+fn noexec_writable_policy_stops_programs_in_the_project() {
+    let fixture = Fixture::new("project-noexec").expect("the fixture should be created");
+    let config = fixture.file("policy.toml");
+    write_policy(
+        &config,
+        "[project]\naccess = \"read-write\"\n\n[filesystem]\nnoexec_writable = true\n",
+    );
+    let output = shell_output(
+        &fixture.project(),
+        Some(&config),
+        &run_copied_true("/project"),
+    );
+    require_guest_started(&output);
+    assert!(
+        stdout_of(&output).contains("rc=126") && stderr_of(&output).contains("Permission denied"),
+        "with filesystem.noexec_writable, running a program copied into the project should fail with EACCES (status 126); stdout: {}; stderr: {}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+    assert!(
+        fixture.project().join("true").exists(),
+        "the project should stay writable under filesystem.noexec_writable"
+    );
+}
+
 #[test]
 fn tmp_defaults_to_64_mib() {
     let fixture = Fixture::new("tmp-default").expect("the fixture should be created");

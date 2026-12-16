@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum MountKind {
-    /// Writable bind mount.
+    /// Writable bind mount, remounted `nosuid` and `nodev`. A bound device node keeps device
+    /// access, because `nodev` would make it unusable. It is also `noexec` when the plan asks
+    /// for [`PlanBuilder::noexec_writable`].
     ReadWrite,
     /// Bind mount remounted read-only.
     ReadOnly,
@@ -28,7 +30,8 @@ pub struct Mount {
 /// An empty in-memory directory inside the new root, holding at most `max_bytes` of file data.
 ///
 /// The kernel enforces the limit, so a guest that writes past it gets `ENOSPC`. Nothing is
-/// written to the host.
+/// written to the host. The mount is `noexec`, `nosuid`, and `nodev`, so the guest cannot run a
+/// program it writes there.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Tmpfs {
     /// Virtual path inside the new root where the tmpfs appears.
@@ -84,6 +87,7 @@ pub struct Plan {
     max_file_size: Option<NonZeroU64>,
     processes: ProcessPolicy,
     loopback: bool,
+    noexec_writable: bool,
     helpers: Vec<Helper>,
 }
 
@@ -136,6 +140,12 @@ impl Plan {
         self.loopback
     }
 
+    /// Whether writable binds are mounted `noexec`.
+    #[must_use]
+    pub const fn noexec_writable(&self) -> bool {
+        self.noexec_writable
+    }
+
     /// Returns the helpers that are started before the guest.
     #[must_use]
     pub fn helpers(&self) -> &[Helper] {
@@ -154,6 +164,7 @@ pub struct PlanBuilder {
     max_file_size: Option<NonZeroU64>,
     processes: ProcessPolicy,
     loopback: bool,
+    noexec_writable: bool,
     helpers: Vec<Helper>,
 }
 
@@ -241,6 +252,17 @@ impl PlanBuilder {
         self
     }
 
+    /// Mounts every writable bind `noexec`, so the guest cannot run a program it wrote there or
+    /// found there. Tmpfs mounts are always `noexec`.
+    ///
+    /// Off by default, because building and then running a program inside a writable project
+    /// needs exec. A guest can still run an interpreter from a read-only tree on a script it
+    /// wrote, so this narrows native code execution only.
+    pub fn noexec_writable(&mut self) -> &mut Self {
+        self.noexec_writable = true;
+        self
+    }
+
     /// Adds a helper program that starts inside the new root before the guest.
     ///
     /// The helper must print `ready\\n` to stdout once it is ready. Its stdin remains open for the
@@ -322,6 +344,7 @@ impl PlanBuilder {
             max_file_size: self.max_file_size,
             processes: self.processes,
             loopback: self.loopback,
+            noexec_writable: self.noexec_writable,
             helpers: self.helpers,
         })
     }

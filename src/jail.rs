@@ -113,6 +113,7 @@ enum Access {
 struct Policy {
     project: ProjectPolicy,
     limits: LimitsPolicy,
+    filesystem: FilesystemPolicy,
     env: EnvPolicy,
     egress: EgressPolicy,
     #[serde(rename = "mount")]
@@ -151,6 +152,15 @@ impl Default for LimitsPolicy {
             max_file_size: None,
         }
     }
+}
+
+/// How the guest's trees are mounted beyond their access mode.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct FilesystemPolicy {
+    /// Mounts every writable tree `noexec`. Off by default, because building and running a
+    /// program in a writable project needs exec. `/tmp` is always `noexec`.
+    noexec_writable: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -350,6 +360,7 @@ fn build_spec(
             env: policy.env.pass,
             set_env: Vec::new(),
             loopback: false,
+            noexec_writable: policy.filesystem.noexec_writable,
             helpers: Vec::new(),
             guest: request.guest,
             guest_arguments: request.guest_arguments,
