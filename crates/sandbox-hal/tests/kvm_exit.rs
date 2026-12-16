@@ -6,9 +6,6 @@ mod common;
 
 use sandbox_hal::kvm::{Exit, Sregs};
 
-/// `KVM_EXIT_MMIO` from `<linux/kvm.h>`; the wrapper reports it as [`Exit::Unknown`].
-const KVM_EXIT_MMIO: u32 = 6;
-
 #[test]
 fn in_instruction_exits_with_port_and_size() {
     // mov dx, 0x60; in al, dx; hlt
@@ -44,10 +41,29 @@ fn read_from_unmapped_guest_address_exits_as_mmio() {
     let exit = vcpu.run().expect("KVM_RUN should return the MMIO exit");
     assert_eq!(
         exit,
-        Exit::Unknown {
-            reason: KVM_EXIT_MMIO
+        Exit::MmioRead {
+            address: 0xf000_0000,
+            len: 1
         },
-        "an access outside RAM should exit with the MMIO reason"
+        "a read outside RAM should exit as a one-byte MMIO read at its address"
+    );
+}
+
+#[test]
+fn write_to_unmapped_guest_address_exits_as_mmio_with_its_data() {
+    // mov eax, 0x11223344; mov [0xf0000000], eax
+    let code = [
+        0xb8, 0x44, 0x33, 0x22, 0x11, 0xa3, 0x00, 0x00, 0x00, 0xf0, 0xf4,
+    ];
+    let (_vm, mut vcpu) = common::boot_protected(&code);
+    let exit = vcpu.run().expect("KVM_RUN should return the MMIO exit");
+    assert_eq!(
+        exit,
+        Exit::MmioWrite {
+            address: 0xf000_0000,
+            data: vec![0x44, 0x33, 0x22, 0x11],
+        },
+        "a write outside RAM should exit as an MMIO write carrying the stored bytes"
     );
 }
 

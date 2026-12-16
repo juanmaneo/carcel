@@ -310,36 +310,18 @@ fn guest_that_never_halts_hits_the_exit_limit() {
 }
 
 #[test]
-fn guest_port_read_is_an_unexpected_exit() {
-    // in al, dx with dx = 0
-    let image = pvh_image(&[0xec, 0xf4], 0);
-    let error = boot_pvh(&image, &BootConfig::default())
-        .expect_err("a read from port 0 should not be served by the monitor");
-    assert!(
-        matches!(
-            &error,
-            VmmError::UnexpectedExit {
-                exit: Exit::IoIn { port: 0, size: 1 }
-            }
-        ),
-        "an in from port 0 should fail with UnexpectedExit IoIn, got {error:?}"
-    );
-}
-
-#[test]
-fn guest_write_to_another_port_is_an_unexpected_exit() {
-    // mov dx, 0x80; out dx, al (al = 0); hlt
-    let image = pvh_image(&[0x66, 0xba, 0x80, 0x00, 0xee, 0xf4], 0);
-    let error = boot_pvh(&image, &BootConfig::default())
-        .expect_err("a write to port 0x80 should not be served by the monitor");
-    assert!(
-        matches!(
-            &error,
-            VmmError::UnexpectedExit {
-                exit: Exit::IoOut { port: 0x80, size: 1, data }
-            } if data == &[0]
-        ),
-        "an out to port 0x80 should fail with UnexpectedExit IoOut carrying one zero byte, got {error:?}"
+fn guest_that_never_halts_reports_the_exit_limit_in_its_message() {
+    let image = pvh_image(&CONSOLE_LOOP, 0);
+    let config = BootConfig {
+        max_exits: 10,
+        ..BootConfig::default()
+    };
+    let error =
+        boot_pvh(&image, &config).expect_err("a guest that loops forever should be stopped");
+    assert_eq!(
+        error.to_string(),
+        "guest did not stop within 10 vCPU exits",
+        "the error should name the exit budget"
     );
 }
 

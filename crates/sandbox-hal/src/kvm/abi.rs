@@ -22,14 +22,16 @@ pub(super) const SET_SREGS: u8 = 0x84;
 
 pub(super) const EXIT_IO: u32 = 2;
 pub(super) const EXIT_HLT: u32 = 5;
+pub(super) const EXIT_MMIO: u32 = 6;
 pub(super) const EXIT_SHUTDOWN: u32 = 8;
 pub(super) const EXIT_FAIL_ENTRY: u32 = 9;
 pub(super) const EXIT_INTERNAL_ERROR: u32 = 17;
 pub(super) const IO_DIRECTION_IN: u8 = 0;
 
-/// Bytes of `struct kvm_run` that precede the exit union: the fields up to `exit_reason` and
-/// the `io` / `fail_entry` / `internal` members, which all start at offset 32.
-pub(super) const RUN_HEADER_LEN: usize = 48;
+/// Bytes of `struct kvm_run` that the decoder reads: the fields up to `exit_reason` and the
+/// `io` / `mmio` / `fail_entry` / `internal` members of the exit union, which all start at offset
+/// 32. `mmio` is the longest of them, ending with `is_write` at offset 52 and padded to 56.
+pub(super) const RUN_HEADER_LEN: usize = 56;
 pub(super) const RUN_IMMEDIATE_EXIT: usize = 1;
 pub(super) const RUN_EXIT_REASON: usize = 8;
 pub(super) const UNION_WORD: usize = 32;
@@ -38,6 +40,11 @@ pub(super) const IO_SIZE: usize = 33;
 pub(super) const IO_PORT: usize = 34;
 pub(super) const IO_COUNT: usize = 36;
 pub(super) const IO_DATA_OFFSET: usize = 40;
+pub(super) const MMIO_PHYS_ADDR: usize = 32;
+pub(super) const MMIO_DATA: usize = 40;
+pub(super) const MMIO_DATA_CAPACITY: usize = 8;
+pub(super) const MMIO_LEN: usize = 48;
+pub(super) const MMIO_IS_WRITE: usize = 52;
 
 // Each reader takes a header that the caller has checked to be `RUN_HEADER_LEN` bytes, and an
 // offset whose field ends inside it; that is why the indexing below cannot go out of bounds.

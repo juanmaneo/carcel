@@ -2,8 +2,12 @@
 //!
 //! The monitor validates the image with [`minivm::ElfImage`], copies its load segments into
 //! KVM-backed guest RAM with [`minivm::ElfImage::load_into`], writes the PVH start-info block, and
-//! starts the vCPU in 32-bit protected mode with paging off. Bytes the guest writes to port `0xE9`
-//! are collected as console output until it executes `hlt`.
+//! starts the vCPU in 32-bit protected mode with paging off.
+//!
+//! The device model is two output ports. Bytes the guest writes to [`CONSOLE_PORT`] are collected
+//! as console output. A write to [`DEBUG_EXIT_PORT`] stops the guest with an exit code; `hlt`
+//! also stops it. Any other port access, any access to guest-physical memory outside RAM, and any
+//! other vCPU exit fail the boot with a typed error instead of being skipped.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -17,7 +21,16 @@ use guest_ram::GuestRam;
 use pvh::START_INFO_GPA;
 
 /// The debug console port: guest `out` instructions to it are collected as console output.
-const CONSOLE_PORT: u16 = 0xE9;
+pub const CONSOLE_PORT: u16 = 0xE9;
+
+/// The debug-exit port: the first guest `out` to it stops the vCPU with
+/// [`StopReason::DebugExit`].
+///
+/// The port number is the default of QEMU's `isa-debug-exit` device, but the exit code is the
+/// written value itself, read little-endian from a 1-, 2-, or 4-byte access, where QEMU reports
+/// `(value << 1) | 1`. A string `outs` stops at its first access, so only that access's value is
+/// the code.
+pub const DEBUG_EXIT_PORT: u16 = 0x501;
 const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_EXITS: u64 = 1000;
 const DEFAULT_MAX_CONSOLE_BYTES: usize = 64 * 1024;
@@ -50,26 +63,43 @@ impl Default for BootConfig {
     }
 }
 
-/// A guest that executed `hlt`, with the console output it produced.
+/// Why a guest stopped without an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StopReason {
+    /// The guest executed `hlt`.
+    Halt,
+    /// The guest wrote `code` to [`DEBUG_EXIT_PORT`].
+    DebugExit { code: u32 },
+}
+
+/// A guest that stopped cleanly, with why it stopped and the console output it produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Halted {
+pub struct Stopped {
+    reason: StopReason,
     console: Vec<u8>,
     exits: u64,
 }
 
-impl Halted {
-    /// Returns the bytes the guest wrote to port `0xE9`, in order.
+impl Stopped {
+    /// Returns why the guest stopped.
+    pub fn reason(&self) -> StopReason {
+        self.reason
+    }
+
+    /// Returns the bytes the guest wrote to [`CONSOLE_PORT`], in order.
     pub fn console(&self) -> &[u8] {
         &self.console
     }
 
-    /// Returns the number of vCPU exits served, including the final `hlt`.
+    /// Returns the number of vCPU exits served, including the one that stopped the guest.
     pub fn exits(&self) -> u64 {
         self.exits
     }
 }
 
-/// Boots the PVH ELF executable `image` on KVM and runs it until it halts.
+/// Boots the PVH ELF executable `image` on KVM and runs it until it halts or writes to
+/// [`DEBUG_EXIT_PORT`].
 ///
 /// The image is loaded at its ELF physical addresses in `config.memory_bytes` of guest RAM. The
 /// vCPU starts at the PVH entry from the image's Xen note, in 32-bit protected mode, with `ebx`
@@ -83,11 +113,16 @@ impl Halted {
 /// Returns [`VmmError::Kvm`] when KVM is unavailable or refuses a request, for example for an
 /// unaligned or oversized memory size. Returns [`VmmError::OverlapsStartInfo`] when a load segment
 /// overlaps the start-info block, [`VmmError::Load`] when a load segment does not fit in guest
-/// RAM, and [`VmmError::GuestWrite`] when the start-info block does not fit in guest RAM. Returns [`VmmError::ExitLimit`] when the guest does not halt within
-/// `config.max_exits` exits, [`VmmError::ConsoleLimit`] when console output exceeds
-/// `config.max_console_bytes`, and [`VmmError::UnexpectedExit`] for any exit other than a console
-/// write or `hlt`.
-pub fn boot_pvh(image: &[u8], config: &BootConfig) -> Result<Halted, VmmError> {
+/// RAM, and [`VmmError::GuestWrite`] when the start-info block does not fit in guest RAM.
+///
+/// While the guest runs, returns [`VmmError::ExitLimit`] when it does not stop within
+/// `config.max_exits` exits, and [`VmmError::ConsoleLimit`] when console output exceeds
+/// `config.max_console_bytes`. Returns [`VmmError::UnhandledPortRead`],
+/// [`VmmError::UnhandledPortWrite`], [`VmmError::UnhandledMmioRead`], or
+/// [`VmmError::UnhandledMmioWrite`] for an access that no device serves, and
+/// [`VmmError::UnexpectedExit`] for any other exit, such as the shutdown that follows a triple
+/// fault.
+pub fn boot_pvh(image: &[u8], config: &BootConfig) -> Result<Stopped, VmmError> {
     let elf = ElfImage::parse(image).map_err(VmmError::Elf)?;
     let entry = elf.pvh_entry().ok_or(VmmError::NoPvhEntry)?;
     check_pvh_entry(&elf, entry)?;
@@ -115,7 +150,7 @@ pub fn boot_pvh(image: &[u8], config: &BootConfig) -> Result<Halted, VmmError> {
     let mut vcpu = vm.create_vcpu(0)?;
     vcpu.set_sregs(&pvh::entry_sregs())?;
     vcpu.set_regs(&pvh::entry_regs(entry))?;
-    run_until_halt(&mut vcpu, config.max_exits, config.max_console_bytes)
+    run_until_stopped(&mut vcpu, config.max_exits, config.max_console_bytes)
 }
 
 /// Checks that the PVH entry, a guest-physical address, lies inside an executable load segment.
@@ -137,11 +172,11 @@ fn check_pvh_entry(elf: &ElfImage<'_>, entry: u32) -> Result<(), VmmError> {
     }
 }
 
-fn run_until_halt(
+fn run_until_stopped(
     vcpu: &mut Vcpu,
     max_exits: u64,
     max_console_bytes: usize,
-) -> Result<Halted, VmmError> {
+) -> Result<Stopped, VmmError> {
     let mut console = Vec::new();
     let mut exits: u64 = 0;
     loop {
@@ -150,7 +185,7 @@ fn run_until_halt(
         }
         let exit = vcpu.run()?;
         exits += 1;
-        match exit {
+        let reason = match exit {
             Exit::IoOut {
                 port: CONSOLE_PORT,
                 data,
@@ -163,11 +198,44 @@ fn run_until_halt(
                     });
                 }
                 console.extend_from_slice(&data);
+                continue;
             }
-            Exit::Hlt => return Ok(Halted { console, exits }),
+            Exit::IoOut {
+                port: DEBUG_EXIT_PORT,
+                size,
+                data,
+            } => StopReason::DebugExit {
+                code: debug_exit_code(size, &data),
+            },
+            Exit::Hlt => StopReason::Halt,
+            Exit::IoIn { port, size } => return Err(VmmError::UnhandledPortRead { port, size }),
+            Exit::IoOut { port, size, data } => {
+                return Err(VmmError::UnhandledPortWrite { port, size, data });
+            }
+            Exit::MmioRead { address, len } => {
+                return Err(VmmError::UnhandledMmioRead { address, len });
+            }
+            Exit::MmioWrite { address, data } => {
+                return Err(VmmError::UnhandledMmioWrite { address, data });
+            }
             other => return Err(VmmError::UnexpectedExit { exit: other }),
-        }
+        };
+        return Ok(Stopped {
+            reason,
+            console,
+            exits,
+        });
     }
+}
+
+/// Returns the little-endian value of the first `size`-byte access in `data`.
+///
+/// Port accesses are at most four bytes wide, so the value fits in a `u32`.
+fn debug_exit_code(size: u8, data: &[u8]) -> u32 {
+    data.iter()
+        .take(usize::from(size))
+        .rev()
+        .fold(0, |code, byte| (code << 8) | u32::from(*byte))
 }
 
 /// Errors from booting a PVH guest.
@@ -200,13 +268,32 @@ pub enum VmmError {
     /// A load segment at `address` overlaps the PVH start-info block.
     #[error("load segment at {address:#x} overlaps the PVH start-info block")]
     OverlapsStartInfo { address: u64 },
-    /// The guest did not halt within `limit` vCPU exits.
-    #[error("guest did not halt within {limit} vCPU exits")]
+    /// The guest did not stop within `limit` vCPU exits.
+    #[error("guest did not stop within {limit} vCPU exits")]
     ExitLimit { limit: u64 },
     /// The guest exceeded the configured debug-console byte budget.
     #[error("guest debug-console output exceeded the {limit}-byte limit")]
     ConsoleLimit { limit: usize },
-    /// The guest made an exit that the monitor does not serve.
+    /// The guest read `size` bytes from an I/O port that has no device.
+    #[error("guest read I/O port {port:#x} with a {size}-byte access, but no device serves it")]
+    UnhandledPortRead { port: u16, size: u8 },
+    /// The guest wrote `data`, in accesses of `size` bytes, to an I/O port that has no device.
+    #[error("guest wrote I/O port {port:#x} with {size}-byte accesses, but no device serves it")]
+    UnhandledPortWrite { port: u16, size: u8, data: Vec<u8> },
+    /// The guest read `len` bytes at a guest-physical address that is neither RAM nor a device.
+    #[error(
+        "guest read guest-physical address {address:#x} with a {len}-byte access, but it is \
+         neither RAM nor a device"
+    )]
+    UnhandledMmioRead { address: u64, len: u32 },
+    /// The guest wrote `data` at a guest-physical address that is neither RAM nor a device.
+    #[error(
+        "guest wrote guest-physical address {address:#x} with a {len}-byte access, but it is \
+         neither RAM nor a device",
+        len = data.len()
+    )]
+    UnhandledMmioWrite { address: u64, data: Vec<u8> },
+    /// The guest made a vCPU exit that the monitor does not serve, such as a shutdown.
     #[error("guest made an unexpected vCPU exit: {exit:?}")]
     UnexpectedExit { exit: Exit },
 }

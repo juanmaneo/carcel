@@ -295,6 +295,11 @@ pub enum Exit {
     IoIn { port: u16, size: u8 },
     /// The guest wrote `data` to `port`, one access of `size` bytes at a time.
     IoOut { port: u16, size: u8, data: Vec<u8> },
+    /// The guest read `len` bytes at guest-physical `address`, which no memory slot backs. The
+    /// host must supply them, and this wrapper does not complete the access.
+    MmioRead { address: u64, len: u32 },
+    /// The guest wrote `data` at guest-physical `address`, which no memory slot backs.
+    MmioWrite { address: u64, data: Vec<u8> },
     /// The guest executed `hlt`.
     Hlt,
     /// The guest triple-faulted or otherwise asked for a reset.
@@ -331,11 +336,13 @@ pub fn write_immediate_exit(run: &mut [u8], mode: ImmediateExit) -> Result<(), K
 ///
 /// `run` is the mapped run area, or a buffer laid out the same way. The exit fields are read
 /// from the header, and an I/O write copies its data from the offset that the kernel reports.
+/// An MMIO write copies its data from the 8-byte data field of the header.
 ///
 /// # Errors
 ///
-/// Returns [`KvmError::RunAreaOutOfBounds`] when `run` is shorter than the header, or when an
-/// I/O write's data does not lie inside `run`.
+/// Returns [`KvmError::RunAreaOutOfBounds`] when `run` is shorter than the header, when an
+/// I/O write's data does not lie inside `run`, or when an MMIO write reports more bytes than its
+/// data field holds.
 pub fn decode_exit(run: &[u8]) -> Result<Exit, KvmError> {
     let header = run
         .first_chunk::<{ abi::RUN_HEADER_LEN }>()
@@ -343,6 +350,7 @@ pub fn decode_exit(run: &[u8]) -> Result<Exit, KvmError> {
     Ok(match abi::read_u32(header, abi::RUN_EXIT_REASON) {
         abi::EXIT_IO => io_exit(run, header)?,
         abi::EXIT_HLT => Exit::Hlt,
+        abi::EXIT_MMIO => mmio_exit(header)?,
         abi::EXIT_SHUTDOWN => Exit::Shutdown,
         abi::EXIT_FAIL_ENTRY => Exit::FailEntry {
             hardware_reason: abi::read_u64(header, abi::UNION_WORD),
@@ -372,6 +380,22 @@ fn io_exit(run: &[u8], header: &[u8]) -> Result<Exit, KvmError> {
     Ok(Exit::IoOut {
         port,
         size,
+        data: data.to_vec(),
+    })
+}
+
+fn mmio_exit(header: &[u8]) -> Result<Exit, KvmError> {
+    let address = abi::read_u64(header, abi::MMIO_PHYS_ADDR);
+    let len = abi::read_u32(header, abi::MMIO_LEN);
+    if abi::read_u8(header, abi::MMIO_IS_WRITE) == 0 {
+        return Ok(Exit::MmioRead { address, len });
+    }
+    // `u32` widens to `usize` losslessly on the 64-bit hosts asserted above.
+    let data = header[abi::MMIO_DATA..abi::MMIO_DATA + abi::MMIO_DATA_CAPACITY]
+        .get(..len as usize)
+        .ok_or(KvmError::RunAreaOutOfBounds)?;
+    Ok(Exit::MmioWrite {
+        address,
         data: data.to_vec(),
     })
 }
@@ -429,7 +453,8 @@ pub enum KvmError {
     /// The guest range `[start, start + len)` is not inside one memory slot.
     #[error("guest range at {start:#x} with length {len} is not inside one memory slot")]
     GuestRange { start: u64, len: usize },
-    /// The kernel reported a run area or exit data outside the mapped `kvm_run` area.
+    /// The kernel reported a run area or exit data outside the mapped `kvm_run` area, or more
+    /// MMIO data than the exit's 8-byte data field holds.
     #[error("KVM run area is too small for the exit data it reports")]
     RunAreaOutOfBounds,
 }

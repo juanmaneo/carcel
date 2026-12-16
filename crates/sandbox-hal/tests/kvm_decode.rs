@@ -9,7 +9,8 @@ use sandbox_hal::kvm::{
     Exit, ImmediateExit, KvmError, check_api_version, decode_exit, write_immediate_exit,
 };
 
-const HEADER_LEN: usize = 48;
+/// Bytes the decoder reads: up to the end of the `mmio` member, the longest decoded union member.
+const HEADER_LEN: usize = 56;
 const IMMEDIATE_EXIT: usize = 1;
 const EXIT_REASON: usize = 8;
 const UNION_WORD: usize = 32;
@@ -18,6 +19,10 @@ const IO_SIZE: usize = 33;
 const IO_PORT: usize = 34;
 const IO_COUNT: usize = 36;
 const IO_DATA_OFFSET: usize = 40;
+const MMIO_PHYS_ADDR: usize = 32;
+const MMIO_DATA: usize = 40;
+const MMIO_LEN: usize = 48;
+const MMIO_IS_WRITE: usize = 52;
 
 const KVM_EXIT_IO: u32 = 2;
 const KVM_EXIT_HLT: u32 = 5;
@@ -77,7 +82,7 @@ fn newer_api_version_is_rejected() {
 
 #[test]
 fn run_area_shorter_than_its_header_is_rejected() {
-    let error = decode_exit(&[0; HEADER_LEN - 1]).expect_err("a 47-byte run area has no header");
+    let error = decode_exit(&[0; HEADER_LEN - 1]).expect_err("a 55-byte run area has no header");
     assert!(
         matches!(error, KvmError::RunAreaOutOfBounds),
         "got {error:?}"
@@ -123,12 +128,76 @@ fn internal_error_exit_carries_the_suberror() {
 
 #[test]
 fn other_exit_reasons_decode_as_unknown() {
-    let exit = decode_exit(&run_area(HEADER_LEN, KVM_EXIT_MMIO)).expect("a header is enough");
+    /// `KVM_EXIT_DEBUG` from `<linux/kvm.h>`, which the wrapper does not decode.
+    const KVM_EXIT_DEBUG: u32 = 4;
+    let exit = decode_exit(&run_area(HEADER_LEN, KVM_EXIT_DEBUG)).expect("a header is enough");
     assert_eq!(
         exit,
         Exit::Unknown {
-            reason: KVM_EXIT_MMIO
+            reason: KVM_EXIT_DEBUG
         }
+    );
+}
+
+/// Returns an MMIO exit header with the given fields and 8-byte data field.
+fn mmio_run(address: u64, len: u32, is_write: u8, data: [u8; 8]) -> Vec<u8> {
+    let mut run = run_area(HEADER_LEN, KVM_EXIT_MMIO);
+    put(&mut run, MMIO_PHYS_ADDR, &address.to_ne_bytes());
+    put(&mut run, MMIO_DATA, &data);
+    put(&mut run, MMIO_LEN, &len.to_ne_bytes());
+    put(&mut run, MMIO_IS_WRITE, &[is_write]);
+    run
+}
+
+#[test]
+fn mmio_read_decodes_its_address_and_length() {
+    let run = mmio_run(0xfee0_0030, 4, 0, [0xaa; 8]);
+    let exit = decode_exit(&run).expect("an MMIO read is decoded from the header alone");
+    assert_eq!(
+        exit,
+        Exit::MmioRead {
+            address: 0xfee0_0030,
+            len: 4
+        },
+        "an MMIO read should carry the guest-physical address and length, and no data"
+    );
+}
+
+#[test]
+fn mmio_write_copies_only_the_reported_bytes() {
+    let run = mmio_run(0xd000_0000, 2, 1, [1, 2, 3, 4, 5, 6, 7, 8]);
+    let exit = decode_exit(&run).expect("an MMIO write is decoded from the header alone");
+    assert_eq!(
+        exit,
+        Exit::MmioWrite {
+            address: 0xd000_0000,
+            data: vec![1, 2],
+        },
+        "an MMIO write should carry the first len bytes of its data field"
+    );
+}
+
+#[test]
+fn mmio_write_of_eight_bytes_fills_the_data_field() {
+    let run = mmio_run(0x1000, 8, 1, [1, 2, 3, 4, 5, 6, 7, 8]);
+    let exit = decode_exit(&run).expect("an 8-byte MMIO write fits its data field");
+    assert_eq!(
+        exit,
+        Exit::MmioWrite {
+            address: 0x1000,
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        },
+        "an 8-byte MMIO write should carry the whole data field"
+    );
+}
+
+#[test]
+fn mmio_write_longer_than_its_data_field_is_rejected() {
+    let run = mmio_run(0x1000, 9, 1, [0; 8]);
+    let error = decode_exit(&run).expect_err("the data field holds at most eight bytes");
+    assert!(
+        matches!(error, KvmError::RunAreaOutOfBounds),
+        "a 9-byte MMIO write should be rejected, got {error:?}"
     );
 }
 
@@ -226,7 +295,7 @@ fn immediate_exit_enabled_sets_its_field() {
 fn immediate_exit_on_a_short_area_is_rejected() {
     let mut run = vec![0; HEADER_LEN - 1];
     let error = write_immediate_exit(&mut run, ImmediateExit::Enabled)
-        .expect_err("a 47-byte run area has no header");
+        .expect_err("a 55-byte run area has no header");
     assert!(
         matches!(error, KvmError::RunAreaOutOfBounds),
         "got {error:?}"

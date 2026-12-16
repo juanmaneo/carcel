@@ -13,7 +13,7 @@ mod common;
 use std::num::NonZeroU16;
 
 use common::{expect_scenario, pvh_image, run_child};
-use minivm_vmm::{BootConfig, Halted, VmmError, boot_pvh};
+use minivm_vmm::{BootConfig, Stopped, VmmError, boot_pvh};
 use sandbox_hal::deny_ioctl;
 use sandbox_hal::kvm::{KvmError, Request};
 
@@ -28,7 +28,7 @@ const SET_SREGS: u32 = 0x4138_AE84;
 const RUN: u32 = 0xAE80;
 
 /// Boots a guest whose only instruction is `hlt`, so any boot that reaches the vCPU would halt.
-fn boot_halting_guest() -> Result<Halted, VmmError> {
+fn boot_halting_guest() -> Result<Stopped, VmmError> {
     boot_pvh(&pvh_image(&[0xf4], 0), &BootConfig::default())
 }
 
