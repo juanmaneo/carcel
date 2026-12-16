@@ -1,17 +1,19 @@
 //! Boots a Xen PVH ELF guest on KVM and collects its debug console.
 //!
-//! The monitor parses the image with [`minivm::ElfImage`], copies its load segments into guest
-//! RAM, writes the PVH start-info block, and starts the vCPU in 32-bit protected mode with paging
-//! off. Bytes the guest writes to port `0xE9` are collected as console output until it executes
-//! `hlt`.
+//! The monitor validates the image with [`minivm::ElfImage`], copies its load segments into
+//! KVM-backed guest RAM with [`minivm::ElfImage::load_into`], writes the PVH start-info block, and
+//! starts the vCPU in 32-bit protected mode with paging off. Bytes the guest writes to port `0xE9`
+//! are collected as console output until it executes `hlt`.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod guest_ram;
 mod pvh;
 
-use minivm::{ElfError, ElfImage};
-use sandbox_hal::kvm::{Exit, Kvm, KvmError, Vcpu, Vm};
+use minivm::{ElfError, ElfImage, ElfLoadError};
+use sandbox_hal::kvm::{Exit, Kvm, KvmError, Vcpu};
 
+use guest_ram::GuestRam;
 use pvh::START_INFO_GPA;
 
 /// The debug console port: guest `out` instructions to it are collected as console output.
@@ -75,22 +77,33 @@ impl Halted {
 ///
 /// # Errors
 ///
-/// Returns [`VmmError::Elf`] when `image` is not a valid ELF executable, and
-/// [`VmmError::NoPvhEntry`] when it has no PVH entry note. Returns [`VmmError::Kvm`] when KVM
-/// is unavailable or refuses a request, for example for an unaligned or oversized memory
-/// size. Returns [`VmmError::OverlapsStartInfo`] when a load segment overlaps the start-info
-/// block, and [`VmmError::GuestWrite`] when a segment or the start-info block does not fit in
-/// guest RAM. Returns [`VmmError::ExitLimit`] when the guest does not halt within
+/// Returns [`VmmError::Elf`] when `image` is not a valid ELF executable,
+/// [`VmmError::NoPvhEntry`] when it has no PVH entry note, and
+/// [`VmmError::PvhEntryNotExecutable`] when that entry is not inside an executable load segment.
+/// Returns [`VmmError::Kvm`] when KVM is unavailable or refuses a request, for example for an
+/// unaligned or oversized memory size. Returns [`VmmError::OverlapsStartInfo`] when a load segment
+/// overlaps the start-info block, [`VmmError::Load`] when a load segment does not fit in guest
+/// RAM, and [`VmmError::GuestWrite`] when the start-info block does not fit in guest RAM. Returns [`VmmError::ExitLimit`] when the guest does not halt within
 /// `config.max_exits` exits, [`VmmError::ConsoleLimit`] when console output exceeds
 /// `config.max_console_bytes`, and [`VmmError::UnexpectedExit`] for any exit other than a console
 /// write or `hlt`.
 pub fn boot_pvh(image: &[u8], config: &BootConfig) -> Result<Halted, VmmError> {
     let elf = ElfImage::parse(image).map_err(VmmError::Elf)?;
     let entry = elf.pvh_entry().ok_or(VmmError::NoPvhEntry)?;
+    check_pvh_entry(&elf, entry)?;
+    if let Some(segment) = elf
+        .segments()
+        .find(|segment| pvh::overlaps_start_info(segment.physical_address(), segment.memory_size()))
+    {
+        return Err(VmmError::OverlapsStartInfo {
+            address: segment.physical_address(),
+        });
+    }
     let kvm = Kvm::open()?;
     let mut vm = kvm.create_vm()?;
     vm.add_memory(0, 0, config.memory_bytes)?;
-    load_segments(&mut vm, &elf)?;
+    elf.load_into(&mut GuestRam::new(&mut vm))
+        .map_err(VmmError::Load)?;
     // `usize` widens to `u64` losslessly; the assertion at the top of this module checks it.
     let start_info = pvh::start_info(config.memory_bytes as u64);
     vm.write_memory(START_INFO_GPA, &start_info)
@@ -105,27 +118,23 @@ pub fn boot_pvh(image: &[u8], config: &BootConfig) -> Result<Halted, VmmError> {
     run_until_halt(&mut vcpu, config.max_exits, config.max_console_bytes)
 }
 
-fn load_segments(vm: &mut Vm, elf: &ElfImage<'_>) -> Result<(), VmmError> {
-    for segment in elf.segments() {
-        let address = segment.physical_address();
-        if pvh::overlaps_start_info(address, segment.memory_size()) {
-            return Err(VmmError::OverlapsStartInfo { address });
-        }
-        vm.write_memory(address, segment.file_data())
-            .map_err(|source| VmmError::GuestWrite { address, source })?;
-        // The parser guarantees `file_size <= memory_size`, so this cannot underflow.
-        let zero_length = segment.memory_size() - segment.file_size();
-        if zero_length > 0 {
-            // The parser guarantees that the segment's memory range fits in u64.
-            let zero_address = address + segment.file_size();
-            vm.zero_memory(zero_address, zero_length)
-                .map_err(|source| VmmError::GuestWrite {
-                    address: zero_address,
-                    source,
-                })?;
-        }
+/// Checks that the PVH entry, a guest-physical address, lies inside an executable load segment.
+///
+/// The ELF parser checks only the header's virtual entry point; the PVH note is a separate
+/// physical address that the vCPU starts at, so it is checked against the physical ranges.
+fn check_pvh_entry(elf: &ElfImage<'_>, entry: u32) -> Result<(), VmmError> {
+    let entry_address = u64::from(entry);
+    let executable = elf.segments().any(|segment| {
+        segment.flags().executable()
+            && entry_address
+                .checked_sub(segment.physical_address())
+                .is_some_and(|offset| offset < segment.memory_size())
+    });
+    if executable {
+        Ok(())
+    } else {
+        Err(VmmError::PvhEntryNotExecutable { entry })
     }
-    Ok(())
 }
 
 fn run_until_halt(
@@ -171,10 +180,17 @@ pub enum VmmError {
     /// The image has no Xen PVH entry note, so it cannot boot through the PVH ABI.
     #[error("guest image has no Xen PVH entry note")]
     NoPvhEntry,
+    /// The PVH entry is not inside an executable load segment's guest-physical range.
+    #[error("PVH entry {entry:#x} is not inside an executable load segment")]
+    PvhEntryNotExecutable { entry: u32 },
     /// A KVM request failed.
     #[error(transparent)]
     Kvm(#[from] KvmError),
-    /// The guest memory write at `address` failed, because the range is outside guest RAM.
+    /// The `minivm` loader could not copy a load segment into guest RAM, because the segment is
+    /// not entirely inside it. The source names the failing guest-physical address.
+    #[error("could not load the guest image into guest RAM")]
+    Load(#[source] ElfLoadError<KvmError>),
+    /// The start-info write at `address` failed, because the range is outside guest RAM.
     #[error("could not write guest memory at {address:#x}")]
     GuestWrite {
         address: u64,

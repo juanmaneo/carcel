@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    ECHO_EXITS, LOAD_ADDRESS, MEMORY_BYTES, START_INFO_ADDRESS, START_INFO_MAGIC, echo_eax,
-    elf_image, pvh_image,
+    ECHO_EXITS, LOAD_ADDRESS, MEMORY_BYTES, PF_R, PF_W, PF_X, START_INFO_ADDRESS, START_INFO_MAGIC,
+    SegmentSpec, echo_eax, elf_image, elf_with_segments, pvh_image,
 };
 use minivm_vmm::{BootConfig, boot_pvh};
 
@@ -107,6 +107,50 @@ fn bss_bytes_read_as_zero() {
         halted.console(),
         [0, 0, 0, 0],
         "the bss should read as zero bytes"
+    );
+}
+
+#[test]
+fn code_and_data_segments_are_both_loaded_and_the_data_bss_is_zeroed() {
+    // The data segment holds 0x12345678 at DATA, then a bss. The guest adds the dword it
+    // stores into the bss to the initialized dword and echoes the sum:
+    //   mov dword [DATA + 0x100], 0x01010101   (a bss dword the guest writes)
+    //   mov eax, [DATA]                        (initialized data)
+    //   add eax, [DATA + 0x100]
+    //   add eax, [DATA + 0x200]                (a bss dword that must read as zero)
+    const DATA: u32 = 0x20_0000;
+    let data_at = |offset: u32| (DATA + offset).to_le_bytes();
+    let mut load_eax = vec![0xc7, 0x05];
+    load_eax.extend(data_at(0x100));
+    load_eax.extend(0x0101_0101u32.to_le_bytes());
+    load_eax.push(0xa1);
+    load_eax.extend(data_at(0));
+    load_eax.extend([0x03, 0x05]);
+    load_eax.extend(data_at(0x100));
+    load_eax.extend([0x03, 0x05]);
+    load_eax.extend(data_at(0x200));
+    let code = echo_eax(&load_eax);
+    let segments = [
+        SegmentSpec {
+            address: u64::from(LOAD_ADDRESS),
+            flags: PF_R | PF_X,
+            data: &code,
+            bss: 0,
+        },
+        SegmentSpec {
+            address: u64::from(DATA),
+            flags: PF_R | PF_W,
+            data: &0x1234_5678u32.to_le_bytes(),
+            bss: 0x1000,
+        },
+    ];
+    let image = elf_with_segments(u64::from(LOAD_ADDRESS), &segments, Some(LOAD_ADDRESS));
+    let halted = boot_pvh(&image, &BootConfig::default())
+        .expect("a validated two-segment PVH image should boot and halt");
+    assert_eq!(
+        halted.console(),
+        0x1335_5779u32.to_le_bytes(),
+        "the guest should see its initialized data, a writable bss, and zeroed bss bytes"
     );
 }
 

@@ -6,8 +6,10 @@ mod common;
 
 use std::error::Error;
 
-use common::{LOAD_ADDRESS, echo_eax, elf_image, pvh_image};
-use minivm::ElfError;
+use common::{
+    LOAD_ADDRESS, PF_R, PF_W, PF_X, SegmentSpec, echo_eax, elf_image, elf_with_segments, pvh_image,
+};
+use minivm::{ElfError, ElfLoadError};
 use minivm_vmm::{BootConfig, VmmError, boot_pvh};
 use sandbox_hal::kvm::{Exit, KvmError, Request};
 
@@ -51,6 +53,80 @@ fn image_without_a_pvh_note_is_rejected() {
     assert!(
         matches!(&error, VmmError::NoPvhEntry),
         "an image without the Xen PVH note should fail with NoPvhEntry, got {error:?}"
+    );
+}
+
+#[test]
+fn writable_and_executable_segment_is_rejected_by_the_elf_validator() {
+    let segment = SegmentSpec {
+        address: u64::from(LOAD_ADDRESS),
+        flags: PF_R | PF_W | PF_X,
+        data: &[0xf4],
+        bss: 0,
+    };
+    let image = elf_with_segments(u64::from(LOAD_ADDRESS), &[segment], Some(LOAD_ADDRESS));
+    let error = boot_pvh(&image, &BootConfig::default())
+        .expect_err("a writable and executable segment should be rejected before KVM is used");
+    assert!(
+        matches!(&error, VmmError::Elf(ElfError::WritableExecutableSegment)),
+        "a W+X segment should fail ELF validation, got {error:?}"
+    );
+}
+
+#[test]
+fn pvh_entry_outside_every_segment_is_rejected() {
+    // The code occupies one byte at the load address, so LOAD + 0x10 is outside the segment.
+    let image = elf_image(
+        u64::from(LOAD_ADDRESS),
+        &[0xf4],
+        0,
+        Some(LOAD_ADDRESS + 0x10),
+    );
+    let error = boot_pvh(&image, &BootConfig::default())
+        .expect_err("a PVH entry outside the image should be rejected");
+    assert!(
+        matches!(&error, VmmError::PvhEntryNotExecutable { entry } if *entry == LOAD_ADDRESS + 0x10),
+        "an entry past the code should fail with PvhEntryNotExecutable, got {error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "PVH entry 0x100010 is not inside an executable load segment",
+        "the error should name the rejected entry address"
+    );
+}
+
+#[test]
+fn pvh_entry_below_every_segment_is_rejected() {
+    let image = elf_image(u64::from(LOAD_ADDRESS), &[0xf4], 0, Some(LOAD_ADDRESS - 1));
+    let error = boot_pvh(&image, &BootConfig::default())
+        .expect_err("a PVH entry below the image should be rejected");
+    assert!(
+        matches!(&error, VmmError::PvhEntryNotExecutable { entry } if *entry == LOAD_ADDRESS - 1),
+        "an entry below the code should fail with PvhEntryNotExecutable, got {error:?}"
+    );
+}
+
+#[test]
+fn pvh_entry_in_a_data_segment_is_rejected() {
+    const DATA: u32 = 0x20_0000;
+    let code = SegmentSpec {
+        address: u64::from(LOAD_ADDRESS),
+        flags: PF_R | PF_X,
+        data: &[0xf4],
+        bss: 0,
+    };
+    let data = SegmentSpec {
+        address: u64::from(DATA),
+        flags: PF_R | PF_W,
+        data: &[0xf4],
+        bss: 0,
+    };
+    let image = elf_with_segments(u64::from(LOAD_ADDRESS), &[code, data], Some(DATA));
+    let error = boot_pvh(&image, &BootConfig::default())
+        .expect_err("a PVH entry in a non-executable segment should be rejected");
+    assert!(
+        matches!(&error, VmmError::PvhEntryNotExecutable { entry: DATA }),
+        "an entry in a read-write segment should fail with PvhEntryNotExecutable, got {error:?}"
     );
 }
 
@@ -122,10 +198,68 @@ fn load_segment_past_the_end_of_guest_ram_is_rejected() {
     assert!(
         matches!(
             &error,
-            VmmError::GuestWrite { address, source: KvmError::GuestRange { .. } }
+            VmmError::Load(ElfLoadError::Write { address, error: KvmError::GuestRange { .. } })
                 if *address == u64::from(LOAD_ADDRESS)
         ),
-        "the segment write should fail with GuestRange at the load address, got {error:?}"
+        "the loader should fail to write the segment at the load address, got {error:?}"
+    );
+}
+
+#[test]
+fn load_failure_reports_the_loader_error_as_its_source() {
+    let image = pvh_image(&[0xf4], 0);
+    let config = config_with_memory(usize::try_from(LOAD_ADDRESS).expect("load address fits"));
+    let error = boot_pvh(&image, &config)
+        .expect_err("a segment that starts at the end of guest RAM should not be written");
+    assert_eq!(
+        error.to_string(),
+        "could not load the guest image into guest RAM",
+        "the boot error should name the load step"
+    );
+    let loader = error
+        .source()
+        .expect("the loader error should be the source");
+    assert_eq!(
+        loader.to_string(),
+        "could not write guest memory at 0x100000",
+        "the loader error should name the failing guest-physical address"
+    );
+    assert!(
+        loader
+            .source()
+            .is_some_and(|kvm| kvm.to_string().contains("not inside one memory slot")),
+        "the KVM range error should be the loader error's source"
+    );
+}
+
+#[test]
+fn second_segment_past_the_end_of_guest_ram_is_rejected() {
+    // The code fits in 16 MiB of RAM, but the data segment at 32 MiB does not.
+    const DATA: u64 = 0x200_0000;
+    let code = SegmentSpec {
+        address: u64::from(LOAD_ADDRESS),
+        flags: PF_R | PF_X,
+        data: &[0xf4],
+        bss: 0,
+    };
+    let data = SegmentSpec {
+        address: DATA,
+        flags: PF_R | PF_W,
+        data: &[1, 2, 3, 4],
+        bss: 0,
+    };
+    let image = elf_with_segments(u64::from(LOAD_ADDRESS), &[code, data], Some(LOAD_ADDRESS));
+    let error = boot_pvh(&image, &BootConfig::default())
+        .expect_err("a data segment outside guest RAM should not be written");
+    assert!(
+        matches!(
+            &error,
+            VmmError::Load(ElfLoadError::Write {
+                address: DATA,
+                error: KvmError::GuestRange { .. }
+            })
+        ),
+        "the loader should fail at the data segment's address, got {error:?}"
     );
 }
 
@@ -138,10 +272,10 @@ fn bss_past_the_end_of_guest_ram_is_rejected() {
     assert!(
         matches!(
             &error,
-            VmmError::GuestWrite { address, source: KvmError::GuestRange { .. } }
+            VmmError::Load(ElfLoadError::Zero { address, error: KvmError::GuestRange { .. } })
                 if *address == u64::from(LOAD_ADDRESS) + 1
         ),
-        "the bss zeroing should fail with GuestRange just after the code, got {error:?}"
+        "the loader should fail to zero the bss just after the code, got {error:?}"
     );
 }
 

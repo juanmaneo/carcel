@@ -68,18 +68,52 @@ pub fn pvh_image(code: &[u8], bss: u64) -> Vec<u8> {
     elf_image(u64::from(LOAD_ADDRESS), code, bss, Some(LOAD_ADDRESS))
 }
 
-/// Returns a 64-bit little-endian ELF executable with one load segment at `load` that holds
-/// `code` followed by `bss` zeroed bytes. The ELF entry point is `load`, and the Xen PVH note
-/// declares `pvh_entry` when it is `Some`. Without a note, the image has no PVH entry.
+/// ELF segment permission bits.
+pub const PF_X: u32 = 1;
+pub const PF_W: u32 = 2;
+pub const PF_R: u32 = 4;
+
+/// One `PT_LOAD` segment for [`elf_with_segments`]: `data` at `address` (both virtual and
+/// physical), followed by `bss` zeroed bytes, with the `PF_*` permission bits in `flags`.
+pub struct SegmentSpec<'a> {
+    pub address: u64,
+    pub flags: u32,
+    pub data: &'a [u8],
+    pub bss: u64,
+}
+
+/// Returns a 64-bit little-endian ELF executable with one read-execute load segment at `load`
+/// that holds `code` followed by `bss` zeroed bytes. The ELF entry point is `load`, and the Xen
+/// PVH note declares `pvh_entry` when it is `Some`. Without a note, the image has no PVH entry.
 pub fn elf_image(load: u64, code: &[u8], bss: u64, pvh_entry: Option<u32>) -> Vec<u8> {
-    const CODE_OFFSET: u64 = 0x1000;
-    const NOTE_OFFSET: u64 = 0xb0;
+    let segment = SegmentSpec {
+        address: load,
+        flags: PF_R | PF_X,
+        data: code,
+        bss,
+    };
+    elf_with_segments(load, &[segment], pvh_entry)
+}
+
+/// Returns a 64-bit little-endian ELF executable with the ELF entry point `entry` and one load
+/// segment per element of `segments`, in order. The Xen PVH note declares `pvh_entry` when it is
+/// `Some`.
+///
+/// Segment `i` is stored at file offset `0x1000 * (i + 1)` plus its address's offset within a
+/// page, so every segment satisfies the 4 KiB alignment rule; each segment's data must fit in
+/// one page.
+pub fn elf_with_segments(
+    entry: u64,
+    segments: &[SegmentSpec<'_>],
+    pvh_entry: Option<u32>,
+) -> Vec<u8> {
+    const PAGE: u64 = 0x1000;
     const PT_LOAD: u32 = 1;
     const PT_NOTE: u32 = 4;
-    const PF_R: u32 = 4;
-    const PF_X: u32 = 1;
 
-    let code_len = u64::try_from(code.len()).expect("test code should fit in a u64");
+    let load_count = u16::try_from(segments.len()).expect("test segment count should fit");
+    let phnum = load_count + u16::from(pvh_entry.is_some());
+    let note_offset = 64 + 56 * u64::from(phnum);
     let mut image = Vec::new();
     image.extend_from_slice(b"\x7fELF");
     image.extend_from_slice(&[2, 1, 1]); // ELFCLASS64, ELFDATA2LSB, EV_CURRENT
@@ -87,37 +121,50 @@ pub fn elf_image(load: u64, code: &[u8], bss: u64, pvh_entry: Option<u32>) -> Ve
     image.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
     image.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
     image.extend_from_slice(&1u32.to_le_bytes()); // e_version
-    image.extend_from_slice(&load.to_le_bytes()); // e_entry
+    image.extend_from_slice(&entry.to_le_bytes()); // e_entry
     image.extend_from_slice(&64u64.to_le_bytes()); // e_phoff
     image.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
     image.extend_from_slice(&0u32.to_le_bytes()); // e_flags
     image.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
     image.extend_from_slice(&56u16.to_le_bytes()); // e_phentsize
-    let phnum: u16 = if pvh_entry.is_some() { 2 } else { 1 };
     image.extend_from_slice(&phnum.to_le_bytes());
     image.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
     image.extend_from_slice(&0u16.to_le_bytes()); // e_shnum
     image.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx
 
-    push_program_header(
-        &mut image,
-        PT_LOAD,
-        PF_R | PF_X,
-        CODE_OFFSET,
-        load,
-        code_len,
-        code_len + bss,
-    );
-    if let Some(entry) = pvh_entry {
-        push_program_header(&mut image, PT_NOTE, PF_R, NOTE_OFFSET, 0, 20, 20);
+    let offsets: Vec<u64> = (1..)
+        .zip(segments)
+        .map(|(page, segment)| page * PAGE + segment.address % PAGE)
+        .collect();
+    for (segment, offset) in segments.iter().zip(&offsets) {
+        let data_len = u64::try_from(segment.data.len()).expect("test data should fit in a u64");
+        assert!(
+            segment.address % PAGE + data_len <= PAGE,
+            "each test segment's data should fit in its page"
+        );
+        push_program_header(
+            &mut image,
+            PT_LOAD,
+            segment.flags,
+            *offset,
+            segment.address,
+            data_len,
+            data_len + segment.bss,
+        );
+    }
+    if let Some(pvh) = pvh_entry {
+        push_program_header(&mut image, PT_NOTE, PF_R, note_offset, 0, 20, 20);
         image.extend_from_slice(&4u32.to_le_bytes()); // namesz
         image.extend_from_slice(&4u32.to_le_bytes()); // descsz
         image.extend_from_slice(&18u32.to_le_bytes()); // XEN_ELFNOTE_PHYS32_ENTRY
         image.extend_from_slice(b"Xen\0");
-        image.extend_from_slice(&entry.to_le_bytes());
+        image.extend_from_slice(&pvh.to_le_bytes());
     }
-    image.resize(0x1000, 0);
-    image.extend_from_slice(code);
+    for (segment, offset) in segments.iter().zip(&offsets) {
+        let start = usize::try_from(*offset).expect("test file offsets should fit in usize");
+        image.resize(start, 0);
+        image.extend_from_slice(segment.data);
+    }
     image
 }
 
