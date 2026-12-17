@@ -594,8 +594,13 @@ mod peer_credentials {
 #[derive(Clone, Copy, Default)]
 struct Faults {
     peer_uid: bool,
+    read_timeout: bool,
+    write_timeout: bool,
     write: bool,
     flush: bool,
+    read_delay: Duration,
+    prefix_write_delay: Duration,
+    body_write_delay: Duration,
 }
 
 /// The server half of a socket pair, with injected failures.
@@ -610,11 +615,19 @@ fn injected() -> io::Error {
 
 impl SessionStream for FakeStream {
     fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
-        self.inner.set_read_timeout(Some(timeout))
+        if self.faults.read_timeout {
+            Err(injected())
+        } else {
+            self.inner.set_read_timeout(Some(timeout))
+        }
     }
 
     fn set_write_timeout(&self, timeout: Duration) -> io::Result<()> {
-        self.inner.set_write_timeout(Some(timeout))
+        if self.faults.write_timeout {
+            Err(injected())
+        } else {
+            self.inner.set_write_timeout(Some(timeout))
+        }
     }
 
     fn peer_uid(&self) -> io::Result<u32> {
@@ -632,7 +645,10 @@ impl SessionStream for FakeStream {
 
 impl Read for &FakeStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        (&self.inner).read(buf)
+        let count = (&self.inner).read(buf)?;
+        // Model a thread resuming after its deadline with bytes already available.
+        thread::sleep(self.faults.read_delay);
+        Ok(count)
     }
 }
 
@@ -641,7 +657,13 @@ impl Write for &FakeStream {
         if self.faults.write {
             Err(injected())
         } else {
-            (&self.inner).write(buf)
+            let count = (&self.inner).write(buf)?;
+            thread::sleep(if buf.len() == 4 {
+                self.faults.prefix_write_delay
+            } else {
+                self.faults.body_write_delay
+            });
+            Ok(count)
         }
     }
 
@@ -785,11 +807,133 @@ fn response_write_failure_ends_the_session() {
 }
 
 #[test]
+fn read_timeout_configuration_failure_ends_the_session() {
+    assert_response_failure_ends_the_session(Faults {
+        read_timeout: true,
+        ..Faults::default()
+    });
+}
+
+#[test]
+fn write_timeout_configuration_failure_ends_the_session() {
+    assert_response_failure_ends_the_session(Faults {
+        write_timeout: true,
+        ..Faults::default()
+    });
+}
+
+#[test]
+fn expired_read_deadline_does_not_consume_a_buffered_body() {
+    let (listener, queue) = fake_listener();
+    let mut near = fake_connection(
+        &queue,
+        Faults {
+            read_delay: Duration::from_millis(400),
+            ..Faults::default()
+        },
+    );
+    write_frame(&mut near, &read_request(0, 1)).expect("the whole request should be buffered");
+    let (server, reports) = spawn_fake(listener, config(1, Duration::from_millis(200), LONG));
+    assert_raw_closed(&mut near);
+    assert_timed_out(next_report(&reports));
+    server.shutdown().expect("the server should stop cleanly");
+}
+
+#[test]
+fn expired_write_deadline_does_not_write_the_body() {
+    let (listener, queue) = fake_listener();
+    let mut near = fake_connection(
+        &queue,
+        Faults {
+            prefix_write_delay: Duration::from_millis(400),
+            ..Faults::default()
+        },
+    );
+    let (server, reports) = spawn_fake(listener, config(1, LONG, Duration::from_millis(200)));
+    write_frame(&mut near, &read_request(0, 1)).expect("the request should be sent");
+    assert_eq!(
+        read_until_closed(&mut near),
+        2_u32.to_be_bytes(),
+        "only the prefix should be written before the deadline expires"
+    );
+    assert_timed_out(next_report(&reports));
+    server.shutdown().expect("the server should stop cleanly");
+}
+
+#[test]
+fn expired_write_deadline_does_not_flush() {
+    let (listener, queue) = fake_listener();
+    let mut near = fake_connection(
+        &queue,
+        Faults {
+            body_write_delay: Duration::from_millis(400),
+            flush: true,
+            ..Faults::default()
+        },
+    );
+    let (server, reports) = spawn_fake(listener, config(1, LONG, Duration::from_millis(200)));
+    write_frame(&mut near, &read_request(0, 1)).expect("the request should be sent");
+    read_until_closed(&mut near);
+    assert_timed_out(next_report(&reports));
+    server.shutdown().expect("the server should stop cleanly");
+}
+
+#[test]
 fn response_flush_failure_ends_the_session() {
     assert_response_failure_ends_the_session(Faults {
         flush: true,
         ..Faults::default()
     });
+}
+
+#[test]
+fn panicking_report_callback_joins_live_sessions() {
+    let (listener, queue) = fake_listener();
+    let mut near = fake_connection(&queue, Faults::default());
+    let factory_token = Arc::new(());
+    let factory_lifetime = Arc::downgrade(&factory_token);
+    let (reported, was_reported) = mpsc::channel();
+    let server = Server::spawn(
+        listener,
+        config(1, LONG, LONG),
+        move || {
+            assert_eq!(
+                Arc::strong_count(&factory_token),
+                1,
+                "only the factory should own the lifetime token"
+            );
+            broker()
+        },
+        move |_error| {
+            reported
+                .send(())
+                .expect("the test should wait for the report");
+            panic!("deliberate panic with a live session");
+        },
+    )
+    .expect("the server should start");
+    Client::new(&near, &near)
+        .open("/file", rw())
+        .expect("the live session should be admitted before the callback panics");
+    queue
+        .send(Err(ErrorKind::ConnectionAborted.into()))
+        .expect("the accept failure should be queued");
+    was_reported
+        .recv_timeout(PROMPT)
+        .expect("the accept failure should be reported");
+    assert!(
+        server.shutdown().is_err(),
+        "the callback panic should be returned"
+    );
+    let joined = factory_lifetime.upgrade().is_none();
+    // Close the client before asserting, so a regression cannot leave a detached session blocked.
+    near.shutdown(Shutdown::Write)
+        .expect("the client should half-close");
+    assert_raw_closed(&mut near);
+    assert!(
+        joined,
+        "shutdown should join every session even when the callback panics"
+    );
 }
 
 #[test]

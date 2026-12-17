@@ -22,10 +22,6 @@ const ACCEPT_POLL: Duration = Duration::from_millis(20);
 /// exhaustion, which clears only once sessions end, so retrying at once would spin.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// The timeout armed once a deadline has passed. The standard library rejects a zero timeout, so
-/// the smallest positive one is armed instead and the next read or write fails almost at once.
-const EXPIRED: Duration = Duration::from_micros(1);
-
 /// A session timeout of zero was requested.
 #[derive(Debug, thiserror::Error)]
 #[error("session timeouts must be greater than zero")]
@@ -45,8 +41,9 @@ impl ServerConfig {
     ///
     /// `read_timeout` bounds how long the server waits for each complete request, counted from the
     /// start of the session or the end of the previous response, so it is also the idle timeout.
-    /// `write_timeout` bounds how long writing each complete response may take. Both are deadlines
-    /// for the whole frame, so a peer that trickles bytes cannot stretch a frame past them.
+    /// `write_timeout` bounds how long writing and flushing each complete response may take. Both
+    /// are deadlines for the whole frame, so a peer that trickles bytes cannot stretch a frame
+    /// past them.
     ///
     /// # Errors
     /// [`ZeroTimeout`] when either timeout is zero.
@@ -108,7 +105,7 @@ pub trait SessionStream: Send + Sync + 'static {
     /// The socket's error when the timeout cannot be set.
     fn set_read_timeout(&self, timeout: Duration) -> io::Result<()>;
 
-    /// Limits how long each following write may block.
+    /// Limits how long each following write or flush may block.
     ///
     /// # Errors
     /// The socket's error when the timeout cannot be set.
@@ -188,6 +185,8 @@ impl Server {
     /// Every [`ConnectionError`] goes to `report`, which runs on the accept thread; a slow
     /// callback delays accepting. Session failures are reported once the accept loop notices that
     /// the session has ended, within one poll interval. Clean session ends are not reported.
+    /// A panicking callback stops the server, shutting down and joining all session threads
+    /// before [`Server::shutdown`] returns [`ServerPanicked`].
     ///
     /// # Errors
     /// The listener's error when it cannot be made nonblocking, or the error from starting the
@@ -222,8 +221,9 @@ impl Server {
 
     /// Stops accepting, shuts down every live session stream, and waits for all threads.
     ///
-    /// Sessions blocked in the caller's factory are waited for, not interrupted. The failures of
-    /// sessions that end during shutdown still go to the report callback.
+    /// Caller-provided factories, broker operations, and report callbacks are waited for, not
+    /// interrupted. The failures of sessions that end during shutdown still go to the report
+    /// callback, unless it panics.
     ///
     /// # Errors
     /// [`ServerPanicked`] when the accept thread panicked.
@@ -252,6 +252,32 @@ struct Session<S> {
     thread: JoinHandle<Result<(), ConnectionError>>,
 }
 
+/// Owns session threads even when the listener or report callback unwinds the accept loop.
+struct SessionThreads<S: SessionStream>(Vec<Session<S>>);
+
+impl<S: SessionStream> SessionThreads<S> {
+    fn shut_down(&self) {
+        for session in &self.0 {
+            if let Some(stream) = session.stream.upgrade() {
+                // Best-effort: a stream that cannot be shut down still closes when its session
+                // times out, and joining waits for that.
+                let _ = stream.shut_down();
+            }
+        }
+    }
+}
+
+impl<S: SessionStream> Drop for SessionThreads<S> {
+    fn drop(&mut self) {
+        self.shut_down();
+        for session in self.0.drain(..) {
+            // Best-effort cleanup during unwinding: the accept-thread panic is returned by
+            // `Server::shutdown`, and calling the report callback again could panic again.
+            let _ = session.thread.join();
+        }
+    }
+}
+
 fn accept_loop<L, P, F, R>(
     listener: &L,
     config: ServerConfig,
@@ -266,14 +292,14 @@ fn accept_loop<L, P, F, R>(
     R: FnMut(ConnectionError),
 {
     let factory = Arc::new(factory);
-    let mut sessions = Vec::new();
+    let mut sessions = SessionThreads(Vec::new());
     while !stop.load(Ordering::Acquire) {
-        reap(&mut sessions, &mut report, |session| {
+        reap(&mut sessions.0, &mut report, |session| {
             session.thread.is_finished()
         });
         match listener.accept_stream() {
             Ok(stream) => {
-                if let Err(error) = admit(stream, &config, &factory, &mut sessions) {
+                if let Err(error) = admit(stream, &config, &factory, &mut sessions.0) {
                     report(error);
                 }
             }
@@ -284,14 +310,8 @@ fn accept_loop<L, P, F, R>(
             }
         }
     }
-    for session in &sessions {
-        if let Some(stream) = session.stream.upgrade() {
-            // Best-effort: a stream that cannot be shut down still closes when its session times
-            // out, and the join below waits for that.
-            let _ = stream.shut_down();
-        }
-    }
-    reap(&mut sessions, &mut report, |_| true);
+    sessions.shut_down();
+    reap(&mut sessions.0, &mut report, |_| true);
 }
 
 fn admit<S, P, F>(
@@ -390,8 +410,8 @@ where
     Ok(())
 }
 
-/// One frame's time budget. Every read or write first arms the stream timeout with the time left,
-/// so the frame as a whole cannot outlast `timeout`.
+/// One frame's time budget. Every read, write, or flush checks the deadline and arms the stream
+/// timeout with the time left; an expired deadline fails even if I/O could succeed immediately.
 struct Deadline<'a, S> {
     stream: &'a S,
     started: Instant,
@@ -407,10 +427,11 @@ impl<'a, S> Deadline<'a, S> {
         }
     }
 
-    fn left(&self) -> Duration {
+    fn left(&self) -> io::Result<Duration> {
         self.timeout
-            .saturating_sub(self.started.elapsed())
-            .max(EXPIRED)
+            .checked_sub(self.started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| io::Error::new(ErrorKind::TimedOut, "session frame deadline elapsed"))
     }
 }
 
@@ -421,7 +442,7 @@ where
 {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.stream
-            .set_read_timeout(self.left())
+            .set_read_timeout(self.left()?)
             .and_then(|()| Read::read(&mut self.stream, buf))
     }
 }
@@ -433,11 +454,13 @@ where
 {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.stream
-            .set_write_timeout(self.left())
+            .set_write_timeout(self.left()?)
             .and_then(|()| Write::write(&mut self.stream, buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Write::flush(&mut self.stream)
+        self.stream
+            .set_write_timeout(self.left()?)
+            .and_then(|()| Write::flush(&mut self.stream))
     }
 }
