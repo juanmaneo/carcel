@@ -15,16 +15,24 @@
 //! to that many times. Time passes only while the guest idles, so a run is deterministic. The
 //! guest handles the interrupt through its own IDT; there is no interrupt controller.
 //!
-//! The device model is two output ports. Bytes the guest writes to [`CONSOLE_PORT`] are collected
-//! as console output. A write to [`DEBUG_EXIT_PORT`] stops the guest with an exit code; `hlt`
-//! also stops it. Any other port access, any access to guest-physical memory outside RAM, and any
-//! other vCPU exit fail the boot with a typed error instead of being skipped.
+//! The device model is a debug console, a debug-exit port, and a transmit-only UART. Bytes the
+//! guest writes to [`CONSOLE_PORT`] are collected as console output. So are the bytes it
+//! transmits through the 16550A-style UART at [`UART_PORT`] (`0x3F8..=0x3FF`): both feed one
+//! console buffer in the order written, under the one [`BootConfig::max_console_bytes`] bound.
+//! The UART reports an always-empty transmitter in its line status register, so a guest that
+//! polls before every byte works; its other registers read zero and ignore writes, except that
+//! the divisor-latch bit of the line control register redirects offsets 0 and 1 away from
+//! transmission. Only one-byte accesses are served, string `outsb` and `insb` included. A write
+//! to [`DEBUG_EXIT_PORT`] stops the guest with an exit code; `hlt` also stops it. Any other port
+//! access, any access to guest-physical memory outside RAM, and any other vCPU exit fail the boot
+//! with a typed error instead of being skipped.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod exceptions;
 mod guest_ram;
 mod pvh;
+mod uart;
 
 use minivm::{ElfError, ElfImage, ElfLoadError};
 use sandbox_hal::kvm::{Exit, Kvm, KvmError, Regs, Vcpu};
@@ -32,6 +40,11 @@ use sandbox_hal::kvm::{Exit, Kvm, KvmError, Regs, Vcpu};
 use exceptions::EXCEPTION_PORT;
 use guest_ram::GuestRam;
 use pvh::{BOOT_DATA_GPA, BOOT_DATA_LEN};
+use uart::Uart;
+
+/// The first port of the UART: the transmit holding register of a 16550A-style COM1. The UART
+/// answers ports `0x3F8..=0x3FF` to one-byte accesses.
+pub const UART_PORT: u16 = uart::UART_PORT;
 
 /// The debug console port: guest `out` instructions to it are collected as console output.
 pub const CONSOLE_PORT: u16 = 0xE9;
@@ -66,7 +79,8 @@ pub struct BootConfig {
     pub memory_bytes: usize,
     /// The most vCPU exits served before the boot fails with [`VmmError::ExitLimit`].
     pub max_exits: u64,
-    /// The most debug-console bytes collected before the boot fails with [`VmmError::ConsoleLimit`].
+    /// The most console bytes collected, from [`CONSOLE_PORT`] and the UART together, before the
+    /// boot fails with [`VmmError::ConsoleLimit`].
     pub max_console_bytes: usize,
     /// The most timer interrupts delivered, each one waking the guest from a `hlt` that it
     /// executes with interrupts enabled. A `hlt` after the last one, or with interrupts
@@ -112,7 +126,8 @@ impl Stopped {
         self.reason
     }
 
-    /// Returns the bytes the guest wrote to [`CONSOLE_PORT`], in order.
+    /// Returns the bytes the guest wrote to [`CONSOLE_PORT`] or transmitted through the UART at
+    /// [`UART_PORT`], in the order it wrote them.
     pub fn console(&self) -> &[u8] {
         &self.console
     }
@@ -210,13 +225,15 @@ fn run_until_stopped(vcpu: &mut Vcpu, config: &BootConfig) -> Result<Stopped, Vm
     let max_exits = config.max_exits;
     let max_console_bytes = config.max_console_bytes;
     let mut console = Vec::new();
+    let mut uart = Uart::default();
+    let mut pending_input: Option<Vec<u8>> = None;
     let mut exits: u64 = 0;
     let mut interrupts: u32 = 0;
     loop {
         if exits == max_exits {
             return Err(VmmError::ExitLimit { limit: max_exits });
         }
-        let exit = vcpu.run()?;
+        let exit = vcpu.resume(pending_input.take().as_deref())?;
         exits += 1;
         let reason = match exit {
             Exit::IoOut {
@@ -224,13 +241,28 @@ fn run_until_stopped(vcpu: &mut Vcpu, config: &BootConfig) -> Result<Stopped, Vm
                 data,
                 ..
             } => {
-                let remaining_bytes = max_console_bytes.saturating_sub(console.len());
-                if data.len() > remaining_bytes {
-                    return Err(VmmError::ConsoleLimit {
-                        limit: max_console_bytes,
-                    });
-                }
-                console.extend_from_slice(&data);
+                append_console(&mut console, &data, max_console_bytes)?;
+                continue;
+            }
+            Exit::IoOut {
+                port,
+                size: 1,
+                data,
+            } if Uart::serves(port) => {
+                let transmitted: Vec<u8> = data
+                    .iter()
+                    .filter_map(|byte| uart.write(port, *byte))
+                    .collect();
+                append_console(&mut console, &transmitted, max_console_bytes)?;
+                continue;
+            }
+            Exit::IoIn {
+                port,
+                size: 1,
+                count,
+            } if Uart::serves(port) => {
+                // `u32` widens to `usize` losslessly on the 64-bit hosts asserted above.
+                pending_input = Some(vec![uart.read(port); count as usize]);
                 continue;
             }
             Exit::IoOut {
@@ -250,7 +282,9 @@ fn run_until_stopped(vcpu: &mut Vcpu, config: &BootConfig) -> Result<Stopped, Vm
                 port: EXCEPTION_PORT,
                 ..
             } => return Err(guest_exception(&vcpu.regs()?)),
-            Exit::IoIn { port, size } => return Err(VmmError::UnhandledPortRead { port, size }),
+            Exit::IoIn { port, size, .. } => {
+                return Err(VmmError::UnhandledPortRead { port, size });
+            }
             Exit::IoOut { port, size, data } => {
                 return Err(VmmError::UnhandledPortWrite { port, size, data });
             }
@@ -269,6 +303,15 @@ fn run_until_stopped(vcpu: &mut Vcpu, config: &BootConfig) -> Result<Stopped, Vm
             interrupts,
         });
     }
+}
+
+/// Appends `bytes` to the console, or fails without appending when that would pass `limit`.
+fn append_console(console: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), VmmError> {
+    if bytes.len() > limit.saturating_sub(console.len()) {
+        return Err(VmmError::ConsoleLimit { limit });
+    }
+    console.extend_from_slice(bytes);
+    Ok(())
 }
 
 /// Returns the exception that an exception stub reported in its registers.
@@ -335,13 +378,16 @@ pub enum VmmError {
     /// The guest did not stop within `limit` vCPU exits.
     #[error("guest did not stop within {limit} vCPU exits")]
     ExitLimit { limit: u64 },
-    /// The guest exceeded the configured debug-console byte budget.
+    /// The guest exceeded the configured console byte budget, counting the debug console and the
+    /// UART together.
     #[error("guest debug-console output exceeded the {limit}-byte limit")]
     ConsoleLimit { limit: usize },
-    /// The guest read `size` bytes from an I/O port that has no device.
+    /// The guest read `size` bytes from an I/O port that has no device, or from a UART port with
+    /// an access that is not one byte wide.
     #[error("guest read I/O port {port:#x} with a {size}-byte access, but no device serves it")]
     UnhandledPortRead { port: u16, size: u8 },
-    /// The guest wrote `data`, in accesses of `size` bytes, to an I/O port that has no device.
+    /// The guest wrote `data`, in accesses of `size` bytes, to an I/O port that has no device, or
+    /// to a UART port with accesses that are not one byte wide.
     #[error("guest wrote I/O port {port:#x} with {size}-byte accesses, but no device serves it")]
     UnhandledPortWrite { port: u16, size: u8, data: Vec<u8> },
     /// The guest read `len` bytes at a guest-physical address that is neither RAM nor a device.

@@ -7,6 +7,7 @@
 
 use sandbox_hal::kvm::{
     Exit, ImmediateExit, KvmError, check_api_version, decode_exit, write_immediate_exit,
+    write_io_in,
 };
 
 /// Bytes the decoder reads: up to the end of the `mmio` member, the longest decoded union member.
@@ -209,8 +210,93 @@ fn port_read_decodes_without_data() {
         exit,
         Exit::IoIn {
             port: 0x3f8,
-            size: 2
+            size: 2,
+            count: 1
         }
+    );
+}
+
+#[test]
+fn string_port_read_decodes_its_repeat_count() {
+    let run = io_run(HEADER_LEN, DIRECTION_IN, 1, 0x3fd, 7, 0);
+    let exit = decode_exit(&run).expect("an input exit carries no data in the run area");
+    assert_eq!(
+        exit,
+        Exit::IoIn {
+            port: 0x3fd,
+            size: 1,
+            count: 7
+        },
+        "a string read should report how many accesses it repeats"
+    );
+}
+
+#[test]
+fn port_read_data_is_written_at_the_reported_offset() {
+    let mut run = io_run(
+        HEADER_LEN + 6,
+        DIRECTION_IN,
+        2,
+        0x60,
+        2,
+        HEADER_LEN as u64 + 1,
+    );
+    write_io_in(&mut run, &[1, 2, 3, 4]).expect("four bytes fit the 2 * 2 byte access");
+    assert_eq!(
+        &run[HEADER_LEN..],
+        &[0, 1, 2, 3, 4, 0],
+        "the data should land at the data offset and leave the other bytes alone"
+    );
+}
+
+#[test]
+fn port_read_data_of_the_wrong_length_is_rejected() {
+    let mut run = io_run(HEADER_LEN + 8, DIRECTION_IN, 1, 0x60, 3, HEADER_LEN as u64);
+    let error = write_io_in(&mut run, &[1, 2]).expect_err("two bytes cannot satisfy three reads");
+    assert!(
+        matches!(
+            error,
+            KvmError::IoInLength {
+                expected: 3,
+                found: 2
+            }
+        ),
+        "a short read buffer should report both lengths, got {error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "port read needs 3 bytes of data, but 2 were supplied",
+        "the error should state both lengths"
+    );
+}
+
+#[test]
+fn port_read_data_running_past_the_area_is_rejected() {
+    let mut run = io_run(HEADER_LEN + 2, DIRECTION_IN, 1, 0x60, 3, HEADER_LEN as u64);
+    let error = write_io_in(&mut run, &[1, 2, 3]).expect_err("three bytes do not fit two");
+    assert!(
+        matches!(error, KvmError::RunAreaOutOfBounds),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn port_read_data_offset_past_the_area_is_rejected() {
+    let mut run = io_run(HEADER_LEN, DIRECTION_IN, 1, 0x60, 1, u64::MAX);
+    let error = write_io_in(&mut run, &[1]).expect_err("the offset is outside the area");
+    assert!(
+        matches!(error, KvmError::RunAreaOutOfBounds),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn port_read_data_into_an_area_shorter_than_its_header_is_rejected() {
+    let mut run = vec![0; HEADER_LEN - 1];
+    let error = write_io_in(&mut run, &[]).expect_err("the header does not fit");
+    assert!(
+        matches!(error, KvmError::RunAreaOutOfBounds),
+        "got {error:?}"
     );
 }
 

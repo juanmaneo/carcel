@@ -4,7 +4,7 @@
 
 mod common;
 
-use sandbox_hal::kvm::{Exit, Sregs};
+use sandbox_hal::kvm::{Exit, KvmError, Sregs};
 
 #[test]
 fn in_instruction_exits_with_port_and_size() {
@@ -16,9 +16,49 @@ fn in_instruction_exits_with_port_and_size() {
         exit,
         Exit::IoIn {
             port: 0x60,
-            size: 1
+            size: 1,
+            count: 1
         },
         "in al, dx should exit as a one-byte read of port 0x60"
+    );
+}
+
+#[test]
+fn supplied_port_read_data_reaches_the_guest_register() {
+    // mov dx, 0x60; in al, dx; hlt
+    let code = [0x66, 0xba, 0x60, 0x00, 0xec, 0xf4];
+    let (_vm, mut vcpu) = common::boot_protected(&code);
+    vcpu.run().expect("KVM_RUN should return the IN exit");
+    let exit = vcpu
+        .resume(Some(&[0x5a]))
+        .expect("one byte satisfies a one-byte read, and the guest should reach hlt");
+    assert_eq!(exit, Exit::Hlt, "the guest should continue to its hlt");
+    let rax = vcpu.regs().expect("registers should be readable").rax;
+    assert_eq!(
+        rax & 0xff,
+        0x5a,
+        "al should hold the byte the host supplied for the read"
+    );
+}
+
+#[test]
+fn port_read_data_of_the_wrong_length_stops_before_the_guest_runs() {
+    // mov dx, 0x60; in al, dx; hlt
+    let code = [0x66, 0xba, 0x60, 0x00, 0xec, 0xf4];
+    let (_vm, mut vcpu) = common::boot_protected(&code);
+    vcpu.run().expect("KVM_RUN should return the IN exit");
+    let error = vcpu
+        .resume(Some(&[1, 2]))
+        .expect_err("two bytes cannot satisfy a one-byte read");
+    assert!(
+        matches!(
+            error,
+            KvmError::IoInLength {
+                expected: 1,
+                found: 2
+            }
+        ),
+        "the mismatch should be reported before the guest runs, got {error:?}"
     );
 }
 

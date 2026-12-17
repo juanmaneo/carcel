@@ -336,6 +336,25 @@ impl Vcpu {
         ioctl_result(Request::Run, sys::call_none(self.fd.as_fd(), abi::RUN, 0))?;
         decode_exit(self.run.bytes())
     }
+
+    /// Runs the vCPU like [`Vcpu::run`], after first completing a pending port read with `io_in`.
+    ///
+    /// Pass `Some` with exactly `size * count` bytes when the previous exit was an
+    /// [`Exit::IoIn`], which the guest receives as the result of its read, and `None` after any
+    /// other exit. The kernel completes a pending read only on the next `KVM_RUN`, so this is the
+    /// only way to answer one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvmError::IoInLength`] when `io_in` is not `size * count` bytes long, and
+    /// [`KvmError::RunAreaOutOfBounds`] when the kernel's data area lies outside the run area;
+    /// in both cases the guest does not run. Otherwise returns what [`Vcpu::run`] returns.
+    pub fn resume(&mut self, io_in: Option<&[u8]>) -> Result<Exit, KvmError> {
+        if let Some(data) = io_in {
+            write_io_in(self.run.bytes_mut(), data)?;
+        }
+        self.run()
+    }
 }
 
 /// Why a vCPU stopped running, decoded from `kvm_run`.
@@ -344,9 +363,9 @@ impl Vcpu {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Exit {
-    /// The guest read `size` bytes from `port`. The host must supply them, and this wrapper
-    /// does not complete the access.
-    IoIn { port: u16, size: u8 },
+    /// The guest read `size` bytes from `port`, `count` times in a row for a string
+    /// instruction. The host must supply them with [`Vcpu::resume`], not [`Vcpu::run`], to continue.
+    IoIn { port: u16, size: u8, count: u32 },
     /// The guest wrote `data` to `port`, one access of `size` bytes at a time.
     IoOut { port: u16, size: u8, data: Vec<u8> },
     /// The guest read `len` bytes at guest-physical `address`, which no memory slot backs. The
@@ -386,6 +405,39 @@ pub fn write_immediate_exit(run: &mut [u8], mode: ImmediateExit) -> Result<(), K
     Ok(())
 }
 
+/// Writes the data of a pending port read into a `kvm_run` area.
+///
+/// `run` is the mapped run area, or a buffer laid out the same way, that holds an I/O exit. The
+/// header's `size * count` bytes are what the kernel reads back on the next `KVM_RUN`, so `data`
+/// must be exactly that long. The other bytes of `run` are left alone.
+///
+/// # Errors
+///
+/// Returns [`KvmError::RunAreaOutOfBounds`] when `run` is shorter than its header or the data
+/// offset that the kernel reports leaves no room for `data`, and [`KvmError::IoInLength`] when
+/// `data` is not `size * count` bytes long.
+pub fn write_io_in(run: &mut [u8], data: &[u8]) -> Result<(), KvmError> {
+    let header = run
+        .first_chunk::<{ abi::RUN_HEADER_LEN }>()
+        .ok_or(KvmError::RunAreaOutOfBounds)?;
+    let expected = usize::from(abi::read_u8(header, abi::IO_SIZE))
+        // `u32` widens to `usize` losslessly, and the product fits in `usize` for any `kvm_run`.
+        * (abi::read_u32(header, abi::IO_COUNT) as usize);
+    if data.len() != expected {
+        return Err(KvmError::IoInLength {
+            expected,
+            found: data.len(),
+        });
+    }
+    // `u64` narrows to `usize` losslessly on the 64-bit hosts asserted above.
+    let offset = abi::read_u64(header, abi::IO_DATA_OFFSET) as usize;
+    run.get_mut(offset..)
+        .and_then(|rest| rest.get_mut(..data.len()))
+        .ok_or(KvmError::RunAreaOutOfBounds)?
+        .copy_from_slice(data);
+    Ok(())
+}
+
 /// Decodes the exit that `KVM_RUN` left in a `kvm_run` area.
 ///
 /// `run` is the mapped run area, or a buffer laid out the same way. The exit fields are read
@@ -419,10 +471,10 @@ pub fn decode_exit(run: &[u8]) -> Result<Exit, KvmError> {
 fn io_exit(run: &[u8], header: &[u8]) -> Result<Exit, KvmError> {
     let port = abi::read_u16(header, abi::IO_PORT);
     let size = abi::read_u8(header, abi::IO_SIZE);
-    if abi::read_u8(header, abi::IO_DIRECTION) == abi::IO_DIRECTION_IN {
-        return Ok(Exit::IoIn { port, size });
-    }
     let count = abi::read_u32(header, abi::IO_COUNT);
+    if abi::read_u8(header, abi::IO_DIRECTION) == abi::IO_DIRECTION_IN {
+        return Ok(Exit::IoIn { port, size, count });
+    }
     // `u32` widens to `usize` losslessly, and the product fits in `usize` for any `kvm_run`.
     let len = usize::from(size) * (count as usize);
     // `u64` narrows to `usize` losslessly on the 64-bit hosts asserted above.
@@ -515,6 +567,9 @@ pub enum KvmError {
     /// MMIO data than the exit's 8-byte data field holds.
     #[error("KVM run area is too small for the exit data it reports")]
     RunAreaOutOfBounds,
+    /// The data for a pending port read is `found` bytes long, but the access needs `expected`.
+    #[error("port read needs {expected} bytes of data, but {found} were supplied")]
+    IoInLength { expected: usize, found: usize },
 }
 
 /// Checks that the API version reported by the kernel is the one this wrapper implements.
