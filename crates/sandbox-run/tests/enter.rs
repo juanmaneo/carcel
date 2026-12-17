@@ -66,6 +66,8 @@ const EPERM: NonZeroU16 = NonZeroU16::MIN;
 /// Signal numbers on Linux x86_64 and aarch64.
 const SIGKILL: i32 = 9;
 const SIGXCPU: i32 = 24;
+const RESOURCE_LIMITS_SCRIPT: &str =
+    "ulimit -t; ulimit -v; ulimit -f; ulimit -H -t; ulimit -H -v; ulimit -H -f";
 const GUEST_THREAD_ENV: &str = "CARCEL_ENTER_GUEST_THREAD";
 const GUEST_THREAD_MARKER: &str = "guest-thread-ok";
 /// Printed by a nested guest shell, which exists only if the outer shell could fork.
@@ -911,6 +913,25 @@ fn guest_inherits_the_configured_open_file_limit() {
 }
 
 #[test]
+fn helpers_keep_inherited_cpu_address_space_and_file_size_limits() {
+    let inherited = Command::new("/bin/bash")
+        .args(["-c", RESOURCE_LIMITS_SCRIPT])
+        .output()
+        .expect("bash should report the inherited resource limits");
+    assert!(
+        inherited.status.success(),
+        "bash should read all inherited resource limits; got {inherited:?}"
+    );
+    let fixture = run_scenario("helper_resource_limits");
+    let observed = fs::read(fixture.path().join("rw/helper-limits"))
+        .expect("the helper should record its soft and hard resource limits");
+    assert_eq!(
+        observed, inherited.stdout,
+        "helpers should retain inherited CPU, address-space, and file-size limits, not the guest caps"
+    );
+}
+
+#[test]
 fn guest_is_killed_at_its_cpu_time_limit() {
     run_scenario("guest_cpu_limit");
 }
@@ -1309,6 +1330,26 @@ fn child_entry() -> Result<(), ChildError> {
                 Command::new("/bin/true"),
                 "set a guest resource limit",
             )?;
+        }
+        "helper_resource_limits" => {
+            let mut builder = system_builder(&base)?;
+            builder
+                .max_cpu_seconds(NonZeroU64::new(60).expect("60 is non-zero"))
+                .max_address_space(NonZeroU64::new(256 << 20).expect("256 MiB is non-zero"))
+                .max_file_size(NonZeroU64::new(1 << 20).expect("1 MiB is non-zero"));
+            let script = format!(
+                "{{ {RESOURCE_LIMITS_SCRIPT}; }} > /rw/helper-limits; printf 'ready\\n'; IFS= read -r line || true"
+            );
+            builder.helper("/bin/bash", [OsString::from("-c"), OsString::from(script)])?;
+            let status = enter(
+                &builder.build()?,
+                &base.join("root"),
+                Command::new("/bin/true"),
+            )?;
+            assert!(
+                status.success(),
+                "the guest should run after helper readiness"
+            );
         }
         "guest_cpu_limit" => child_guest_cpu_limit(&base)?,
         "guest_address_space_limit" => child_guest_python_with(

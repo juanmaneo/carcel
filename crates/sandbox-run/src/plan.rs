@@ -203,7 +203,7 @@ impl PlanBuilder {
     ///
     /// The limit is per process, not per process tree: every child the guest starts gets its own
     /// budget. The kernel kills a process that reaches the limit with `SIGKILL`. Helpers do not
-    /// inherit it.
+    /// inherit it. [`Self::build`] rejects `u64::MAX`, which Linux treats as unlimited.
     pub fn max_cpu_seconds(&mut self, seconds: NonZeroU64) -> &mut Self {
         self.max_cpu_seconds = Some(seconds);
         self
@@ -215,7 +215,8 @@ impl PlanBuilder {
     /// The limit is per process, not per process tree. An allocation or mapping past it fails
     /// with `ENOMEM`. It counts reserved address space, not resident memory, so runtimes that
     /// reserve large ranges up front may fail to start under a small limit. Helpers do not
-    /// inherit it.
+    /// inherit it. The launcher also inherits this limit before spawning the guest, so a very
+    /// small value can prevent launch. [`Self::build`] rejects `u64::MAX` (unlimited on Linux).
     pub fn max_address_space(&mut self, bytes: NonZeroU64) -> &mut Self {
         self.max_address_space = Some(bytes);
         self
@@ -226,7 +227,8 @@ impl PlanBuilder {
     ///
     /// A write past the limit raises `SIGXFSZ`, or fails with `EFBIG` when the process ignores
     /// that signal. The limit applies to each file separately, so it does not bound the total
-    /// disk use of a writable tree. Helpers do not inherit it.
+    /// disk use of a writable tree. Helpers do not inherit it. [`Self::build`] rejects `u64::MAX`,
+    /// which Linux treats as unlimited.
     pub fn max_file_size(&mut self, bytes: NonZeroU64) -> &mut Self {
         self.max_file_size = Some(bytes);
         self
@@ -319,7 +321,18 @@ impl PlanBuilder {
     ///
     /// Returns [`RunError::ConflictingTarget`] if a mount or tmpfs target is equal to, or nested
     /// in, another target. The inner mount would be shadowed or would reach into the outer tree.
+    /// Returns [`RunError::InfiniteResourceLimit`] if a CPU-time, address-space, or file-size limit
+    /// is `u64::MAX`, which Linux interprets as unlimited rather than a finite cap.
     pub fn build(self) -> Result<Plan, RunError> {
+        for (resource, limit) in [
+            ("RLIMIT_CPU", self.max_cpu_seconds),
+            ("RLIMIT_AS", self.max_address_space),
+            ("RLIMIT_FSIZE", self.max_file_size),
+        ] {
+            if limit.is_some_and(|value| value.get() == u64::MAX) {
+                return Err(RunError::InfiniteResourceLimit { resource });
+            }
+        }
         let targets: Vec<&VirtualPath> = self
             .mounts
             .iter()

@@ -400,6 +400,27 @@ fn guest_is_killed_at_its_cpu_time_limit() {
 }
 
 #[test]
+fn unlimited_sentinel_is_rejected_before_namespaces() {
+    for (option, resource) in [
+        ("--max-cpu-seconds", "RLIMIT_CPU"),
+        ("--max-address-space", "RLIMIT_AS"),
+        ("--max-file-size", "RLIMIT_FSIZE"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_carcel"))
+            .args(["run", option, &u64::MAX.to_string(), "--", "/bin/true"])
+            .env("PATH", "")
+            .output()
+            .expect("the launcher should start");
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("{resource} must be finite")),
+            "{option} must reject Linux's unlimited sentinel before looking for unshare; got {output:?}"
+        );
+    }
+}
+
+#[test]
 fn guest_inherits_the_configured_cpu_address_space_and_file_size_limits() {
     let root = fixture();
     // bash reports `-v` and `-f` in KiB outside POSIX mode; `/bin/sh` is not guaranteed to be bash.

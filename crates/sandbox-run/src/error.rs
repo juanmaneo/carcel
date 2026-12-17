@@ -17,6 +17,9 @@ pub enum RunError {
     /// A mount target is the root, or is nested in or equal to another mount target.
     #[error("mount target `{target}` conflicts with another mount")]
     ConflictingTarget { target: String },
+    /// A resource limit uses the value Linux reserves for an unlimited resource.
+    #[error("{resource} must be finite; u64::MAX means unlimited")]
+    InfiniteResourceLimit { resource: &'static str },
     /// A system call inside the namespace failed.
     #[error("{context}")]
     Syscall {
@@ -74,7 +77,8 @@ impl From<RunError> for io::Error {
         let kind = match &error {
             RunError::InvalidTarget { .. }
             | RunError::ConflictingTarget { .. }
-            | RunError::RelativeHelper { .. } => io::ErrorKind::InvalidInput,
+            | RunError::RelativeHelper { .. }
+            | RunError::InfiniteResourceLimit { .. } => io::ErrorKind::InvalidInput,
             RunError::Syscall { source, .. }
             | RunError::Launch { source }
             | RunError::GuestStart { source }

@@ -85,6 +85,54 @@ fn cpu_memory_and_file_size_limits_are_optional_and_retained_in_the_plan() {
     );
 }
 
+fn resource_limit_builders(value: NonZeroU64) -> [PlanBuilder; 3] {
+    let mut cpu = PlanBuilder::new();
+    cpu.max_cpu_seconds(value);
+    let mut address_space = PlanBuilder::new();
+    address_space.max_address_space(value);
+    let mut file_size = PlanBuilder::new();
+    file_size.max_file_size(value);
+    [cpu, address_space, file_size]
+}
+
+#[test]
+fn unlimited_sentinel_is_rejected_for_each_guest_resource_limit() {
+    let builders = resource_limit_builders(NonZeroU64::MAX);
+    for (resource, builder) in ["RLIMIT_CPU", "RLIMIT_AS", "RLIMIT_FSIZE"]
+        .into_iter()
+        .zip(builders)
+    {
+        let error = builder
+            .build()
+            .expect_err("Linux's unlimited sentinel must not be accepted as a finite limit");
+        assert!(
+            matches!(&error, RunError::InfiniteResourceLimit { resource: name } if *name == resource),
+            "the rejected limit should name {resource}; got {error:?}"
+        );
+        let io_error = std::io::Error::from(error);
+        assert_eq!(
+            io_error.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "an unlimited sentinel should be reported as invalid input"
+        );
+        assert_eq!(
+            io_error.to_string(),
+            format!("{resource} must be finite; u64::MAX means unlimited"),
+            "the error should explain why the limit was rejected"
+        );
+    }
+}
+
+#[test]
+fn largest_finite_guest_resource_limits_are_accepted() {
+    let value = NonZeroU64::new(u64::MAX - 1).expect("the largest finite limit is non-zero");
+    for builder in resource_limit_builders(value) {
+        builder
+            .build()
+            .expect("the value immediately below Linux's unlimited sentinel should be accepted");
+    }
+}
+
 #[test]
 fn empty_plan_is_valid() {
     let plan = PlanBuilder::new()
