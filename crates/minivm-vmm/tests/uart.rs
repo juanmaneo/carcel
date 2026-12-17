@@ -1,6 +1,5 @@
-//! Checks the transmit-only 16550A-style UART at `0x3F8..=0x3FF`: transmitted bytes join the
-//! console, the line status register reports an empty transmitter, other registers read zero and
-//! ignore writes, and accesses the UART does not serve fail the boot with a typed error.
+//! Checks the polling UART at `0x3F8..=0x3FF`: console transmission, register probing, bounded
+//! loopback reception, per-byte read side effects, and typed errors for unsupported accesses.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -166,25 +165,22 @@ fn string_read_of_line_status_fills_every_byte() {
 }
 
 #[test]
-fn registers_other_than_line_status_read_zero() {
-    // xor ebx, ebx; then or each register's value into bl.
-    let mut code = vec![0x31, 0xdb];
-    for port in (UART_PORT..=0x3ff).filter(|port| *port != LINE_STATUS_PORT) {
-        code.extend(in_byte(port));
-        code.extend([0x08, 0xc3]);
+fn registers_start_empty_with_no_interrupt_pending() {
+    let mut code = Vec::new();
+    for port in UART_PORT..=0x3ff {
+        code.extend(report_register(port));
     }
-    code.extend([0x88, 0xd8]); // mov al, bl
-    code.extend(exit_with_al());
+    code.push(HLT);
     let stopped = boot(&code).expect("reading every UART register should be served");
     assert_eq!(
-        exit_code(&stopped),
-        0,
-        "every register except line status should read zero"
+        stopped.console(),
+        [0, 0, 1, 0, 0, 0x60, 0, 0],
+        "reset state should expose no received byte, FIFO, or pending interrupt"
     );
 }
 
 #[test]
-fn writes_to_other_registers_are_ignored() {
+fn writes_to_non_data_registers_do_not_print() {
     let mut code = Vec::new();
     for port in (UART_PORT + 1..=0x3ff).filter(|port| *port != LINE_CONTROL_PORT) {
         code.extend(out_byte(port, b'x'));
@@ -200,7 +196,7 @@ fn writes_to_other_registers_are_ignored() {
 
 #[test]
 fn open_divisor_latch_redirects_the_data_port_away_from_transmission() {
-    // Program a divisor of 1 with the latch open, close it, then transmit.
+    // Program both divisor bytes with the latch open, close it, then transmit.
     let mut code = out_byte(LINE_CONTROL_PORT, 0x83);
     code.extend(out_byte(UART_PORT, b'D'));
     code.extend(out_byte(UART_PORT + 1, b'E'));
@@ -305,6 +301,207 @@ fn console_survives_a_debug_exit_after_uart_output() {
         (stopped.console(), exit_code(&stopped)),
         (b"!".as_slice(), 3),
         "the UART output should be returned with the debug-exit code"
+    );
+}
+
+/// Reports one register through the independent debug console without changing `al`.
+fn report_register(port: u16) -> Vec<u8> {
+    let mut code = in_byte(port);
+    code.extend(select(CONSOLE_PORT));
+    code.push(0xee);
+    code
+}
+
+/// Reads four bytes to spare guest RAM, reports the entire buffer, and halts.
+fn read_four_then_halt(port: u16) -> Vec<u8> {
+    const BUFFER: u32 = 0x8000;
+    let mut code = vec![0xbf]; // mov edi, BUFFER
+    code.extend(BUFFER.to_le_bytes());
+    code.extend([0xb9, 4, 0, 0, 0]); // mov ecx, 4
+    code.extend(select(port));
+    code.extend([0xf3, 0x6c, 0xbe]); // rep insb; mov esi, BUFFER
+    code.extend(BUFFER.to_le_bytes());
+    code.extend([0xb9, 4, 0, 0, 0]);
+    code.extend(select(CONSOLE_PORT));
+    code.extend([0xf3, 0x6e, HLT]); // rep outsb; hlt
+    code
+}
+
+#[test]
+fn writable_registers_preserve_only_their_defined_bits() {
+    let mut code = Vec::new();
+    for (port, value) in [(0x3f9, 0xff), (0x3fb, 0x7f), (0x3fc, 0xff), (0x3ff, 0xa5)] {
+        code.extend(out_byte(port, value));
+        code.extend(report_register(port));
+        code.extend(out_byte(port, 0));
+        code.extend(report_register(port));
+    }
+    code.push(HLT);
+    let stopped = boot(&code).expect("UART configuration and scratch registers should be writable");
+    assert_eq!(
+        stopped.console(),
+        [0x0f, 0, 0x7f, 0, 0x1f, 0, 0xa5, 0],
+        "IER and MCR should mask reserved bits; line control and scratch should round-trip"
+    );
+}
+
+#[test]
+fn divisor_registers_are_separate_from_interrupt_enable_and_data() {
+    let mut code = out_byte(0x3f9, 5);
+    code.extend(out_byte(LINE_CONTROL_PORT, 0x83));
+    code.extend(out_byte(UART_PORT, 0x34));
+    code.extend(out_byte(0x3f9, 0x12));
+    code.extend(report_register(UART_PORT));
+    code.extend(report_register(0x3f9));
+    code.extend(out_byte(LINE_CONTROL_PORT, 3));
+    code.extend(report_register(0x3f9));
+    code.extend(report_register(UART_PORT));
+    code.extend(report_register(LINE_CONTROL_PORT));
+    code.extend(out_byte(LINE_CONTROL_PORT, 0x83));
+    code.extend(report_register(UART_PORT));
+    code.extend(report_register(0x3f9));
+    code.push(HLT);
+    let stopped = boot(&code).expect("the divisor latch should select independent registers");
+    assert_eq!(
+        stopped.console(),
+        [0x34, 0x12, 5, 0, 3, 0x34, 0x12],
+        "switching banks should preserve the divisor and interrupt enable without transmitting"
+    );
+}
+
+#[test]
+fn status_register_writes_and_fifo_control_do_not_change_status() {
+    let mut code = Vec::new();
+    for port in [0x3fa, LINE_STATUS_PORT, 0x3fe] {
+        code.extend(out_byte(port, 0xff));
+        code.extend(report_register(port));
+    }
+    code.extend(out_byte(0x3f9, 0x0f));
+    code.extend(report_register(0x3fa));
+    code.push(HLT);
+    let stopped = boot(&code).expect("status writes and FIFO control should be harmless");
+    assert_eq!(
+        stopped.console(),
+        [1, 0x60, 0, 1],
+        "status should stay read-only and no FIFO or interrupt should appear when enabled"
+    );
+}
+
+#[test]
+fn loopback_receives_a_byte_once_without_printing_it() {
+    let mut code = out_byte(0x3fc, 0x10);
+    code.extend(out_byte(UART_PORT, b'L'));
+    code.extend(report_register(LINE_STATUS_PORT));
+    code.extend(report_register(UART_PORT));
+    code.extend(report_register(LINE_STATUS_PORT));
+    code.extend(report_register(UART_PORT));
+    code.extend(out_byte(0x3fc, 0));
+    code.extend(out_byte(UART_PORT, b'!'));
+    code.push(HLT);
+    let stopped = boot(&code).expect("the standard UART loopback probe should work");
+    assert_eq!(
+        stopped.console(),
+        [0x61, b'L', 0x60, 0, b'!'],
+        "loopback should consume its byte once and disabling it should restore transmission"
+    );
+}
+
+#[test]
+fn loopback_modem_inputs_follow_each_control_output() {
+    let mut code = Vec::new();
+    for control in [0x10, 0x12, 0x11, 0x14, 0x18, 0x1f, 0x0f] {
+        code.extend(out_byte(0x3fc, control));
+        code.extend(report_register(0x3fe));
+    }
+    code.push(HLT);
+    let stopped = boot(&code).expect("modem inputs should be readable during loopback");
+    assert_eq!(
+        stopped.console(),
+        [0, 0x10, 0x20, 0x40, 0x80, 0xf0, 0],
+        "RTS, DTR, OUT1 and OUT2 should map to CTS, DSR, RI and DCD only in loopback"
+    );
+}
+
+#[test]
+fn loopback_overrun_keeps_only_the_latest_byte_and_clears_on_status_read() {
+    let mut code = out_byte(0x3fc, 0x10);
+    code.extend(out_byte(UART_PORT, b'A'));
+    code.extend(out_byte(UART_PORT, b'B'));
+    code.extend(report_register(LINE_STATUS_PORT));
+    code.extend(report_register(LINE_STATUS_PORT));
+    code.extend(report_register(UART_PORT));
+    code.extend(report_register(LINE_STATUS_PORT));
+    code.push(HLT);
+    let stopped = boot(&code).expect("an unread loopback byte should have bounded overrun state");
+    assert_eq!(
+        stopped.console(),
+        [0x63, 0x61, b'B', 0x60],
+        "overrun should clear once, keep data ready until consumed, and retain only the latest byte"
+    );
+}
+
+#[test]
+fn divisor_access_does_not_consume_or_replace_loopback_data() {
+    let mut code = out_byte(0x3fc, 0x10);
+    code.extend(out_byte(UART_PORT, b'A'));
+    code.extend(out_byte(LINE_CONTROL_PORT, 0x80));
+    code.extend(out_byte(UART_PORT, b'D'));
+    code.extend(report_register(UART_PORT));
+    code.extend(out_byte(LINE_CONTROL_PORT, 0));
+    code.extend(report_register(LINE_STATUS_PORT));
+    code.extend(report_register(UART_PORT));
+    code.push(HLT);
+    let stopped = boot(&code).expect("the divisor bank should take precedence over loopback");
+    assert_eq!(
+        stopped.console(),
+        [b'D', 0x61, b'A'],
+        "divisor reads and writes should leave the pending receive byte untouched"
+    );
+}
+
+#[test]
+fn string_read_consumes_the_loopback_byte_only_once() {
+    let mut code = out_byte(0x3fc, 0x10);
+    code.extend(out_byte(UART_PORT, b'A'));
+    code.extend(read_four_then_halt(UART_PORT));
+    let stopped = boot(&code).expect("repeated data reads should complete through KVM");
+    assert_eq!(
+        stopped.console(),
+        [b'A', 0, 0, 0],
+        "rep insb should consume the receive byte rather than repeat it"
+    );
+}
+
+#[test]
+fn string_read_clears_loopback_overrun_after_the_first_byte() {
+    let mut code = out_byte(0x3fc, 0x10);
+    code.extend(out_byte(UART_PORT, b'A'));
+    code.extend(out_byte(UART_PORT, b'B'));
+    code.extend(read_four_then_halt(LINE_STATUS_PORT));
+    let stopped = boot(&code).expect("repeated status reads should complete through KVM");
+    assert_eq!(
+        stopped.console(),
+        [0x63, 0x61, 0x61, 0x61],
+        "only the first rep insb byte should report the read-to-clear overrun"
+    );
+}
+
+#[test]
+fn loopback_does_not_consume_console_budget() {
+    let mut code = out_byte(0x3fc, 0x10);
+    code.extend(out_byte(UART_PORT, b'A'));
+    code.extend(out_byte(UART_PORT, b'B'));
+    code.push(HLT);
+    let config = BootConfig {
+        max_console_bytes: 0,
+        ..BootConfig::default()
+    };
+    let stopped = boot_pvh(&pvh_image(&code, 0), &config)
+        .expect("loopback should work with no console allowance");
+    assert_eq!(
+        stopped.console(),
+        [],
+        "loopback bytes should never be sent to the console"
     );
 }
 

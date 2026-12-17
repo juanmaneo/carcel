@@ -15,14 +15,15 @@
 //! to that many times. Time passes only while the guest idles, so a run is deterministic. The
 //! guest handles the interrupt through its own IDT; there is no interrupt controller.
 //!
-//! The device model is a debug console, a debug-exit port, and a transmit-only UART. Bytes the
+//! The device model is a debug console, a debug-exit port, and a polling UART. Bytes the
 //! guest writes to [`CONSOLE_PORT`] are collected as console output. So are the bytes it
-//! transmits through the 16550A-style UART at [`UART_PORT`] (`0x3F8..=0x3FF`): both feed one
+//! transmits through the 16550-style UART at [`UART_PORT`] (`0x3F8..=0x3FF`): both feed one
 //! console buffer in the order written, under the one [`BootConfig::max_console_bytes`] bound.
-//! The UART reports an always-empty transmitter in its line status register, so a guest that
-//! polls before every byte works; its other registers read zero and ignore writes, except that
-//! the divisor-latch bit of the line control register redirects offsets 0 and 1 away from
-//! transmission. Only one-byte accesses are served, string `outsb` and `insb` included. A write
+//! The UART reports an always-empty transmitter, preserves its writable registers, and supports
+//! a one-byte loopback receiver for probing. The divisor-latch bit redirects offsets 0 and 1 to
+//! the baud divisor. There is no external receiver, FIFO, or UART interrupt; interrupt identification
+//! always reports no interrupt pending. Only one-byte accesses are served, string `outsb` and
+//! `insb` included, with read side effects applied per byte. A write
 //! to [`DEBUG_EXIT_PORT`] stops the guest with an exit code; `hlt` also stops it. Any other port
 //! access, any access to guest-physical memory outside RAM, and any other vCPU exit fail the boot
 //! with a typed error instead of being skipped.
@@ -42,7 +43,7 @@ use guest_ram::GuestRam;
 use pvh::{BOOT_DATA_GPA, BOOT_DATA_LEN};
 use uart::Uart;
 
-/// The first port of the UART: the transmit holding register of a 16550A-style COM1. The UART
+/// The first port of the UART: the transmit holding register of a 16550-style COM1. The UART
 /// answers ports `0x3F8..=0x3FF` to one-byte accesses.
 pub const UART_PORT: u16 = uart::UART_PORT;
 
@@ -261,8 +262,8 @@ fn run_until_stopped(vcpu: &mut Vcpu, config: &BootConfig) -> Result<Stopped, Vm
                 size: 1,
                 count,
             } if Uart::serves(port) => {
-                // `u32` widens to `usize` losslessly on the 64-bit hosts asserted above.
-                pending_input = Some(vec![uart.read(port); count as usize]);
+                // Each string access consumes data or clears status independently.
+                pending_input = Some((0..count).map(|_| uart.read(port)).collect());
                 continue;
             }
             Exit::IoOut {
