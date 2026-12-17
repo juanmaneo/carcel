@@ -321,6 +321,12 @@ fn ids_from_other_tables_or_larger_tables_are_rejected() {
         Err(ProcessError::InvalidProcess),
         "an ID whose slot is beyond this table is invalid"
     );
+    assert_eq!(
+        small.exit(far, 0),
+        Err(ProcessError::InvalidProcess),
+        "mutating lookups must also reject slots outside the table"
+    );
+    assert_eq!(small.wait(None, far), Err(ProcessError::InvalidProcess));
     let mut other = ProcessTable::<4>::new(2, 4);
     let foreign = spawn(&mut other, None);
     assert_eq!(small.state(foreign), Err(ProcessError::InvalidProcess));
@@ -354,6 +360,10 @@ fn errors_describe_themselves() {
     ];
     for (error, text) in cases {
         assert_eq!(error.to_string(), text);
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "bookkeeping errors have no underlying cause"
+        );
     }
     let boxed: Box<dyn std::error::Error> = Box::new(ProcessError::NotChild);
     assert_eq!(boxed.to_string(), "process is not a child of the waiter");
@@ -474,7 +484,7 @@ fn slots_index_a_parallel_descriptor_table_array() {
         second.slot() < table.capacity(),
         "slots index an N-sized array"
     );
-    descriptors[first.slot()]
+    let first_descriptor = descriptors[first.slot()]
         .open(&mounts, "/data", FileAccess::ReadOnly)
         .expect("first process opens a file");
     assert_eq!(
@@ -482,10 +492,18 @@ fn slots_index_a_parallel_descriptor_table_array() {
         Err(DescriptorError::CapacityExceeded),
         "the first process's table is full"
     );
-    descriptors[second.slot()]
+    let second_descriptor = descriptors[second.slot()]
         .open(&mounts, "/data", FileAccess::ReadOnly)
         .expect("tables of other processes are independent");
     table.exit(first, 0).expect("exit");
+    assert_eq!(
+        descriptors[first.slot()].open(&mounts, "/data", FileAccess::ReadOnly),
+        Err(DescriptorError::CapacityExceeded),
+        "exit records state only; descriptor cleanup belongs to the embedder"
+    );
+    descriptors[first.slot()]
+        .close(first_descriptor)
+        .expect("the embedder closes descriptors before slot reuse");
     table.wait(None, first).expect("collect");
     let reused = spawn(&mut table, None);
     assert_eq!(reused.slot(), first.slot(), "a freed slot is reused");
@@ -494,4 +512,121 @@ fn slots_index_a_parallel_descriptor_table_array() {
         Err(ProcessError::InvalidProcess),
         "the generation, not the slot, detects reuse"
     );
+    let reused_descriptor = descriptors[reused.slot()]
+        .open(&mounts, "/data", FileAccess::ReadOnly)
+        .expect("the new process can use the cleaned descriptor table");
+    assert_ne!(
+        first_descriptor, reused_descriptor,
+        "retaining the descriptor table preserves its generations"
+    );
+    let mut output = [0; 3];
+    assert_eq!(
+        descriptors[reused.slot()].read(&mounts, first_descriptor, &mut output),
+        Err(DescriptorError::InvalidDescriptor),
+        "the old descriptor cannot reach the reused slot"
+    );
+    assert_eq!(
+        descriptors[second.slot()].read(&mounts, second_descriptor, &mut output),
+        Ok(3),
+        "cleaning one process must not close another process's descriptors"
+    );
+    assert_eq!(&output, b"abc");
+}
+
+#[test]
+fn zero_live_limit_rejects_spawns_without_consuming_slots() {
+    let mut table = ProcessTable::<2>::new(1, 0);
+    assert_eq!(table.spawn(None), Err(ProcessError::LiveLimitExceeded));
+    assert_eq!(table.live_count(), 0);
+    assert!(table.is_empty(), "a refused spawn must not reserve a slot");
+}
+
+#[test]
+fn a_replacement_table_with_a_fresh_identity_rejects_previous_ids() {
+    let mut original = ProcessTable::<1>::new(1, 1);
+    let old = spawn(&mut original, None);
+    let mut replacement = ProcessTable::<1>::new(2, 1);
+    let current = spawn(&mut replacement, None);
+    assert_eq!(old.slot(), current.slot());
+    assert_eq!(replacement.state(old), Err(ProcessError::InvalidProcess));
+    assert_eq!(replacement.exit(old, 0), Err(ProcessError::InvalidProcess));
+    assert_eq!(
+        replacement.state(current),
+        Ok(ProcessState::Running),
+        "a fresh table identity must protect its occupant from old IDs"
+    );
+}
+
+#[test]
+fn collecting_and_reusing_a_parent_slot_does_not_recapture_its_children() {
+    let mut table = ProcessTable::<4>::new(1, 4);
+    let root = spawn(&mut table, None);
+    let parent = spawn(&mut table, Some(root));
+    let child = spawn(&mut table, Some(parent));
+    table.exit(parent, 7).expect("parent exits");
+    assert_eq!(table.wait(Some(root), parent), Ok(7));
+    let replacement = spawn(&mut table, Some(root));
+    assert_eq!(replacement.slot(), parent.slot());
+    assert_eq!(table.parent(child), Ok(Some(root)));
+    assert_eq!(
+        table.child_count(Some(replacement)),
+        Ok(0),
+        "a reused parent slot must not inherit its previous occupant's children"
+    );
+    table.exit(child, 8).expect("child exits after reparenting");
+    assert_eq!(
+        table.wait(Some(replacement), child),
+        Err(ProcessError::NotChild),
+        "only the adopted parent can collect the child"
+    );
+    assert_eq!(table.wait(Some(root), child), Ok(8));
+    assert_eq!(table.state(parent), Err(ProcessError::InvalidProcess));
+}
+
+#[test]
+fn every_exit_order_preserves_collectable_parent_links() {
+    for first in 0..4 {
+        for second in (0..4).filter(|index| *index != first) {
+            for third in (0..4).filter(|index| *index != first && *index != second) {
+                let fourth = (0..4)
+                    .find(|index| *index != first && *index != second && *index != third)
+                    .expect("one exit index remains");
+                let mut table = ProcessTable::<4>::new(1, 4);
+                let root = spawn(&mut table, None);
+                let branch = spawn(&mut table, Some(root));
+                let leaf = spawn(&mut table, Some(branch));
+                let sibling = spawn(&mut table, Some(root));
+                let processes = [root, branch, leaf, sibling];
+                for (exited, index) in [first, second, third, fourth].into_iter().enumerate() {
+                    let code = i32::try_from(index).expect("four indices fit in i32");
+                    table
+                        .exit(processes[index], code)
+                        .expect("process exits once");
+                    assert_eq!(table.live_count(), 3 - exited);
+                    assert_eq!(table.len(), 4, "uncollected exits keep their slots");
+                    for process in processes {
+                        if let Some(parent) = table.parent(process).expect("process remains valid")
+                        {
+                            assert_eq!(
+                                table.state(parent),
+                                Ok(ProcessState::Running),
+                                "a child must never be owned by an exited process"
+                            );
+                        }
+                    }
+                }
+                for (index, process) in processes.into_iter().enumerate() {
+                    assert_eq!(table.parent(process), Ok(None));
+                    let code = i32::try_from(index).expect("four indices fit in i32");
+                    assert_eq!(
+                        table.wait(None, process),
+                        Ok(code),
+                        "the embedder must be able to collect every exit in every order"
+                    );
+                    assert_eq!(table.wait(None, process), Err(ProcessError::InvalidProcess));
+                }
+                assert!(table.is_empty(), "no exit code may be stranded");
+            }
+        }
+    }
 }

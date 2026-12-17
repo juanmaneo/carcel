@@ -124,6 +124,20 @@ fn descriptor_resize_requires_write_access_before_translator_call() {
 }
 
 #[test]
+fn read_only_translators_reject_resize_through_the_namespace() {
+    let fs = MemFs::new(TranslatorId(5), "file", b"fixed").expect("valid memfs");
+    let mut mounts = MountTable::<1>::new();
+    mounts.mount("/", &fs).expect("filesystem mounts");
+    let file = mounts.lookup("/file").expect("file resolves");
+    assert_eq!(
+        mounts.set_len(file, 0),
+        Err(NamespaceError::Translator(FsError::Unsupported)),
+        "the default translator resize must fail even without a descriptor mode check"
+    );
+    assert_eq!(fs.metadata(1).expect("file metadata").size, 5);
+}
+
+#[test]
 fn resize_rejects_unsupported_objects_and_invalid_descriptors() {
     let fs = MemFs::new(TranslatorId(4), "file", b"fixed").expect("valid memfs");
     let mut mounts = MountTable::<1>::new();

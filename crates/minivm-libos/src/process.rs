@@ -39,8 +39,12 @@
 //! embedder that wants one `FileDescriptorTable` per process keeps a parallel `[_; N]`
 //! array and indexes it with the slot, after validating the ID with
 //! [`ProcessTable::state`]; slot reuse is detected by the ID's generation, not by the index.
-
-use core::fmt;
+//! A successful state query can still report an exited process; require
+//! [`ProcessState::Running`] before allowing it to perform I/O. Exit and wait do not close
+//! descriptors or release other resources. The embedder must close each descriptor before
+//! reusing the process slot, retaining the descriptor table's generations rather than
+//! replacing it with a fresh table. Descriptor values are not process-bound, so validating
+//! their owner is also the embedder's responsibility.
 
 /// Opaque, generation-checked reference to one process-table slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,22 +65,29 @@ pub enum ProcessState {
 }
 
 /// Failure returned by process-table operations.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProcessError {
-    /// Every slot is occupied by a running or not-yet-collected process.
+    /// No slot is free with a generation that can still be issued.
+    #[error("process table is full")]
     CapacityExceeded,
     /// The table already holds as many running processes as its live limit allows.
+    #[error("running process limit reached")]
     LiveLimitExceeded,
     /// The process ID is stale, collected, or was issued by another table.
+    #[error("invalid process ID")]
     InvalidProcess,
     /// The operation needs a running process but the process has exited.
+    #[error("process has exited")]
     NotRunning,
     /// The process has not exited, so there is no exit code to collect.
+    #[error("process is still running")]
     StillRunning,
     /// The process is not a child of the waiter.
+    #[error("process is not a child of the waiter")]
     NotChild,
     /// The prospective parent already has as many children as the child limit allows.
+    #[error("child process limit reached")]
     ChildLimitExceeded,
 }
 
@@ -105,8 +116,9 @@ struct ProcessSlot {
 
 /// Fixed-capacity process table with generation-checked process IDs.
 ///
-/// `N` bounds storage without heap allocation. `table_id` must be unique among the tables
-/// whose IDs may meet, so an ID from one table is never accepted by another.
+/// `N` bounds storage without heap allocation. `table_id` must be unique among all table
+/// lifetimes whose IDs may meet, including replacement tables. Reusing a table ID resets
+/// generations and can make an old process ID valid again; uniqueness is caller-enforced.
 #[derive(Debug)]
 pub struct ProcessTable<const N: usize> {
     table_id: u64,
@@ -118,7 +130,8 @@ pub struct ProcessTable<const N: usize> {
 impl<const N: usize> ProcessTable<N> {
     /// Create an empty table that allows at most `live_limit` running processes.
     ///
-    /// The limit is clamped to the capacity `N`.
+    /// The limit is clamped to the capacity `N`. `table_id` must not be reused while IDs
+    /// issued by a previous table with that ID could still be supplied.
     #[must_use]
     pub fn new(table_id: u64, live_limit: usize) -> Self {
         Self {
@@ -195,8 +208,8 @@ impl<const N: usize> ProcessTable<N> {
     /// Returns [`ProcessError::InvalidProcess`] if `parent` is stale or foreign,
     /// [`ProcessError::NotRunning`] if it has exited, [`ProcessError::ChildLimitExceeded`] if
     /// it already has as many children as the child limit allows,
-    /// [`ProcessError::LiveLimitExceeded`] if the live limit is reached, or [`ProcessError::CapacityExceeded`] if no slot is free
-    /// or can still advance its generation.
+    /// [`ProcessError::LiveLimitExceeded`] if the live limit is reached, or
+    /// [`ProcessError::CapacityExceeded`] if no slot is free with a usable generation.
     pub fn spawn(&mut self, parent: Option<ProcessId>) -> Result<ProcessId, ProcessError> {
         if let Some(parent_id) = parent {
             self.require_running(parent_id)?;
@@ -356,19 +369,3 @@ impl<const N: usize> ProcessTable<N> {
         }
     }
 }
-
-impl fmt::Display for ProcessError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CapacityExceeded => formatter.write_str("process table is full"),
-            Self::LiveLimitExceeded => formatter.write_str("running process limit reached"),
-            Self::InvalidProcess => formatter.write_str("invalid process ID"),
-            Self::NotRunning => formatter.write_str("process has exited"),
-            Self::StillRunning => formatter.write_str("process is still running"),
-            Self::NotChild => formatter.write_str("process is not a child of the waiter"),
-            Self::ChildLimitExceeded => formatter.write_str("child process limit reached"),
-        }
-    }
-}
-
-impl core::error::Error for ProcessError {}
