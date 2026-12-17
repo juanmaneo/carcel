@@ -25,6 +25,8 @@ use std::process::Command;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Syscall {
+    /// `openat2(2)`.
+    Openat2,
     /// `mount(2)`.
     Mount,
     /// `umount2(2)`.
@@ -130,6 +132,7 @@ impl Syscall {
     fn number(self) -> u32 {
         // Linux system call numbers are small non-negative constants, so the cast is lossless.
         match self {
+            Self::Openat2 => libc::SYS_openat2 as u32,
             Self::Mount => libc::SYS_mount as u32,
             Self::Umount2 => libc::SYS_umount2 as u32,
             Self::PivotRoot => libc::SYS_pivot_root as u32,

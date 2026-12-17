@@ -19,7 +19,8 @@ const DONE_PREFIX: &str = "scenario-ok:";
 const ENOSYS: u16 = 38;
 const EINVAL: i32 = 22;
 
-const ALL_SYSCALLS: [Syscall; 48] = [
+const ALL_SYSCALLS: [Syscall; 49] = [
+    Syscall::Openat2,
     Syscall::Mount,
     Syscall::Umount2,
     Syscall::PivotRoot,

@@ -218,6 +218,7 @@ name = "sandbox-pal-unix"
 version = "0.1.0"
 dependencies = [
  "rustix",
+ "sandbox-hal",
  "sandbox-pal",
  "sandbox-types",
 ]

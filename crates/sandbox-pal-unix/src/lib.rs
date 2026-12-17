@@ -1,16 +1,22 @@
 //! Unix PAL backed by rustix descriptor-relative filesystem calls and std TCP streams.
 //!
-//! On Linux, component opens go through `openat2(2)` so the kernel itself refuses
-//! to leave the directory handle or follow any symlink. Other Unix hosts use
-//! `openat(2)` with `O_NOFOLLOW` on each single validated component.
+//! On Linux, the default uses `openat2(2)` to confine opens and followed stats beneath
+//! their directory handle. Every error propagates, including when `openat2` is unavailable;
+//! there is no automatic fallback. Other Unix hosts, and an explicit
+//! [`Resolution::ComponentWalk`], use `openat(2)` with `O_NOFOLLOW` on each validated
+//! component and refuse symlinks for followed stats.
 //!
-//! Every operation takes one validated component and acts on an already-open parent
-//! descriptor. The `*at` calls other than `stat_at(follow = true)` never follow the final
-//! component (`mkdirat`, `unlinkat`, `renameat`, `statat` with `AT_SYMLINK_NOFOLLOW`), so
-//! no operation re-resolves a path string that could change between check and use.
+//! Every descriptor-relative operation takes one validated component. Opens never follow
+//! symlinks; the other `*at` calls except a followed stat also act on the final entry itself.
+//! A Linux default followed stat may resolve symlink targets only beneath its parent handle.
+//! These guarantees do not prevent a host from moving an already-open directory, changing
+//! mounts, or introducing hard links to outside files.
 #[cfg(target_os = "linux")]
 use rustix::fs::ResolveFlags;
-use rustix::fs::{self, AtFlags, Mode, OFlags};
+use rustix::{
+    fs::{self, AtFlags, Mode, OFlags},
+    io::Errno,
+};
 use sandbox_pal::Pal;
 use sandbox_types::{
     NodeKind, ObjectId, OpenOptions, PalSeekFrom, Stat, lock_unpoisoned, validate_component,
@@ -33,7 +39,30 @@ use std::{
 #[derive(Debug)]
 pub struct UnixPal {
     root: UnixDir,
+    resolution: Resolution,
     started: std::time::Instant,
+}
+
+/// How [`UnixPal`] resolves one component beneath a directory handle.
+///
+/// Both strategies accept only the single validated components the PAL passes them and never
+/// follow a final symlink on open. They differ in who enforces confinement and in how a
+/// followed [`Pal::stat_at`] behaves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Resolution {
+    /// Use `openat2(2)` on Linux, with the kernel enforcing `RESOLVE_BENEATH`.
+    /// Every error propagates, including `ENOSYS` or `EPERM` when it is unavailable.
+    /// Other Unix hosts use the component walk; Linux never falls back automatically.
+    #[default]
+    Auto,
+    /// Explicitly use `openat(2)` with `O_NOFOLLOW` on one validated component.
+    /// Unlike [`Resolution::Auto`] on Linux, this relies on component validation rather
+    /// than `RESOLVE_BENEATH`; it does not require `openat2`.
+    ///
+    /// A followed `stat_at` cannot be confined by this strategy, so it refuses every symlink
+    /// with `ELOOP` instead of following it.
+    ComponentWalk,
 }
 
 /// An opaque, cloneable directory handle owned by [`UnixPal`].
@@ -51,17 +80,32 @@ pub struct UnixSocket(TcpStream);
 impl UnixPal {
     /// Opens the directory that acts as this PAL's virtual root.
     ///
-    /// Opening the root does not enter a process chroot or establish an OS
-    /// security boundary.
+    /// The host selects this trusted path: opening it follows symlinks and accepts `..`.
+    /// Confinement starts at the resulting handle, not while resolving this root path.
+    /// Opening the root does not enter a process chroot or establish an OS security boundary.
+    /// On Linux, subsequent opens and followed stats require `openat2`.
     ///
     /// # Errors
     ///
     /// Returns the operating-system error if `root` cannot be opened as a file.
     pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
+        Self::with_resolution(root, Resolution::default())
+    }
+
+    /// Opens the trusted root like [`UnixPal::new`], resolving components with `resolution`.
+    ///
+    /// On Linux, [`Resolution::ComponentWalk`] explicitly opts out of the default's
+    /// `openat2` requirement. It refuses all symlinks, including for followed stats.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating-system error if `root` cannot be opened as a file.
+    pub fn with_resolution(root: impl AsRef<Path>, resolution: Resolution) -> io::Result<Self> {
         let file = File::open(root)?;
         let fd: OwnedFd = file.into();
         Ok(Self {
             root: UnixDir(Arc::new(fd)),
+            resolution,
             started: std::time::Instant::now(),
         })
     }
@@ -72,6 +116,7 @@ impl Pal for UnixPal {
     type Socket = UnixSocket;
     fn root_dir(&self) -> io::Result<Self::Dir> {
         open_beneath(
+            self.resolution,
             self.root.0.as_fd(),
             ".",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -101,12 +146,13 @@ impl Pal for UnixPal {
         if options.truncate {
             flags |= OFlags::TRUNC;
         }
-        open_beneath(dir.0.as_fd(), component, flags, mode)
+        open_beneath(self.resolution, dir.0.as_fd(), component, flags, mode)
             .map(|fd| UnixFile(Mutex::new(File::from(fd))))
     }
     fn open_dir_at(&self, dir: &Self::Dir, component: &str) -> io::Result<Self::Dir> {
         validate_component(component)?;
         open_beneath(
+            self.resolution,
             dir.0.as_fd(),
             component,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -136,7 +182,7 @@ impl Pal for UnixPal {
     fn stat_at(&self, dir: &Self::Dir, component: &str, follow: bool) -> io::Result<Stat> {
         validate_component(component)?;
         if follow {
-            stat_following(dir.0.as_fd(), component)
+            stat_following(self.resolution, dir.0.as_fd(), component)
         } else {
             fs::statat(dir.0.as_fd(), component, AtFlags::SYMLINK_NOFOLLOW)
                 .map(convert_stat)
@@ -209,7 +255,7 @@ impl Pal for UnixPal {
     }
 }
 
-/// Opens `path` relative to `dir` with resolution confined beneath `dir` by the kernel.
+/// Opens `path` relative to `dir`, using the explicitly selected resolution strategy.
 ///
 /// Component opens still pass `O_NOFOLLOW`. With it, a trailing symlink fails exactly as it did
 /// with `openat` (`ELOOP`, or `ENOTDIR` with `O_DIRECTORY`), so error mapping is
@@ -217,34 +263,57 @@ impl Pal for UnixPal {
 ///
 /// `RESOLVE_NO_XDEV` is deliberately not set. Mount points below the root, such as a
 /// bind mount or tmpfs placed there by the host or a jail, are legitimate parts of the
-/// guest tree, and the PAL offers no operation that creates mounts. `RESOLVE_BENEATH`
-/// already confines resolution to the subtree, so `NO_XDEV` would only break those
-/// mounts without closing an escape.
+/// guest tree, and the PAL offers no operation that creates mounts. Neither strategy
+/// checks where a mounted filesystem's contents originated; crossing mounts is permitted.
 ///
-/// The call fails closed: every error, including `ENOSYS` on kernels before 5.6 or
-/// under a seccomp filter that denies `openat2`, is returned unchanged and there is
-/// no fallback to `openat`. `EAGAIN`, which `RESOLVE_BENEATH` reports when a
-/// concurrent rename races a `..` step, cannot occur without a `..` component and is
-/// also returned rather than retried.
+/// The default propagates every `openat2` error without fallback or retry, including
+/// `ENOSYS`, `EPERM`, and `EAGAIN`. Only an explicit component walk bypasses `openat2`.
 #[cfg(target_os = "linux")]
-fn open_beneath(dir: BorrowedFd<'_>, path: &str, flags: OFlags, mode: Mode) -> io::Result<OwnedFd> {
-    fs::openat2(
-        dir,
-        path,
-        flags,
-        mode,
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
-    )
-    .map_err(io::Error::from)
+fn open_beneath(
+    resolution: Resolution,
+    dir: BorrowedFd<'_>,
+    path: &str,
+    flags: OFlags,
+    mode: Mode,
+) -> io::Result<OwnedFd> {
+    match resolution {
+        Resolution::Auto => fs::openat2(
+            dir,
+            path,
+            flags,
+            mode,
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(io::Error::from),
+        Resolution::ComponentWalk => open_component(dir, path, flags, mode),
+    }
 }
 
-/// Opens one validated component relative to `dir`; component opens pass `O_NOFOLLOW`.
-///
-/// Without `openat2`, confinement relies on the PAL accepting only single components
-/// that contain no `/` and are not `..`, and on `O_NOFOLLOW` refusing a symlink.
+/// Opens one validated component without `openat2`, which is the only resolution on other hosts.
 #[cfg(not(target_os = "linux"))]
-fn open_beneath(dir: BorrowedFd<'_>, path: &str, flags: OFlags, mode: Mode) -> io::Result<OwnedFd> {
-    fs::openat(dir, path, flags, mode).map_err(io::Error::from)
+fn open_beneath(
+    _resolution: Resolution,
+    dir: BorrowedFd<'_>,
+    path: &str,
+    flags: OFlags,
+    mode: Mode,
+) -> io::Result<OwnedFd> {
+    open_component(dir, path, flags, mode)
+}
+
+/// Opens one validated component relative to `dir` with `O_NOFOLLOW`.
+///
+/// Confinement relies on the PAL accepting only single components that contain no `/` and are
+/// not `..`, so the kernel resolves exactly one name and `O_NOFOLLOW` refuses a symlink there.
+/// Symlink swaps cannot redirect this single-component open, but moving the already-open
+/// parent directory or changing mounts remains outside this guarantee.
+fn open_component(
+    dir: BorrowedFd<'_>,
+    path: &str,
+    flags: OFlags,
+    mode: Mode,
+) -> io::Result<OwnedFd> {
+    fs::openat(dir, path, flags | OFlags::NOFOLLOW, mode).map_err(io::Error::from)
 }
 
 /// Stats `component` after following a final symlink, resolving it only beneath `dir`.
@@ -252,27 +321,50 @@ fn open_beneath(dir: BorrowedFd<'_>, path: &str, flags: OFlags, mode: Mode) -> i
 /// An absolute target, a target that climbs above `dir` (`EXDEV`), and a magic link
 /// (`ELOOP`) are refused by the kernel. Relative targets that stay beneath `dir` are
 /// followed. The `O_PATH` descriptor is only used for `fstat`, so the lookup never opens
-/// or blocks on the target, and `fstat` acts on the object that was resolved.
+/// the target for I/O or blocks on a FIFO, and `fstat` acts on the object that was resolved.
+/// Every default-path error propagates; only the explicit component walk uses
+/// [`stat_refusing_symlinks`] instead.
 #[cfg(target_os = "linux")]
-fn stat_following(dir: BorrowedFd<'_>, component: &str) -> io::Result<Stat> {
-    fs::openat2(
-        dir,
-        component,
-        OFlags::PATH | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
-    )
-    .and_then(fs::fstat)
-    .map(convert_stat)
-    .map_err(Into::into)
+fn stat_following(
+    resolution: Resolution,
+    dir: BorrowedFd<'_>,
+    component: &str,
+) -> io::Result<Stat> {
+    match resolution {
+        Resolution::Auto => fs::openat2(
+            dir,
+            component,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+        )
+        .and_then(fs::fstat)
+        .map(convert_stat)
+        .map_err(Into::into),
+        Resolution::ComponentWalk => stat_refusing_symlinks(dir, component),
+    }
 }
 
-/// Stats `component` after following a final symlink, which is not confined on this host.
+/// Stats `component` where following cannot be confined, so only non-symlinks are answered.
 #[cfg(not(target_os = "linux"))]
-fn stat_following(dir: BorrowedFd<'_>, component: &str) -> io::Result<Stat> {
-    fs::statat(dir, component, AtFlags::empty())
-        .map(convert_stat)
-        .map_err(Into::into)
+fn stat_following(
+    _resolution: Resolution,
+    dir: BorrowedFd<'_>,
+    component: &str,
+) -> io::Result<Stat> {
+    stat_refusing_symlinks(dir, component)
+}
+
+/// Stats `component` without following it and refuses a symlink with `ELOOP`.
+///
+/// Following a symlink with `statat` would resolve an arbitrary target string, including an
+/// absolute one, so a followed stat that cannot use `openat2` fails closed instead.
+fn stat_refusing_symlinks(dir: BorrowedFd<'_>, component: &str) -> io::Result<Stat> {
+    let metadata = convert_stat(fs::statat(dir, component, AtFlags::SYMLINK_NOFOLLOW)?);
+    match metadata.kind {
+        NodeKind::Symlink => Err(Errno::LOOP.into()),
+        _ => Ok(metadata),
+    }
 }
 
 /// Returns the entry name, or `None` for the `.` and `..` entries that the PAL hides.

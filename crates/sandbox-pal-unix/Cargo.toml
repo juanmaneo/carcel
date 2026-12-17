@@ -11,3 +11,6 @@ unsafe_code = "forbid"
 sandbox-types = { path = "../sandbox-types", version = "0.1.0" }
 sandbox-pal = { path = "../sandbox-pal", version = "0.1.0" }
 rustix = { version = "1.1.6", features = ["fs", "mm", "time"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+sandbox-hal = { path = "../sandbox-hal", version = "0.1.0" }

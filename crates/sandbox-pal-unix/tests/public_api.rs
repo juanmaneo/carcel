@@ -1,7 +1,7 @@
 mod support;
 
 use sandbox_pal::Pal;
-use sandbox_pal_unix::UnixPal;
+use sandbox_pal_unix::{Resolution, UnixPal};
 use sandbox_types::{NodeKind, OpenOptions, PalSeekFrom};
 use std::{fs, io::ErrorKind, time::UNIX_EPOCH};
 use support::TestRoot;
@@ -312,9 +312,21 @@ fn unix_pal_classifies_symlinks_sockets_and_reports_follow_behavior() {
         pal.stat_at(&root, "link", false).unwrap().kind,
         NodeKind::Symlink
     );
+    #[cfg(target_os = "linux")]
     assert_eq!(
-        pal.stat_at(&root, "link", true).unwrap().kind,
-        NodeKind::File
+        pal.stat_at(&root, "link", true)
+            .expect("the Linux default should follow an internal symlink")
+            .kind,
+        NodeKind::File,
+        "Linux openat2 should resolve an internal symlink beneath the handle",
+    );
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(
+        pal.stat_at(&root, "link", true)
+            .expect_err("the portable component walk should refuse symlinks")
+            .raw_os_error(),
+        Some(rustix::io::Errno::LOOP.raw_os_error()),
+        "without openat2 even an internal symlink must be refused",
     );
     assert_eq!(
         pal.stat_at(&root, "socket", false).unwrap().kind,
@@ -408,5 +420,30 @@ fn unix_pal_object_ids_are_stable_across_stat_and_rename_and_distinct_per_file()
             .object_id,
         first_id,
         "rename should preserve the object id",
+    );
+}
+
+#[test]
+fn resolution_defaults_to_auto_and_distinguishes_the_component_walk() {
+    assert_eq!(
+        (
+            Resolution::default(),
+            Resolution::default() == Resolution::ComponentWalk,
+        ),
+        (Resolution::Auto, false),
+        "the default should be the automatic strategy, not the forced component walk",
+    );
+}
+
+#[test]
+fn with_resolution_reports_a_missing_root() {
+    let test_root = TestRoot::create();
+
+    assert_eq!(
+        UnixPal::with_resolution(test_root.path().join("absent"), Resolution::ComponentWalk)
+            .expect_err("a missing root should not open")
+            .kind(),
+        ErrorKind::NotFound,
+        "the operating-system error for the root should be propagated",
     );
 }
