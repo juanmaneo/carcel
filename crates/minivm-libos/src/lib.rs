@@ -4,12 +4,15 @@
 //!
 //! The LibOS applies a page quota, wraps raw frame grants in generation-checked
 //! page IDs, and records virtual-page mapping metadata. Those records do not
-//! program hardware page tables; storage and process abstractions remain future work.
+//! program hardware page tables. Filesystem translators, file descriptors with virtual modes,
+//! and a bounded process table are bookkeeping only; persistent storage and a process model
+//! beyond that bookkeeping remain future work.
 
 pub mod file_descriptors;
 pub mod memfs;
 pub mod memory;
 pub mod namespace;
+pub mod process;
 pub mod ramfs;
 
 pub use file_descriptors::{
@@ -24,6 +27,7 @@ pub use namespace::{
     NamespaceError, NamespaceId, NodeKind, ObjectMetadata, TranslatorId, TranslatorNode,
     UnlinkKind,
 };
+pub use process::{ProcessError, ProcessId, ProcessState, ProcessTable};
 pub use ramfs::{RamFile, RamFs};
 
 use minivm::{FrameGrant, FramePool, FramePoolError};
