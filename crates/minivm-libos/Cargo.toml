@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 minivm = { path = "../minivm", version = "0.1.0" }
+# Already used by minivm; derive typed no_std errors without hand-written formatting.
+thiserror = { version = "2", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

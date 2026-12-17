@@ -277,7 +277,7 @@ fn open_propagates_metadata_failures_without_consuming_a_slot() {
 }
 
 #[test]
-fn stat_reflects_live_size_mode_and_time_without_any_access_right() {
+fn stat_reflects_live_size_mode_and_time_with_read_access() {
     let mut storage = [0; 8];
     let fs = RamFs::new(TranslatorId(7), "file", &mut storage, b"abc").expect("valid filesystem");
     let mut mounts = MountTable::<1>::new();
@@ -408,7 +408,7 @@ fn set_mode_and_set_modified_propagate_translator_errors() {
     mounts.mount("/", &fs).expect("ramfs mounts");
     let mut descriptors = FileDescriptorTable::<2>::new();
     let file = descriptors
-        .open(&mounts, "/file", FileAccess::ReadOnly)
+        .open(&mounts, "/file", FileAccess::ReadWrite)
         .expect("file opens");
     assert_eq!(
         descriptors.set_mode(&mounts, file, 0o1000),
@@ -419,7 +419,7 @@ fn set_mode_and_set_modified_propagate_translator_errors() {
     assert_eq!(descriptors.set_modified(&mounts, file, 99), Ok(()));
     assert_eq!(descriptors.stat(&mounts, file).expect("stat").modified, 99);
     let directory = descriptors
-        .open(&mounts, "/", FileAccess::ReadOnly)
+        .open(&mounts, "/", FileAccess::ReadWrite)
         .expect("root opens");
     assert_eq!(
         descriptors.set_modified(&mounts, directory, 1),
@@ -444,5 +444,186 @@ fn stat_reports_unsupported_metadata_as_a_namespace_error() {
         Err(DescriptorError::Namespace(NamespaceError::Translator(
             FsError::Unsupported
         )))
+    );
+}
+
+#[test]
+fn local_modes_validate_every_bit_and_have_typed_errors() {
+    use minivm_libos::{FileMode, FileModeError};
+    assert_eq!(FileMode::DEFAULT.bits(), 0o644);
+    for bits in 0..=0o777 {
+        assert_eq!(
+            FileMode::new(bits)
+                .expect("permission bits are valid")
+                .bits(),
+            bits
+        );
+    }
+    for bits in [0o1000, 0o4000, 0x8000, u16::MAX] {
+        assert_eq!(
+            FileMode::new(bits),
+            Err(FileModeError),
+            "unsupported bits must not be truncated"
+        );
+    }
+    let error: &dyn std::error::Error = &FileModeError;
+    assert_eq!(error.to_string(), "file mode contains bits outside 0o777");
+    assert!(
+        error.source().is_none(),
+        "a validation error has no underlying cause"
+    );
+}
+
+#[test]
+fn metadata_operations_enforce_descriptor_rights_before_routing() {
+    let mut storage = [0; 8];
+    let fs = ramfs_with_mode(&mut storage, 0o600);
+    let mut mounts = MountTable::<1>::new();
+    mounts.mount("/", &fs).expect("mount filesystem");
+    let foreign = MountTable::<0>::with_id(NamespaceId(99));
+    let mut descriptors = FileDescriptorTable::<3>::new();
+    let reader = descriptors
+        .open(&mounts, "/file", FileAccess::ReadOnly)
+        .expect("open reader");
+    let writer = descriptors
+        .open(&mounts, "/file", FileAccess::WriteOnly)
+        .expect("open writer");
+    let both = descriptors
+        .open(&mounts, "/file", FileAccess::ReadWrite)
+        .expect("open read/write");
+    assert_eq!(
+        descriptors.set_mode(&foreign, reader, 0),
+        Err(DescriptorError::PermissionDenied)
+    );
+    assert_eq!(
+        descriptors.set_modified(&foreign, reader, 9),
+        Err(DescriptorError::PermissionDenied)
+    );
+    assert_eq!(
+        descriptors.stat(&foreign, writer),
+        Err(DescriptorError::PermissionDenied)
+    );
+    assert_eq!(
+        descriptors.stat(&mounts, writer),
+        Err(DescriptorError::PermissionDenied)
+    );
+    assert_eq!(
+        descriptors.set_mode(&mounts, reader, 0),
+        Err(DescriptorError::PermissionDenied)
+    );
+    assert_eq!(
+        descriptors.set_modified(&mounts, reader, 9),
+        Err(DescriptorError::PermissionDenied)
+    );
+    assert_eq!(
+        descriptors
+            .stat(&mounts, both)
+            .expect("unchanged metadata")
+            .mode,
+        0o600
+    );
+    assert_eq!(descriptors.set_mode(&mounts, writer, 0o400), Ok(()));
+    assert_eq!(descriptors.set_modified(&mounts, writer, u64::MAX), Ok(()));
+    assert_eq!(
+        descriptors
+            .stat(&mounts, reader)
+            .expect("read metadata")
+            .modified,
+        u64::MAX
+    );
+    assert_eq!(
+        descriptors.stat(&foreign, reader),
+        Err(DescriptorError::Namespace(NamespaceError::InvalidHandle))
+    );
+    assert_eq!(
+        descriptors.set_mode(&foreign, writer, 0),
+        Err(DescriptorError::Namespace(NamespaceError::InvalidHandle))
+    );
+    assert_eq!(
+        descriptors.set_modified(&foreign, writer, 0),
+        Err(DescriptorError::Namespace(NamespaceError::InvalidHandle))
+    );
+    let unmounted = MountTable::<0>::new();
+    assert_eq!(
+        descriptors.stat(&unmounted, both),
+        Err(DescriptorError::Namespace(NamespaceError::InvalidHandle))
+    );
+}
+
+#[test]
+fn immutable_memfs_can_report_a_caller_supplied_timestamp() {
+    let fs = MemFs::new(TranslatorId(81), "file", b"abc")
+        .expect("valid filesystem")
+        .with_modified(u64::MAX);
+    assert_eq!(fs.metadata(1).expect("file metadata").modified, u64::MAX);
+    assert_eq!(fs.metadata(0).expect("root metadata").modified, 0);
+    assert_eq!(fs.set_modified(1, 0), Err(FsError::Unsupported));
+    let mut mounts = MountTable::<1>::new();
+    mounts.mount("/", &fs).expect("mount filesystem");
+    let mut descriptors = FileDescriptorTable::<1>::new();
+    let file = descriptors
+        .open(&mounts, "/file", FileAccess::ReadOnly)
+        .expect("open reader");
+    assert_eq!(
+        descriptors
+            .stat(&mounts, file)
+            .expect("stat through namespace")
+            .modified,
+        u64::MAX
+    );
+    assert_eq!(
+        descriptors.set_modified(&mounts, file, 0),
+        Err(DescriptorError::PermissionDenied)
+    );
+}
+
+#[test]
+fn metadata_is_per_file_and_content_changes_use_explicit_ticks_without_overflow() {
+    let mut first_storage = [0; 3];
+    let mut second_storage = [0; 3];
+    let fs = RamFs::from_files(
+        TranslatorId(82),
+        [
+            RamFile::new("first", &mut first_storage, b"a").expect("first file"),
+            RamFile::new("second", &mut second_storage, b"b").expect("second file"),
+        ],
+    )
+    .expect("distinct files");
+    let original = fs.metadata(2).expect("second metadata");
+    fs.set_clock(u64::MAX);
+    assert_eq!(
+        fs.write(1, 2, b"long"),
+        Ok(1),
+        "a partial write stamps accepted bytes"
+    );
+    fs.set_mode(1, 0o777).expect("set first mode");
+    assert_eq!(
+        fs.metadata(1),
+        Ok(ObjectMetadata {
+            size: 3,
+            mode: 0o777,
+            modified: u64::MAX
+        })
+    );
+    assert_eq!(fs.set_len(1, u64::MAX), Err(FsError::Io));
+    assert_eq!(fs.write(1, u64::MAX, b"x"), Ok(0));
+    assert_eq!(
+        fs.metadata(1).expect("no mutation on failure").modified,
+        u64::MAX
+    );
+    assert_eq!(
+        fs.metadata(2),
+        Ok(original),
+        "one file's metadata changes must not affect another"
+    );
+    fs.set_clock(0);
+    fs.set_len(1, 0).expect("truncate to zero");
+    assert_eq!(
+        fs.metadata(1),
+        Ok(ObjectMetadata {
+            size: 0,
+            mode: 0o777,
+            modified: 0
+        })
     );
 }

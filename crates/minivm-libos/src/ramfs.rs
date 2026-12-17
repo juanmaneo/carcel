@@ -9,13 +9,7 @@ use crate::namespace::{
     DirectoryEntry, FilesystemTranslator, FsError, NodeKind, ObjectMetadata, TranslatorId,
     TranslatorNode,
 };
-use crate::{u64_to_usize, usize_to_u64};
-
-/// Permission bits a [`RamFile`] reports unless [`RamFile::with_mode`] overrides them.
-const DEFAULT_FILE_MODE: u16 = 0o644;
-
-/// Every permission bit a mode may carry; file-type and special bits are not representable.
-const MODE_MASK: u16 = 0o777;
+use crate::{FileMode, u64_to_usize, usize_to_u64};
 
 /// Permission bits [`RamFs`] reports for its root directory.
 const ROOT_DIRECTORY_MODE: u16 = 0o755;
@@ -27,7 +21,7 @@ pub struct RamFile<'a, 'b> {
     name: &'a str,
     storage: &'a mut [u8],
     initial: &'b [u8],
-    mode: u16,
+    mode: FileMode,
 }
 
 impl<'a, 'b> RamFile<'a, 'b> {
@@ -45,7 +39,7 @@ impl<'a, 'b> RamFile<'a, 'b> {
             name,
             storage,
             initial,
-            mode: DEFAULT_FILE_MODE,
+            mode: FileMode::DEFAULT,
         })
     }
 
@@ -59,10 +53,11 @@ impl<'a, 'b> RamFile<'a, 'b> {
     ///
     /// Returns [`FsError::Io`] if `mode` has bits outside `0o777`.
     pub fn with_mode(self, mode: u16) -> Result<Self, FsError> {
-        if mode > MODE_MASK {
-            return Err(FsError::Io);
-        }
-        Ok(Self { mode, ..self })
+        let permissions = FileMode::new(mode).map_err(|_| FsError::Io)?;
+        Ok(Self {
+            mode: permissions,
+            ..self
+        })
     }
 }
 
@@ -73,7 +68,7 @@ impl fmt::Debug for RamFile<'_, '_> {
             .field("name", &self.name)
             .field("capacity", &self.storage.len())
             .field("initial_length", &self.initial.len())
-            .field("mode", &format_args!("{:#o}", self.mode))
+            .field("mode", &format_args!("{:#o}", self.mode.bits()))
             .finish()
     }
 }
@@ -82,7 +77,7 @@ struct FileStorage<'a> {
     name: &'a str,
     storage: &'a mut [u8],
     length: usize,
-    mode: u16,
+    mode: FileMode,
     modified: u64,
 }
 
@@ -229,7 +224,7 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
         let file = &files[index];
         Ok(ObjectMetadata {
             size: usize_to_u64(file.length),
-            mode: file.mode,
+            mode: file.mode.bits(),
             modified: file.modified,
         })
     }
@@ -239,10 +234,8 @@ impl<const N: usize> FilesystemTranslator for RamFs<'_, N> {
             return Err(FsError::PermissionDenied);
         }
         let index = Self::file_index(object_id).ok_or(FsError::NotFound)?;
-        if mode > MODE_MASK {
-            return Err(FsError::Io);
-        }
-        self.files.borrow_mut()[index].mode = mode;
+        let permissions = FileMode::new(mode).map_err(|_| FsError::Io)?;
+        self.files.borrow_mut()[index].mode = permissions;
         Ok(())
     }
 

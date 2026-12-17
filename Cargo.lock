@@ -112,6 +112,7 @@ name = "minivm-libos"
 version = "0.1.0"
 dependencies = [
  "minivm",
+ "thiserror",
 ]
 
 [[package]]

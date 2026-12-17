@@ -15,6 +15,7 @@ pub struct MemFs {
     id: TranslatorId,
     name: &'static str,
     contents: &'static [u8],
+    modified: u64,
 }
 
 impl MemFs {
@@ -37,7 +38,22 @@ impl MemFs {
         {
             return Err(FsError::Io);
         }
-        Ok(Self { id, name, contents })
+        Ok(Self {
+            id,
+            name,
+            contents,
+            modified: 0,
+        })
+    }
+
+    /// Supply the file's immutable logical modification tick (zero by default).
+    ///
+    /// No clock is read and no ordering is imposed; units and monotonicity belong to the caller.
+    /// The root retains tick zero. Runtime metadata mutations remain unsupported.
+    #[must_use]
+    pub const fn with_modified(mut self, tick: u64) -> Self {
+        self.modified = tick;
+        self
     }
 }
 
@@ -77,7 +93,7 @@ impl FilesystemTranslator for MemFs {
             1 => Ok(ObjectMetadata {
                 size: usize_to_u64(self.contents.len()),
                 mode: 0o444,
-                modified: 0,
+                modified: self.modified,
             }),
             _ => Err(FsError::NotFound),
         }

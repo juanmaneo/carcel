@@ -305,11 +305,13 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
     /// Return the size, mode, and modification tick of the object a descriptor refers to.
     ///
     /// The query reads the live object, so it reflects writes and mode changes made after the
-    /// descriptor was opened. It needs no access right, like `fstat`.
+    /// descriptor was opened. This bounded capability API requires read access; it does not
+    /// implement Linux `fstat` permission semantics.
     ///
     /// # Errors
     ///
     /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle, or
+    /// [`DescriptorError::PermissionDenied`] when read access is absent, or
     /// [`DescriptorError::Namespace`] when the translator reports no metadata or rejects it.
     pub fn stat<const M: usize>(
         &self,
@@ -317,16 +319,21 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         descriptor: FileDescriptor,
     ) -> Result<ObjectMetadata, DescriptorError> {
         let handle = self.handle(descriptor)?;
+        if !self.slots[descriptor.slot].access.can_read() {
+            return Err(DescriptorError::PermissionDenied);
+        }
         mounts.metadata(handle).map_err(DescriptorError::Namespace)
     }
 
     /// Replace the permission bits of the object a descriptor refers to.
     ///
-    /// Like `fchmod`, this needs no access right. The new mode governs later opens only.
+    /// Requires write access. The new mode governs later opens only; changing it does not
+    /// revoke capabilities already granted to open descriptors.
     ///
     /// # Errors
     ///
     /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle, or
+    /// [`DescriptorError::PermissionDenied`] when write access is absent, or
     /// [`DescriptorError::Namespace`] when the translator rejects the mode change.
     pub fn set_mode<const M: usize>(
         &self,
@@ -335,6 +342,9 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         mode: u16,
     ) -> Result<(), DescriptorError> {
         let handle = self.handle(descriptor)?;
+        if !self.slots[descriptor.slot].access.can_write() {
+            return Err(DescriptorError::PermissionDenied);
+        }
         mounts
             .set_mode(handle, mode)
             .map_err(DescriptorError::Namespace)
@@ -343,11 +353,12 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
     /// Set the logical modification tick of the object a descriptor refers to.
     ///
     /// The tick is caller-supplied because the libOS has no clock. Like `futimens`, this
-    /// needs no access right.
+    /// requires write access in this capability API.
     ///
     /// # Errors
     ///
     /// Returns [`DescriptorError::InvalidDescriptor`] for a stale or unknown handle, or
+    /// [`DescriptorError::PermissionDenied`] when write access is absent, or
     /// [`DescriptorError::Namespace`] when the translator rejects the update.
     pub fn set_modified<const M: usize>(
         &self,
@@ -356,6 +367,9 @@ impl<'a, const N: usize> FileDescriptorTable<'a, N> {
         tick: u64,
     ) -> Result<(), DescriptorError> {
         let handle = self.handle(descriptor)?;
+        if !self.slots[descriptor.slot].access.can_write() {
+            return Err(DescriptorError::PermissionDenied);
+        }
         mounts
             .set_modified(handle, tick)
             .map_err(DescriptorError::Namespace)
