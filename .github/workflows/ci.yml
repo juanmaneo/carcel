@@ -42,15 +42,32 @@ jobs:
         run: cargo xtask ci
 
   # sandbox-pal-windows compiles to a fail-closed stub off Windows, so the Linux gate never runs its
-  # real implementation. This job builds and tests it on Windows. It does not run the coverage gate.
+  # real implementation. This job is configured to lint and test it and the portable policy stack
+  # on Windows. It does not run the Linux security or coverage gates.
   windows:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      # The native PAL tests must be able to create both file and directory symlinks. Fail rather
+      # than skip those security checks when the runner lacks the required privilege.
+      - name: Check symbolic link support
+        shell: pwsh
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP 'carcel-windows-pal'
+          New-Item -ItemType Directory -Path $probe -ErrorAction Stop | Out-Null
+          $file = Join-Path $probe 'file.txt'
+          Set-Content -Path $file -Value 'probe' -ErrorAction Stop
+          New-Item -ItemType SymbolicLink -Path (Join-Path $probe 'file-link') -Target $file -ErrorAction Stop | Out-Null
+          $directory = Join-Path $probe 'directory'
+          New-Item -ItemType Directory -Path $directory -ErrorAction Stop | Out-Null
+          New-Item -ItemType SymbolicLink -Path (Join-Path $probe 'dir-link') -Target $directory -ErrorAction Stop | Out-Null
       - name: Clippy
-        run: cargo clippy -p sandbox-pal-windows --all-targets -- -D warnings
+        run: cargo clippy --locked -p sandbox-pal-windows -p sandbox-types -p sandbox-pal -p sandbox-fake-pal -p sandbox-perm -p sandbox-jail --all-targets -- -D warnings
       - name: Test
-        run: cargo test -p sandbox-pal-windows
+        run: cargo test --locked -p sandbox-pal-windows -p sandbox-types -p sandbox-pal -p sandbox-fake-pal -p sandbox-perm -p sandbox-jail

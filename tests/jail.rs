@@ -19,6 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod common;
+
+use common::Profiles;
+
 const GUEST_MARKER: &str = "guest-started";
 const FORK_LOOP: &str = r#"print "guest-started\n"; my $forked = 0; while (1) { my $pid = fork(); if (!defined $pid) { print "forked=$forked fail=$!\n"; last; } if ($pid == 0) { sleep 5; exit 0; } $forked++; }"#;
 const NETWORK_PROBE: &str = r#"print "guest-started\n"; use Socket; socket(my $s, PF_INET, SOCK_STREAM, 0) or die "socket: $!\n"; connect($s, pack_sockaddr_in(9, inet_aton("127.0.0.1"))) or die "connect: $!\n"; print "connected\n";"#;
@@ -47,6 +51,9 @@ impl Fixture {
                     let project = root.join("project");
                     fs::create_dir(&project)?;
                     fs::write(project.join("readme.txt"), "hello\n")?;
+                    if let Some(profiles) = Profiles::for_fixture(&root) {
+                        profiles.create()?;
+                    }
                     return Ok(Self { root });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -66,46 +73,32 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        if let Some(profiles) = Profiles::for_fixture(&self.root) {
+            profiles.finish();
+        }
         // Best-effort cleanup: a leftover directory under target/ must not mask the test result.
         drop(fs::remove_dir_all(&self.root));
     }
 }
 
-/// Writes `body` as a policy file at `path`. Under coverage the process inside the namespace writes
-/// its profile at exit, after the host root is detached, so the profile directory is also bound at
-/// its own path. Under `cargo llvm-cov` that directory holds the carcel binary, and carcel refuses a
-/// read-write grant that holds its own executable, so the binding is skipped there.
+/// Writes `body` as a policy file at `path`, the policy file of the fixture that holds it. Under
+/// coverage the processes inside the namespace write their profiles at exit, after the host root is
+/// detached, so the policy also mounts the fixture's profile staging directory over the profile
+/// directory. The profile directory itself cannot be mounted writable, because it holds the carcel
+/// binary and carcel refuses such a grant. `Fixture` collects the staged profiles when it drops.
 fn write_policy(path: &Path, body: &str) {
-    let profile_mount = match env::var_os("LLVM_PROFILE_FILE") {
-        Some(profile_var) => {
-            let profile =
-                std::path::absolute(profile_var).expect("the profile path should be absolute");
-            let profile_dir = profile
-                .parent()
-                .expect("the profile should have a directory");
-            if holds_carcel_binary(profile_dir) {
-                String::new()
-            } else {
-                let dir = profile_dir
-                    .to_str()
-                    .expect("the profile directory should be UTF-8");
-                format!(
-                    "\n[[mount]]\nsource = '{dir}'\ntarget = '{dir}'\naccess = \"read-write\"\n"
-                )
-            }
-        }
-        None => String::new(),
-    };
+    let profile_mount =
+        profiles_of(Some(path)).map_or_else(String::new, |profiles| profiles.policy_mount());
     fs::write(path, format!("{body}{profile_mount}")).expect("the policy file should be written");
 }
 
-/// Whether `dir` holds the carcel binary under test. Compares canonical paths, as carcel does for
-/// its writable grants.
-fn holds_carcel_binary(dir: &Path) -> bool {
-    let binary =
-        fs::canonicalize(env!("CARGO_BIN_EXE_carcel")).expect("the carcel binary should resolve");
-    let canonical_dir = fs::canonicalize(dir).expect("the profile directory should resolve");
-    binary.starts_with(canonical_dir)
+/// The profile staging of the fixture that holds `path`, which is the fixture root or anything
+/// inside it. `None` outside coverage and for a path that no fixture holds.
+fn profiles_of(path: Option<&Path>) -> Option<Profiles> {
+    path?
+        .ancestors()
+        .filter_map(Profiles::for_fixture)
+        .find(|profiles| profiles.working_directory().is_dir())
 }
 
 /// The directory that holds the carcel binary under test.
@@ -113,6 +106,15 @@ fn carcel_directory() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_carcel"))
         .parent()
         .expect("the carcel binary should be inside a directory")
+}
+
+/// Starts `command` in the profile staging directory of the fixture that holds `config`, so that
+/// the host-side relay, which starts with an empty environment and so writes its profile to its
+/// working directory, stages that profile too. Does nothing outside coverage or without a policy.
+fn start_in_profile_staging(command: &mut Command, config: Option<&Path>) {
+    if let Some(profiles) = profiles_of(config) {
+        command.current_dir(profiles.working_directory());
+    }
 }
 
 /// `carcel jail` for `project`, with `config` as `--config` when given. The caller appends the
@@ -124,6 +126,7 @@ fn jail_command(project: &Path, config: Option<&Path>) -> Command {
         command.arg("--config").arg(path);
     }
     command.arg(project).arg("--");
+    start_in_profile_staging(&mut command, config);
     command
 }
 
@@ -141,6 +144,7 @@ fn jail_command_with_open_file_limit(project: &Path, config: Option<&Path>, limi
         command.arg("--config").arg(path);
     }
     command.arg(project).arg("--");
+    start_in_profile_staging(&mut command, config);
     command
 }
 
@@ -280,10 +284,18 @@ fn retry_while_busy<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result
 }
 
 fn guest_output(project: &Path, config: Option<&Path>, guest: &[&str]) -> Output {
-    jail_command(project, config)
+    let output = jail_command(project, config)
         .args(guest)
         .output()
-        .expect("the carcel binary should start")
+        .expect("the carcel binary should start");
+    if config.is_some() && output.status.success() {
+        assert!(
+            !stderr_of(&output).contains("LLVM Profile Error"),
+            "a successful policy-backed jail should write its coverage profiles; stderr: {}",
+            stderr_of(&output)
+        );
+    }
+    output
 }
 
 fn shell_output(project: &Path, config: Option<&Path>, script: &str) -> Output {
